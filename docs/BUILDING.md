@@ -56,13 +56,17 @@ Flags may appear before or after the source file.
 - `run` compiles to a temporary executable, runs it with inherited stdio,
   then deletes it. Modules are embedded in the temporary executable.
 - `compile` writes one native executable with all modules embedded and prints
-  `wrote <path>`. `-debug` enables line tracking and stack traces.
+  `wrote <path>`. `-o` is honoured for both files and folders; without `-o`,
+  directory inputs derive their default name from the resolved absolute
+  folder name (never `..exe`). `-debug` enables line tracking and stack traces.
 - `build` on a project folder or a file with `require`d modules compiles each
   module into a shared library (`<sanitized-id>.dll` on Windows,
-  `.so` on Linux, `.dylib` on macOS) and the main chunk into the main
-  executable inside the output directory (default `<entry>_build`); running the
-  executable loads libraries from its own directory first, then the current
-  directory. Keep the generated executable and libraries together.
+  `.so` on Linux, `.dylib` on macOS; colliding sanitized names receive a
+  deterministic hash suffix) and the main chunk into the main executable
+  inside the output directory (default `<resolved-entry>_build`, e.g.
+  `dotproj_build` rather than `._build`); running the executable loads
+  libraries from its own directory first, then the current directory. Keep
+  the generated executable and libraries together.
 - `build` on a single file with no modules keeps writing portable `.lubc`
   bytecode.
 - `runbytecode` decodes `.lubc` and compiles for the host; it accepts
@@ -128,7 +132,12 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
   `ir/codec_test.go` add compile-error, runtime-error, lexer/parser,
   type-inference, codegen-shape, bytecode-codec and safety/RCE-hardening
-  regressions covering both audit rounds.
+  regressions covering the first two audit rounds.
+- `r3_frontend_test.go`, `r3_resolve_test.go`,
+  `codegen/round3_a2_test.go`, `codegen/round3_a3_test.go` and
+  `codegen/round3_a4_test.go` cover the round-3 audit fixes (CLI/build/modules,
+  debug paths, resolver/prelude/stdlib validation, runtime/threads/GC and call
+  ABI/builtin expansion).
 - `tests/25_round2_backend.lu` exercises the round-2 fixes end-to-end.
 - `modules_test.go` tests project folders, embedded modules, per-module shared
   library builds/loading, missing/circular module errors, debugger

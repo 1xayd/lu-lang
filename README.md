@@ -223,11 +223,13 @@ Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 folders, embedded modules, DLL module builds, circular/missing modules, and the
 debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`,
 `parser/round2_parser_test.go`, `round2_frontend_test.go`,
-`codegen/round2_backend_test.go` and `ir/codec_test.go` cover both audit bug
-reports (including round-2 parser/type-inference/runtime fixes),
-malformed-input/codec safety, RCE-hardening and CLI regressions; `tests/25_round2_backend.lu`
-is the end-to-end round-2 suite. See `tests/README.md` and
-`examples/README.md`.
+`codegen/round2_backend_test.go`, `r3_frontend_test.go`, `r3_resolve_test.go`,
+`codegen/round3_a2_test.go`, `codegen/round3_a3_test.go`,
+`codegen/round3_a4_test.go` and `ir/codec_test.go` cover all three audit bug
+reports (including round-2/round-3 parser/type-inference/runtime/ABI fixes),
+malformed-input/codec safety, RCE-hardening and CLI regressions;
+`tests/25_round2_backend.lu` is the end-to-end round-2 suite. See
+`tests/README.md` and `examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on

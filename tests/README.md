@@ -35,7 +35,13 @@
   `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
   `ir/codec_test.go` add compile-error, runtime-error, malformed-source,
   lexer/parser/type-inference/codegen-shape, bytecode-codec, CLI and
-  safety/RCE-hardening regression tests for both audit rounds.
+  safety/RCE-hardening regression tests for the first two audit rounds.
+- Round-3 coverage lives in `r3_frontend_test.go` (CLI/build/modules/debug
+  paths/parser edge cases), `r3_resolve_test.go` and
+  `codegen/round3_a3_test.go` (resolver/prelude/stdlib validation),
+  `codegen/round3_a2_test.go` (runtime/channels/threads/GC/prototype array
+  safety) and `codegen/round3_a4_test.go` (call ABI, builtin expansion,
+  zero-return functions, method dispatch, recursion limits).
 - `tests/perf/` holds performance microbenchmarks that are not part of the
   output-check test suite:
   - `loop10m.lu` — used by `TestLoop10MPerformance` / `BenchmarkLoop10M`

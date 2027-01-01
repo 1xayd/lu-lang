@@ -182,9 +182,14 @@ print(t:method(5))
   parameters default to dynamic `Any`; missing arguments are `nil` for
   dynamic/boxed parameters and a clean runtime error for statically typed
   parameters.
-- Assignment/return without a value returns `nil` implicitly. If any path can
-  fall through, the function's return type is widened to include `nil`
-  (boxed `Val`) and the implicit return yields `nil`.
+- Functions whose bodies fall through or end with a bare `return` / `return`
+  without values are **zero-return** functions: in a single-value expression
+  they evaluate to `nil`, while in expansion positions (last call argument,
+  return list, `select("#", ...)`, `table.pack(...)`, table constructor) they
+  contribute zero values. `return nil` is an explicit one-value return. If
+  only some paths return values, the function can return zero values on the
+  falling-through paths (`CanReturnZero`) and those paths expand to zero
+  values.
 - **Multiple return values** follow Lua rules:
   ```lua
   local function minmax(a, b)
@@ -205,17 +210,31 @@ print(t:method(5))
     one value. Parentheses suppress expansion: `(f())` yields only the first
     value.
   - `return f()` and `return ...` propagate all values (up to 64 values per
-    call; exceeding that raises a clean runtime error). `local a, b = f()`
-    fills missing values with `nil`.
+    call; exceeding that raises `runtime error: too many return values (limit
+    64)`). `local a, b = f()` fills missing values with `nil`. Arguments beyond
+    64 (fixed or expanded) raise `runtime error: too many arguments (limit
+    64)`.
+  - Last-argument expansion applies to builtin calls as well as user calls:
+    `math.max(table.unpack(t))`, `string.char(table.unpack(...))`,
+    `io.write(f, table.unpack(...))`, `table.insert(t, ...)`, `ffi.call*` and
+    others all receive every expanded value. Fixed-arity builtins evaluate
+    extra expanded values for side effects, then ignore the extras.
   - `table.pack(...)` stores values in `1..n` plus the count field `n`;
-    `table.unpack(t[, i[, j]])` expands `t[i..j]`.
-  - Functions that use multiple returns use a dedicated `Ret` calling
-    convention; single-return functions keep the existing fast path.
+    `table.unpack(t[, i[, j]])` expands `t[i..j]` (overflow-safe bounds, at
+    most 64 values).
+  - Functions that can return multiple or zero values use a dedicated `Ret`
+    calling convention (small inline result plus heap spill for larger return
+    lists); single-return non-zero functions keep the existing fast path.
+    Multi-return recursion is capped at depth 4096 with a clean
+    `runtime error: stack overflow` instead of exhausting the C stack.
 - **Varargs:** `...` is a list of extra arguments. In single-value positions
   it yields the first extra argument (or `nil`); as the last expression in a
   return/assignment/argument/table list it expands all extra values.
+  More than 64 varargs/expanded values raise
+  `runtime error: too many return values (limit 64)` instead of truncating.
   `select("#", ...)` returns the count and `select(n, ...)` returns the values
-  from index `n` (negative `n` counts from the end):
+  from index `n` (negative `n` counts from the end; `n == 0` or an
+  out-of-range negative index raises `select index out of range`):
   ```lua
   local function f(a, ...) return a, select("#", ...), ... end
   print(f(10, 5, 6)) -- 10, 2, 5, 6
@@ -242,8 +261,11 @@ p:move(1, 2)                -- mutation, method chaining
   `Point.new(...)` constructor. Instances are ordinary Lu tables with a hidden
   prototype pointing at the struct table.
 - Fields are stored on the instance; reading a missing field falls back to the
-  prototype, so methods and shared constants defined on the struct are visible
-  on every instance. Writing a field always writes to the instance.
+  prototype, including array indices whose own slot is `nil` (own nil array
+  holes do not mask prototype array entries), so methods and shared constants
+  defined on the struct are visible on every instance. Writing a field always
+  writes to the instance; `rawget`/`pairs`/array builtins keep own-only
+  semantics.
 - `pairs(instance)` iterates only the instance's own fields. `rawget(t, k)`
   and `rawset(t, k, v)` bypass prototype lookup. Identity equality (`==`)
   compares table identity.
@@ -295,18 +317,23 @@ print(mathx.add(2, 3))
 - `lucc run -debug file.lu` / `lucc compile -debug file.lu` emit line
   tracking. Runtime errors then print a `stack traceback:` with
   `at function (file:line)` frames, and `debug.traceback()` /
-  `debug.getinfo(level)` work. Table/struct methods display qualified names
-  such as `M.f` / `Point.sum`, embedded module chunks display `module <id>`,
-  and debug frames are per-thread so worker threads can run `-debug`/`-trace`
-  builds safely.
+  `debug.getinfo(level)` work. Functions defined inside embedded modules
+  report the module file (`lib/m.lu:line`) in tracebacks/trace and module
+  breakpoints match; table/struct methods display qualified names such as
+  `M.f` / `Point.sum`, embedded module chunks display `module <id>`, and debug
+  frames are per-thread so worker threads can run `-debug`/`-trace` builds
+  safely.
 - `lucc run -trace file.lu` prints `[trace] file:line` for each executed
   statement line (implies debug info).
 - `lucc debug file.lu -break file:line` starts an interactive line debugger:
   breakpoints pause execution before the statement on that line and accept
   `c` (continue), `n`/`s` (step to the next line), `b` (backtrace), `q`
-  (quit). `debug` uses the current line-tracking runtime; modules embedded via
-  `run` share the same trace/breakpoint state, while separately built module
-  shared libraries keep their own runtime state.
+  (quit). Breakpoint paths are normalized against the entry/project root or
+  module IDs (full/relative/backslash/case-insensitive); line numbers must be
+  digits and unmatched breakpoints print a warning. `debug` uses the current
+  line-tracking runtime; modules embedded via `run` share the same
+  trace/breakpoint state, while separately built module shared libraries keep
+  their own runtime state.
 - Generated code carries line updates only when debug info is enabled; normal
   builds keep their previous performance.
 
@@ -344,8 +371,10 @@ d[string.lower("K")] = 1
   receiver without an own `len` field still uses table length for `:len()`
   (e.g. vector instances report their component count).
 - Table keys use value equality for strings and numbers, identity for
-  tables/functions/handles/pointers. `t[nil] = v` and NaN keys raise clean
-  runtime errors (`table index is nil` / `table index is NaN`).
+  tables/functions/handles/pointers and runtime objects (buffers, threads,
+  mutexes, channels); `==`/`~=`, table keys and `table.contains`/`index_of`
+  use the same identity rules. `t[nil] = v` and NaN keys raise clean runtime
+  errors (`table index is nil` / `table index is NaN`).
 - `table.insert(t, pos, v)` and `table.remove(t, pos)` validate position
   bounds (see `STDLIB.md`).
 
@@ -396,8 +425,10 @@ d[string.lower("K")] = 1
 - `require` accepts string literal module names only (no dynamic path builder).
 - Standard library omissions: `string.gsub`/Lua patterns, JSON, `pcall`/`xpcall`,
   coroutines, `goto`, and FFI callbacks.
-- At most 64 return values / expanded arguments per call; exceeding this raises
-  a clean runtime error.
+- At most 64 return values / arguments per call; exceeding this raises a clean
+  runtime error (`too many return values (limit 64)` / `too many arguments
+  (limit 64)`). Multi-return recursion is limited to depth 4096 with a clean
+  `runtime error: stack overflow`.
 - Runtime type errors inside dynamic operations terminate the process with
   `runtime error: ...` (plus a stack traceback with `-debug`); there is no
   exception handling.

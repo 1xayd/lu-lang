@@ -2,7 +2,12 @@
 
 Builtins are resolved at compile time. Unknown arguments cause runtime errors
 when they reach dynamic helpers; statically invalid operations are rejected
-during compilation/type inference.
+during compilation/type inference. Call arguments follow Lua expansion rules
+for every builtin: only the last argument expands if it yields multiple
+values (e.g. `math.max(table.unpack(t))`, `string.char(...)`, `io.write(f, ...)`,
+`table.insert(t, ...)`, `ffi.call*`); fixed-arity builtins evaluate expanded
+extra values for side effects and ignore the extras. More than 64 fixed or
+expanded arguments raise `runtime error: too many arguments (limit 64)`.
 
 ## Core builtins
 

@@ -15,8 +15,9 @@
    - captured variables live in heap cells referenced by env slots; creating a
      closure snapshots the current env struct by value, sharing cells for outer
      variables while giving loop-local declarations fresh cells per iteration
-   - return-shape analysis computes per-position return types, `ReturnCount`
-     and whether a function needs the multi-value `Ret` ABI (explicit multiple
+   - return-shape analysis computes per-position return types, `ReturnCount`,
+     `CanReturnZero` (fallthrough / bare `return` zero-value expansion) and
+     whether a function needs the multi/zero-value `Ret` ABI (explicit multiple
      returns, `return f()`, `return ...`, `table.unpack`/`select` propagation)
    - project loading resolves `require("literal")` graphs relative to each
      requiring file and the entry folder, producing one combined AST for
@@ -25,8 +26,10 @@
      only when those names appear in the program
 4. `lu/codegen/cgen.go` emits a self-contained C translation unit:
    - statically typed locals/params/returns become native C types; single-return
-     functions keep the fast direct-call path, multi-return functions return a
-     `Ret { n, v[64] }` struct through both direct calls and closures
+     non-zero functions keep the fast direct-call path; multi/zero-return
+     functions return a small `Ret` (4 inline values plus heap spill for
+     larger lists up to 64) through both direct calls and closures, with a
+     depth-4096 recursion guard raising clean `runtime error: stack overflow`
    - dynamic values use a 16-byte tagged `Val` (`tag` + union)
    - each closure evaluation allocates a fresh `{ wrapper_fn, mwrapper_fn, env }`
      struct (distinct closure identity); wrappers unbox boxed arguments for
@@ -37,9 +40,9 @@
    - buffers are inline GC objects (`Buf { len; data[] }`), threads/mutexes/
      channels wrap OS primitives, and `io`/`os`/`ffi`/`gc`/`debug` are emitted as
      calls to runtime helpers
-   - when `-debug` is enabled, functions push/pop stack frames and statements
-     update the current `file:line`; optional trace/breakpoint hooks use the
-     same line updates
+   - when `-debug` is enabled, functions push/pop thread-local stack frames
+     and statements update the current `file:line`; optional trace/breakpoint
+     hooks use the same line updates
    - shared-library module builds emit `lu_module_init()` and
      `lu_module_sethost()` exports; the main executable registers module IDs
      and loads `.dll`/`.so` files through `LoadLibraryA`/`dlopen`

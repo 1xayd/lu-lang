@@ -269,20 +269,25 @@ that every item is a separate standalone compiler pass.
      from 143 ms to ~124 ms.
 
 ## Modules, multiple returns, threads and debugging (115-125)
-115. **Single-return fast path preserved** - the multi-value `Ret { n, v[64] }`
-     ABI is only used by functions whose return-shape analysis marks them
-     `Multi`; ordinary functions keep direct typed returns and the closed-call
-     optimizations above.
+115. **Single-return fast path preserved** - the multi/zero-value `Ret` ABI
+     (4 inline values plus heap spill for larger return lists up to 64, with
+     a depth-4096 stack guard) is only used by functions whose return-shape
+     analysis marks them multi or `CanReturnZero`; ordinary functions keep
+     direct typed returns and the closed-call optimizations above.
 116. **Static multi-return expansion** - `local a, b = f()` and `return f()`
      resolve callee return counts/types at compile time; last-position
      multi-returns are expanded at the call site and compile to direct `Ret`
-     reads instead of dynamic array packing.
+     reads instead of dynamic array packing. Builtin calls use the same
+     last-argument expansion path; more than 64 arguments/returns raise clean
+     limit errors.
 117. **Varargs as GC tables** - `...` extra arguments are packed into one GC
      table per call (no linked argument lists); `select("#", ...)` and
-     `return ...` read it directly, and direct calls build the table inline.
+     `return ...` read it directly, and direct calls build the table inline;
+     expansions above 64 values raise a clean limit error instead of truncating.
 118. **Struct prototype lookup** - structs are plain tables with one hidden
      `proto` pointer; method lookup walks the prototype chain only after own
-     entries miss, while writes/`pairs`/`rawget` stay on the instance.
+     entries miss (including nil own array holes falling back to prototype
+     array entries), while writes/`pairs`/`rawget` stay on the instance.
 119. **Prelude injection only when used** - vector/matrix builtins are written
      in Lu and parsed into the program only if `vec2`/`vec3`/`vec4`/`mat4` is
      referenced, so other programs pay no compile-time or startup cost.
