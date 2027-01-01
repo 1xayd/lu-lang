@@ -25,8 +25,10 @@ Unix-like hosts.
    `plugin/lu_opt.so` (Unix) or `plugin/lu_opt.dll` (Windows) next to the
    executable or in the current directory, or when `LU_PLUGIN=/path/to/plugin`
    is set. On Windows the auto-detected plugin is only used when the host GCC
-   provides `cc1.exe.a` (MSYS2 style); compilers without it (e.g. plain
-   WinLibs) fall back cleanly to compiling without the plugin.
+   provides `cc1.exe.a` (MSYS2 style); when the plugin is present, `lucc`
+   prefers an installed plugin-capable MSYS2 UCRT64/MINGW64 GCC over a PATH
+   GCC that cannot load plugins (e.g. plain WinLibs). Compilers without plugin
+   support fall back cleanly to compiling without the plugin.
    `LU_NO_PLUGIN=1` disables plugin loading.
 
 Plugin arguments can be forwarded through `LU_PLUGIN_ARGS`:
@@ -75,7 +77,7 @@ make -C plugin
 g++ -O2 -fPIC -fno-rtti -fno-exceptions -std=gnu++17 -I plugin/stubs \
     -I "$(gcc -print-file-name=plugin)/include" -c plugin/lu_opt_plugin.cc -o plugin/lu_opt_plugin.o
 g++ -shared plugin/lu_opt_plugin.o -o plugin/lu_opt.dll \
-    "$(gcc -print-file-name=plugin)/cc1.exe.a" -static-libgcc -static-libstdc++
+    "$(gcc -print-file-name=plugin)/cc1.exe.a" -static -static-libgcc -static-libstdc++
 ```
 
 Then run `lucc` with MSYS2 UCRT64 `gcc` first on `PATH` (or set

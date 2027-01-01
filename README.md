@@ -17,6 +17,8 @@ a portable `.lubc` bytecode container (`build` / `runbytecode`).
   rebuilding benchmark binaries.
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
+- [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — numbered catalog of the
+  compiler, runtime, table, GC and GCC-plugin optimizations (100+ items).
 - [plugin/README.md](plugin/README.md) — Lu-specific GCC plugin
   (`lu_optimize` attribute + GIMPLE loop-hint pass), build/usage/status notes.
 
@@ -155,41 +157,40 @@ Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 `examples/README.md`.
 
 ## Benchmarks
-`bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best of 3 runs
-on Windows x64 (gcc 16.2 `-O2 -fwrapv`, Zig 0.17.1 `-O ReleaseFast`, Go 1.25.4):
+`bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best of 5 runs
+on Windows x64 (Lu: MSYS2 UCRT64 gcc 16.2 + `lu_opt` plugin default; C:
+gcc 16.2 `-O2 -fwrapv -s`; Zig 0.17.1 `-O ReleaseFast`; Go 1.25.4):
 
-| Benchmark | Lu | C (gcc -O2) | Zig (ReleaseFast) | Go 1.25 |
+| Benchmark | Lu + plugin | C (gcc -O2) | Zig (ReleaseFast) | Go 1.25 |
 |---|---:|---:|---:|---:|
-| `fib(40)` recursive | **135.5 ms** | 139.2 ms | 221.3 ms | 388.5 ms |
-| `while` sum loop (1e9 iters) | 5.0 ms | 5.1 ms | **4.7 ms** | 442.0 ms |
-| masked LCG loop (2e8 iters) | **7.6 ms** | 133.4 ms | 13.7 ms | 180.3 ms |
-| Mandelbrot 1000x1000, 100 iters | **65.7 ms** | 74.5 ms | 72.5 ms | 79.5 ms |
-| Sieve 10M (array preallocated) | 288.7 ms | **20.5 ms** | 23.6 ms | 29.3 ms |
-| Sieve 10M (sparse/hash table) | 297.3 ms | 20.5 ms | 23.6 ms | 3712.0 ms (map) |
+| `fib(40)` recursive | 143.4 ms | **135.6 ms** | 230.7 ms | 405.9 ms |
+| `while` sum loop (1e9 iters) | **5.8 ms** | 6.4 ms | 6.2 ms | 452.7 ms |
+| masked LCG loop (2e8 iters) | **8.9 ms** | 137.6 ms | 15.0 ms | 184.8 ms |
+| Mandelbrot 1000x1000, 100 iters | **65.9 ms** | 76.8 ms | 73.6 ms | 82.3 ms |
+| Sieve 10M (sparse integer table) | 74.5 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
+| Sieve 10M (array-preallocated table) | 104.2 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
+| Lu numeric `for` sum (1e9 iters) | 6.0 ms | — | — | — |
+| Go sieve using `map` | — | — | — | 4004.5 ms |
 
-Binary sizes (stripped for Lu/C): Lu ~21–23 KB, C ~20–21 KB, Zig ~860 KB,
-Go ~2.35 MB. Best of 3 runs on Windows x64. Notes:
+Notes:
 - The while-sum loop is closed-form optimized by gcc and LLVM; Go executes
   the loop. It mostly measures process startup on the optimized side.
-- Lu beats gcc C, Zig and Go on `fib` and Mandelbrot; the Lu-specific affine
-  loop transform puts the masked LCG at 7.6 ms (vs 13.7 ms Zig, 133.4 ms C,
-  180.3 ms Go).
-- Tables are still Lu's weak spot, but integer-key fast paths
-  (`rt_tbl_get_i`/`rt_tbl_set_i`, always-inlined, with bounded hole extension
-  so sparse positive integer keys stay in the array part) brought the sparse
-  10M sieve from 1286 ms down to ~297 ms. That is ~12–14x slower than a byte
-  array in C/Zig/Go (16-byte boxed `Val` cells dominate), and still ~12.5x
-  faster than Go's `map` in this test. Array-preallocated sieve is ~289 ms.
+- The masked LCG is optimized by the Lu-specific affine loop transform
+  (64-way closed-form chunking), much faster than generic C/Zig/Go.
+- Sieve tables now use **compact bool/nil array storage** (1 byte per boolean
+  slot instead of a 16-byte `Val`), transparent widening for non-boolean
+  values, boolean-literal store fast paths and direct truthiness reads.
+  This cut the sparse 10M sieve from 297 ms to **74.5 ms** (and from 1286 ms
+  before table fast paths) — ~4× faster than the previous Lu result and ~54×
+  faster than Go's `map`, though still ~3× slower than a raw byte array in C.
 - Benchmark sources are grouped by language: `bench/lu/*.lu`, `bench/c/*.c`,
-  `bench/zig/*.zig`, and `bench/go/*.go` (C uses `-O2 -fwrapv -s`, Zig
-  `-O ReleaseFast`, Go built with Go 1.25.4). See `bench/README.md` for
-  rebuild commands.
+  `bench/zig/*.zig`, and `bench/go/*.go`. See `bench/README.md` for rebuild
+  commands.
 - `lucc` does not ship a forked GCC; it is a Lu-specific optimizing
   front-end/compiler driver that lowers optimized C to the host gcc/clang.
-  A proper GCC plugin prototype lives in `plugin/`: it registers the
-  `lu_optimize` attribute emitted by Lu codegen and adds a GIMPLE pass after
-  `loopinit` that feeds GCC loop-unroll/vectorization hints for Lu functions
-  and `main`. It is built and loaded successfully with MSYS2 UCRT64 GCC 16.2
-  on Windows (and works with normal plugin-capable GCC on Unix); plain
-  WinLibs GCC lacks the required `cc1.exe.a`/plugin exports and is
-  auto-detected and skipped. See `plugin/README.md` and `LU_PLUGIN_ARGS`.
+  The GCC plugin (`plugin/`) is the default when available: it registers the
+  `lu_optimize` attribute on Lu functions and `main` and adds a GIMPLE pass
+  after `loopinit` with loop-unroll/vectorization hints. `lucc` prefers a
+  plugin-capable compiler (MSYS2 UCRT64 GCC on Windows) when the plugin is
+  built; plain WinLibs GCC is detected and compiles without the plugin.
+  See `docs/OPTIMIZATIONS.md` and `plugin/README.md`.

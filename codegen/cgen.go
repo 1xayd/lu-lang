@@ -2,6 +2,7 @@ package codegen
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -71,7 +72,7 @@ typedef struct Val {
     union { int64_t i; double f; bool b; Str* s; Tbl* t; Clo* fn; void* p; } u;
 } Val;
 typedef struct Entry { Val key; Val val; } Entry;
-struct Tbl { Val* arr; int64_t arrlen, arrcap; Entry* hash; int64_t hcap, hcount; };
+struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount; };
 typedef Val (*WrapFn)(void*, int, Val*);
 struct Clo { WrapFn fn; void* env; };
 enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE };
@@ -251,8 +252,22 @@ static bool rt_truthy(Val v) { return !(v.tag == T_NIL || (v.tag == T_BOOL && !v
 
 static Str* rt_tostr(Val v);
 static Str* rt_int_str(int64_t x) {
-    char buf[32]; int n = snprintf(buf, sizeof buf, "%lld.000000", (long long)x);
-    return rt_str_lit(buf, n);
+    char buf[32];
+    int pos = 0;
+    uint64_t u;
+    if (x < 0) {
+        buf[pos++] = '-';
+        u = (uint64_t)(-(x + 1)) + 1;
+    } else {
+        u = (uint64_t)x;
+    }
+    char tmp[24];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + (int)(u % 10)); u /= 10; } while (u);
+    while (n > 0) buf[pos++] = tmp[--n];
+    memcpy(buf + pos, ".000000", 7);
+    pos += 7;
+    return rt_str_lit(buf, pos);
 }
 static Str* rt_float_str(double x) {
     char buf[64]; int n = snprintf(buf, sizeof buf, "%.6f", x);
@@ -397,12 +412,53 @@ static void rt_tbl_rebuild_hash(Tbl* t) {
     }
     t->hash = ne;
 }
+/* Compact array storage: all-boolean array slots take one byte per element
+ * (0 = nil/hole, 1 = false, 2 = true) instead of a 16-byte boxed Val.
+ * If a non-boolean value is later stored, the array transparently widens to
+ * boxed Val storage.  This makes dense boolean tables (e.g. sieve flags)
+ * 16x smaller and much more cache-friendly while preserving exact semantics. */
+#define LU_ARR_VAL 1
+#define LU_ARR_BOOL 2
+static inline Val rt_bool_arr_get(uint8_t b) {
+    if (b == 0) return rt_nil();
+    Val v = rt_nil(); v.tag = T_BOOL; v.u.b = (b == 2); return v;
+}
+static inline uint8_t rt_bool_arr_code(Val v) {
+    if (v.tag == T_NIL) return 0;
+    return v.u.b ? 2 : 1;
+}
+static void rt_tbl_arr_to_val(Tbl* t) {
+    if (t->arrkind != LU_ARR_BOOL) return;
+    int64_t nc = t->arrcap ? t->arrcap : 8;
+    Val* na = (Val*)gc_calloc((size_t)nc, sizeof(Val));
+    if (t->barr) for (int64_t i = 0; i < t->arrlen; i++) na[i] = rt_bool_arr_get(t->barr[i]);
+    t->arr = na; t->barr = NULL; t->arrkind = LU_ARR_VAL;
+}
+static inline __attribute__((always_inline)) Val rt_tbl_arr_get(Tbl* t, int64_t i) {
+    if (t->arrkind == LU_ARR_BOOL) return rt_bool_arr_get(t->barr[i]);
+    return t->arr[i];
+}
+static inline __attribute__((always_inline)) void rt_tbl_arr_set(Tbl* t, int64_t i, Val v) {
+    if (t->arrkind == LU_ARR_BOOL) {
+        if (v.tag == T_BOOL || v.tag == T_NIL) { t->barr[i] = rt_bool_arr_code(v); return; }
+        rt_tbl_arr_to_val(t);
+    }
+    t->arr[i] = v;
+}
 static void rt_tbl_grow_arr(Tbl* t, int64_t need) {
     int64_t nc = t->arrcap ? t->arrcap : 8;
     while (nc < need) nc *= 2;
-    Val* na = (Val*)gc_calloc((size_t)nc, sizeof(Val));
-    if (t->arr && t->arrlen) memcpy(na, t->arr, (size_t)t->arrlen * sizeof(Val));
-    t->arr = na; t->arrcap = nc;
+    if (t->arrkind == LU_ARR_BOOL) {
+        uint8_t* nb = (uint8_t*)gc_calloc((size_t)nc, 1);
+        if (t->barr && t->arrlen) memcpy(nb, t->barr, (size_t)t->arrlen);
+        t->barr = nb;
+    } else {
+        if (t->arrkind == 0) t->arrkind = LU_ARR_VAL;
+        Val* na = (Val*)gc_calloc((size_t)nc, sizeof(Val));
+        if (t->arr && t->arrlen) memcpy(na, t->arr, (size_t)t->arrlen * sizeof(Val));
+        t->arr = na;
+    }
+    t->arrcap = nc;
 }
 static void rt_tbl_migrate_hash(Tbl* t, int64_t oldlen, int64_t newlen) {
     if (t->hcount <= 0 || !t->hcap) return;
@@ -412,7 +468,7 @@ static void rt_tbl_migrate_hash(Tbl* t, int64_t oldlen, int64_t newlen) {
         if (e->key.tag == T_INT) {
             int64_t k = e->key.u.i;
             if (k > oldlen && k <= newlen) {
-                t->arr[k - 1] = e->val;
+                rt_tbl_arr_set(t, k - 1, e->val);
                 e->key.tag = T_NIL;
                 t->hcount--;
                 moved = 1;
@@ -424,15 +480,20 @@ static void rt_tbl_migrate_hash(Tbl* t, int64_t oldlen, int64_t newlen) {
 /* Specialized integer-key fast paths used by generated code. */
 static inline __attribute__((always_inline)) void rt_tbl_set_i(Tbl* t, int64_t k, Val v) {
     if (k >= 1) {
-        if (k <= t->arrlen) { t->arr[k - 1] = v; return; }
+        if (k <= t->arrlen) { rt_tbl_arr_set(t, k - 1, v); return; }
         int64_t gap = k - t->arrlen;
         if (gap <= 1024) {
             int64_t oldlen = t->arrlen;
+            if (t->arrkind == 0)
+                t->arrkind = (v.tag == T_BOOL || v.tag == T_NIL) ? LU_ARR_BOOL : LU_ARR_VAL;
+            if (t->arrkind == LU_ARR_BOOL && v.tag != T_BOOL && v.tag != T_NIL)
+                rt_tbl_arr_to_val(t);
             if (k > t->arrcap) rt_tbl_grow_arr(t, k);
-            for (int64_t i = oldlen; i < k; i++) t->arr[i] = rt_nil();
+            if (t->arrkind == LU_ARR_BOOL) memset(t->barr + oldlen, 0, (size_t)(k - oldlen));
+            else for (int64_t i = oldlen; i < k; i++) t->arr[i] = rt_nil();
             t->arrlen = k;
             if (t->hcount > 0) rt_tbl_migrate_hash(t, oldlen, k);
-            t->arr[k - 1] = v;
+            rt_tbl_arr_set(t, k - 1, v);
             return;
         }
     }
@@ -448,6 +509,13 @@ static inline __attribute__((always_inline)) void rt_tbl_set_i(Tbl* t, int64_t k
     t->hash[idx].val = v;
     t->hcount++;
 }
+static inline __attribute__((always_inline)) void rt_tbl_set_b_i(Tbl* t, int64_t k, bool b) {
+    if (k >= 1 && k <= t->arrlen && t->arrkind == LU_ARR_BOOL) {
+        t->barr[k - 1] = b ? 2 : 1;
+        return;
+    }
+    rt_tbl_set_i(t, k, rt_box_bool(b));
+}
 static void rt_tbl_set(Tbl* t, Val k, Val v) {
     k = rt_norm_key(k);
     if (k.tag == T_INT) { rt_tbl_set_i(t, k.u.i, v); return; }
@@ -462,7 +530,7 @@ static void rt_tbl_set(Tbl* t, Val k, Val v) {
     t->hcount++;
 }
 static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k) {
-    if (k >= 1 && k <= t->arrlen) return t->arr[k - 1];
+    if (k >= 1 && k <= t->arrlen) return rt_tbl_arr_get(t, k - 1);
     if (!t->hcap) return rt_nil();
     uint64_t h = (uint64_t)k * 11400714819323198485ull;
     int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
@@ -473,6 +541,13 @@ static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k)
         idx = (idx + 1) & mask;
     }
     return rt_nil();
+}
+static inline __attribute__((always_inline)) bool rt_tbl_truthy_i(Tbl* t, int64_t k) {
+    if (k >= 1 && k <= t->arrlen) {
+        if (t->arrkind == LU_ARR_BOOL) return t->barr[k - 1] == 2;
+        return rt_truthy(t->arr[k - 1]);
+    }
+    return rt_truthy(rt_tbl_get_i(t, k));
 }
 static Val rt_tbl_get(Tbl* t, Val k) {
     k = rt_norm_key(k);
@@ -489,18 +564,23 @@ static Val rt_tbl_get(Tbl* t, Val k) {
 static void rt_tbl_insert(Tbl* t, Val v) { rt_tbl_set(t, rt_box_int(t->arrlen + 1), v); }
 static Val rt_tbl_remove(Tbl* t) {
     if (t->arrlen <= 0) return rt_nil();
-    t->arrlen--; return t->arr[t->arrlen];
+    t->arrlen--; return rt_tbl_arr_get(t, t->arrlen);
 }
 static Str* rt_tbl_concat(Tbl* t, Str* sep) {
     Str* out = rt_str_lit("", 0);
     for (int64_t i=0;i<t->arrlen;i++) {
-        Str* s = rt_tostr(t->arr[i]);
+        Str* s = rt_tostr(rt_tbl_arr_get(t, i));
         if (i > 0 && sep->len > 0) out = rt_str_concat(out, sep);
         out = rt_str_concat(out, s);
     }
     return out;
 }
-static void rt_tbl_clear(Tbl* t) { t->arrlen = 0; t->hcount = 0; if (t->hash) memset(t->hash, 0, (size_t)t->hcap * sizeof(Entry)); }
+static void rt_tbl_clear(Tbl* t) {
+    t->arrlen = 0; t->arrcap = 0; t->arrkind = 0;
+    t->arr = NULL; t->barr = NULL;
+    t->hcount = 0;
+    if (t->hash) memset(t->hash, 0, (size_t)t->hcap * sizeof(Entry));
+}
 
 static Val rt_index_get(Val x, Val k) {
     if (x.tag == T_TABLE) return rt_tbl_get(x.u.t, k);
@@ -1274,9 +1354,352 @@ func cDefaultC(t Type) string {
 
 // ---------------- expressions ----------------
 
+// constVal is a compile-time constant produced by evalConst.
+type constKind uint8
+
+const (
+	ckInt constKind = iota + 1
+	ckFloat
+	ckBool
+	ckString
+	ckNil
+)
+
+type constVal struct {
+	k constKind
+	i int64
+	f float64
+	b bool
+	s string
+}
+
+func constTruthy(c constVal) bool {
+	return !(c.k == ckNil || (c.k == ckBool && !c.b))
+}
+
+func constNum(c constVal) (float64, bool) {
+	switch c.k {
+	case ckInt:
+		return float64(c.i), true
+	case ckFloat:
+		return c.f, true
+	}
+	return 0, false
+}
+
+func constFmod(x, y float64) float64 {
+	r := math.Mod(x, y)
+	if r != 0 && ((r < 0) != (y < 0)) {
+		r += y
+	}
+	if r == 0 {
+		r = 0
+	}
+	return r
+}
+
+// evalConst evaluates side-effect-free literal expressions at compile time.
+func evalConst(e ast.Expr) (constVal, bool) {
+	switch x := e.(type) {
+	case *ast.IntLit:
+		return constVal{k: ckInt, i: x.Value}, true
+	case *ast.FloatLit:
+		return constVal{k: ckFloat, f: x.Value}, true
+	case *ast.StringLit:
+		return constVal{k: ckString, s: x.Value}, true
+	case *ast.BoolLit:
+		return constVal{k: ckBool, b: x.Value}, true
+	case *ast.NilLit:
+		return constVal{k: ckNil}, true
+	case *ast.UnaryExpr:
+		c, ok := evalConst(x.X)
+		if !ok {
+			return constVal{}, false
+		}
+		switch x.Op {
+		case "-":
+			if c.k == ckInt {
+				return constVal{k: ckInt, i: int64(0 - uint64(c.i))}, true
+			}
+			if c.k == ckFloat {
+				return constVal{k: ckFloat, f: -c.f}, true
+			}
+		case "~":
+			if c.k == ckInt {
+				return constVal{k: ckInt, i: ^c.i}, true
+			}
+		case "not":
+			return constVal{k: ckBool, b: !constTruthy(c)}, true
+		case "#":
+			if c.k == ckString {
+				return constVal{k: ckInt, i: int64(len(c.s))}, true
+			}
+		}
+	case *ast.BinaryExpr:
+		l, ok := evalConst(x.Left)
+		if !ok {
+			return constVal{}, false
+		}
+		r, ok := evalConst(x.Right)
+		if !ok {
+			return constVal{}, false
+		}
+		if x.Op == "and" || x.Op == "or" {
+			if x.Op == "and" {
+				if !constTruthy(l) {
+					return l, true
+				}
+				return r, true
+			}
+			if constTruthy(l) {
+				return l, true
+			}
+			return r, true
+		}
+		switch x.Op {
+		case "+", "-", "*":
+			if l.k == ckInt && r.k == ckInt {
+				switch x.Op {
+				case "+":
+					return constVal{k: ckInt, i: int64(uint64(l.i) + uint64(r.i))}, true
+				case "-":
+					return constVal{k: ckInt, i: int64(uint64(l.i) - uint64(r.i))}, true
+				case "*":
+					return constVal{k: ckInt, i: int64(uint64(l.i) * uint64(r.i))}, true
+				}
+			}
+			lf, lfok := constNum(l)
+			rf, rfok := constNum(r)
+			if lfok && rfok {
+				switch x.Op {
+				case "+":
+					return constVal{k: ckFloat, f: lf + rf}, true
+				case "-":
+					return constVal{k: ckFloat, f: lf - rf}, true
+				case "*":
+					return constVal{k: ckFloat, f: lf * rf}, true
+				}
+			}
+		case "/":
+			lf, lfok := constNum(l)
+			rf, rfok := constNum(r)
+			if lfok && rfok {
+				return constVal{k: ckFloat, f: lf / rf}, true
+			}
+		case "//":
+			if l.k == ckInt && r.k == ckInt {
+				if r.i == 0 {
+					return constVal{}, false
+				}
+				a, b := l.i, r.i
+				if a == math.MinInt64 && b == -1 {
+					return constVal{k: ckInt, i: math.MinInt64}, true
+				}
+				q := a / b
+				if a%b != 0 && (a < 0) != (b < 0) {
+					q--
+				}
+				return constVal{k: ckInt, i: q}, true
+			}
+			lf, lfok := constNum(l)
+			rf, rfok := constNum(r)
+			if lfok && rfok {
+				return constVal{k: ckFloat, f: math.Floor(lf / rf)}, true
+			}
+		case "%":
+			if l.k == ckInt && r.k == ckInt {
+				if r.i == 0 {
+					return constVal{}, false
+				}
+				a, b := l.i, r.i
+				if a == math.MinInt64 && b == -1 {
+					return constVal{k: ckInt, i: 0}, true
+				}
+				rem := a % b
+				if rem != 0 && (rem < 0) != (b < 0) {
+					rem += b
+				}
+				return constVal{k: ckInt, i: rem}, true
+			}
+			lf, lfok := constNum(l)
+			rf, rfok := constNum(r)
+			if lfok && rfok {
+				return constVal{k: ckFloat, f: constFmod(lf, rf)}, true
+			}
+		case "^":
+			lf, lfok := constNum(l)
+			rf, rfok := constNum(r)
+			if lfok && rfok {
+				return constVal{k: ckFloat, f: math.Pow(lf, rf)}, true
+			}
+		case "&", "|", "~", "<<", ">>":
+			if l.k == ckInt && r.k == ckInt {
+				switch x.Op {
+				case "&":
+					return constVal{k: ckInt, i: l.i & r.i}, true
+				case "|":
+					return constVal{k: ckInt, i: l.i | r.i}, true
+				case "~":
+					return constVal{k: ckInt, i: l.i ^ r.i}, true
+				case "<<":
+					return constVal{k: ckInt, i: int64(uint64(l.i) << (uint64(r.i) & 63))}, true
+				case ">>":
+					return constVal{k: ckInt, i: int64(uint64(l.i) >> (uint64(r.i) & 63))}, true
+				}
+			}
+		case "..":
+			if l.k == ckString && r.k == ckString {
+				return constVal{k: ckString, s: l.s + r.s}, true
+			}
+		case "==", "~=", "<", "<=", ">", ">=":
+			if x.Op == "==" || x.Op == "~=" {
+				eq, ok := constEq(l, r)
+				if !ok {
+					return constVal{}, false
+				}
+				if x.Op == "~=" {
+					eq = !eq
+				}
+				return constVal{k: ckBool, b: eq}, true
+			}
+			cmp, ok := constCompare(l, r)
+			if !ok {
+				return constVal{}, false
+			}
+			var b bool
+			switch x.Op {
+			case "<":
+				b = cmp < 0
+			case "<=":
+				b = cmp <= 0
+			case ">":
+				b = cmp > 0
+			case ">=":
+				b = cmp >= 0
+			}
+			return constVal{k: ckBool, b: b}, true
+		}
+	}
+	return constVal{}, false
+}
+
+func constEq(l, r constVal) (bool, bool) {
+	if l.k == ckInt && r.k == ckInt {
+		return l.i == r.i, true
+	}
+	if l.k == ckFloat && r.k == ckFloat {
+		return l.f == r.f, true
+	}
+	if (l.k == ckInt || l.k == ckFloat) && (r.k == ckInt || r.k == ckFloat) {
+		return false, false // mixed int/float uses runtime exact comparison
+	}
+	if l.k == ckString && r.k == ckString {
+		return l.s == r.s, true
+	}
+	if l.k == ckBool && r.k == ckBool {
+		return l.b == r.b, true
+	}
+	if l.k == ckNil && r.k == ckNil {
+		return true, true
+	}
+	// Equality across unrelated types is false in Lu (e.g. bool vs number).
+	return false, true
+}
+
+func constCompare(l, r constVal) (int, bool) {
+	if l.k == ckInt && r.k == ckInt {
+		if l.i < r.i {
+			return -1, true
+		}
+		if l.i > r.i {
+			return 1, true
+		}
+		return 0, true
+	}
+	if l.k == ckFloat && r.k == ckFloat {
+		if math.IsNaN(l.f) || math.IsNaN(r.f) {
+			return 2, true
+		}
+		if l.f < r.f {
+			return -1, true
+		}
+		if l.f > r.f {
+			return 1, true
+		}
+		return 0, true
+	}
+	if l.k == ckString && r.k == ckString {
+		return strings.Compare(l.s, r.s), true
+	}
+	return 0, false
+}
+
+func cIntLiteral(v int64) string {
+	if v == math.MinInt64 {
+		return "INT64_MIN"
+	}
+	if v < 0 {
+		return fmt.Sprintf("(-INT64_C(%d))", uint64(-v))
+	}
+	return fmt.Sprintf("INT64_C(%d)", v)
+}
+
+func cFloatLiteral(f float64) string {
+	if math.IsNaN(f) {
+		return "NAN"
+	}
+	if math.IsInf(f, 1) {
+		return "INFINITY"
+	}
+	if math.IsInf(f, -1) {
+		return "(-INFINITY)"
+	}
+	if f == 0 {
+		if math.Signbit(f) {
+			return "(-0.0)"
+		}
+		return "0.0"
+	}
+	return fmt.Sprintf("((double)(%s))", strconv.FormatFloat(f, 'g', 17, 64))
+}
+
+func pow2Shift(v int64) (int, bool) {
+	if v <= 0 || v&(v-1) != 0 {
+		return 0, false
+	}
+	k := 0
+	for v > 1 {
+		v >>= 1
+		k++
+	}
+	return k, true
+}
+
+func (g *cgen) emitConstVal(c constVal) (string, Type) {
+	switch c.k {
+	case ckInt:
+		return cIntLiteral(c.i), Type{K: KInt}
+	case ckFloat:
+		return cFloatLiteral(c.f), Type{K: KFloat}
+	case ckBool:
+		if c.b {
+			return "true", Type{K: KBool}
+		}
+		return "false", Type{K: KBool}
+	case ckString:
+		return g.strLit(c.s), Type{K: KString}
+	default:
+		return "rt_nil()", Type{K: KNil}
+	}
+}
+
 // emitExpr generates statements for e and returns a C operand expression + its type.
 func (g *cgen) emitExpr(e ast.Expr) (string, Type, error) {
 	fn := g.curFn
+	if c, ok := evalConst(e); ok {
+		v, t := g.emitConstVal(c)
+		return v, t, nil
+	}
 	switch x := e.(type) {
 	case *ast.IntLit:
 		return fmt.Sprintf("INT64_C(%d)", x.Value), Type{K: KInt}, nil
@@ -1337,8 +1760,13 @@ func (g *cgen) emitTableLit(x *ast.TableLit) (string, Type, error) {
 			if err != nil {
 				return "", Type{}, err
 			}
-			vv = g.coerce(vv, vt, Type{K: KAny})
-			g.line("rt_tbl_set_i(%s, %d, %s);", tbl, arrIdx, vv)
+			if vt.K == KBool {
+				bv := g.coerce(vv, vt, Type{K: KBool})
+				g.line("rt_tbl_set_b_i(%s, %d, %s);", tbl, arrIdx, bv)
+			} else {
+				vv = g.coerce(vv, vt, Type{K: KAny})
+				g.line("rt_tbl_set_i(%s, %d, %s);", tbl, arrIdx, vv)
+			}
 			arrIdx++
 		} else {
 			kv, kt, err := g.emitExpr(f.Key)
@@ -1410,6 +1838,36 @@ func (g *cgen) emitIndexGet(x *ast.IndexExpr) (string, Type, error) {
 func (g *cgen) emitUnary(x *ast.UnaryExpr) (string, Type, error) {
 	fn := g.curFn
 	rt := g.r.exprType(fn, x)
+	// Double boolean negation on a known bool is identity; double int
+	// negation / bitwise NOT cancel out.
+	if x.Op == "not" {
+		if inner, ok := x.X.(*ast.UnaryExpr); ok && inner.Op == "not" {
+			if g.r.exprType(fn, inner.X).K == KBool {
+				return g.emitExpr(inner.X)
+			}
+		}
+	}
+	if x.Op == "-" {
+		if inner, ok := x.X.(*ast.UnaryExpr); ok && inner.Op == "-" {
+			if g.r.exprType(fn, inner.X).K == KInt {
+				return g.emitExpr(inner.X)
+			}
+		}
+	}
+	if x.Op == "~" {
+		if inner, ok := x.X.(*ast.UnaryExpr); ok && inner.Op == "~" {
+			if g.r.exprType(fn, inner.X).K == KInt {
+				return g.emitExpr(inner.X)
+			}
+		}
+	}
+	if x.Op == "not" {
+		c, err := g.emitCondExpr(x.X)
+		if err != nil {
+			return "", Type{}, err
+		}
+		return fmt.Sprintf("(!(%s))", c), Type{K: KBool}, nil
+	}
 	v, vt, err := g.emitExpr(x.X)
 	if err != nil {
 		return "", Type{}, err
@@ -1472,6 +1930,46 @@ func (g *cgen) condC(v string, t Type) (string, error) {
 	}
 }
 
+// emitCondExpr emits a boolean condition directly, avoiding boxed Val
+// round-trips for common Lu idioms such as `if t[i]` / `if not t[i]`.
+func (g *cgen) emitCondExpr(e ast.Expr) (string, error) {
+	if u, ok := e.(*ast.UnaryExpr); ok && u.Op == "not" {
+		c, err := g.emitCondExpr(u.X)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("(!(%s))", c), nil
+	}
+	if idx, ok := e.(*ast.IndexExpr); ok {
+		xt := g.r.exprType(g.curFn, idx.X)
+		if xt.K == KTable {
+			xv, _, err := g.emitExpr(idx.X)
+			if err != nil {
+				return "", err
+			}
+			kv, kt, err := g.emitExpr(idx.Index)
+			if err != nil {
+				return "", err
+			}
+			if kt.K == KInt {
+				ki := g.coerce(kv, kt, Type{K: KInt})
+				res := g.newTemp("bool")
+				g.line("%s = rt_tbl_truthy_i(%s, %s);", res, xv, ki)
+				return res, nil
+			}
+			ka := g.coerce(kv, kt, Type{K: KAny})
+			resVal := g.newTemp("Val")
+			g.line("%s = rt_tbl_get(%s, %s);", resVal, xv, ka)
+			return fmt.Sprintf("rt_truthy(%s)", resVal), nil
+		}
+	}
+	v, t, err := g.emitExpr(e)
+	if err != nil {
+		return "", err
+	}
+	return g.condC(v, t)
+}
+
 func (g *cgen) emitBinary(x *ast.BinaryExpr) (string, Type, error) {
 	fn := g.curFn
 	rt := g.r.exprType(fn, x)
@@ -1489,6 +1987,14 @@ func (g *cgen) emitBinary(x *ast.BinaryExpr) (string, Type, error) {
 	}
 	switch x.Op {
 	case "..":
+		lc, lok := evalConst(x.Left)
+		rc, rok := evalConst(x.Right)
+		if rok && rc.k == ckString && rc.s == "" {
+			return g.toStrVal(lv, lt), Type{K: KString}, nil
+		}
+		if lok && lc.k == ckString && lc.s == "" {
+			return g.toStrVal(rv, rt2), Type{K: KString}, nil
+		}
 		ls := g.toStrVal(lv, lt)
 		rs := g.toStrVal(rv, rt2)
 		res := g.newTemp("Str*")
@@ -1496,6 +2002,90 @@ func (g *cgen) emitBinary(x *ast.BinaryExpr) (string, Type, error) {
 		return res, Type{K: KString}, nil
 	case "==", "~=", "<", "<=", ">", ">=":
 		return g.emitCompareValue(x.Op, lv, lt, rv, rt2)
+	}
+	// Integer peepholes. Both operands have already been emitted, so this only
+	// removes redundant arithmetic and never drops side effects.
+	if lt.K == KInt && rt2.K == KInt && rt.K == KInt {
+		lc, lok := evalConst(x.Left)
+		rc, rok := evalConst(x.Right)
+		if rok && rc.k == ckInt {
+			v := rc.i
+			switch x.Op {
+			case "+", "-", "|", "~":
+				if v == 0 {
+					return lv, Type{K: KInt}, nil
+				}
+			case "*":
+				if v == 1 {
+					return lv, Type{K: KInt}, nil
+				}
+				if v == 0 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+				if k, ok := pow2Shift(v); ok && k > 0 && k < 63 {
+					res := g.newTemp("int64_t")
+					g.line("%s = (int64_t)((uint64_t)(%s) << %d);", res, lv, k)
+					return res, Type{K: KInt}, nil
+				}
+			case "//":
+				if v == 1 {
+					return lv, Type{K: KInt}, nil
+				}
+			case "%":
+				if v == 1 || v == -1 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+			case "&":
+				if v == -1 {
+					return lv, Type{K: KInt}, nil
+				}
+				if v == 0 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+			case "<<", ">>":
+				if (v & 63) == 0 {
+					return lv, Type{K: KInt}, nil
+				}
+			}
+		}
+		if lok && lc.k == ckInt {
+			v := lc.i
+			switch x.Op {
+			case "+", "|", "~":
+				if v == 0 {
+					return rv, Type{K: KInt}, nil
+				}
+			case "-":
+				if v == 0 {
+					res := g.newTemp("int64_t")
+					g.line("%s = -(%s);", res, rv)
+					return res, Type{K: KInt}, nil
+				}
+			case "*":
+				if v == 1 {
+					return rv, Type{K: KInt}, nil
+				}
+				if v == 0 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+				if k, ok := pow2Shift(v); ok && k > 0 && k < 63 {
+					res := g.newTemp("int64_t")
+					g.line("%s = (int64_t)((uint64_t)(%s) << %d);", res, rv, k)
+					return res, Type{K: KInt}, nil
+				}
+			case "&":
+				if v == -1 {
+					return rv, Type{K: KInt}, nil
+				}
+				if v == 0 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+			case "<<", ">>":
+				if v == 0 {
+					return "INT64_C(0)", Type{K: KInt}, nil
+				}
+			}
+		}
 	}
 	return g.emitArith(x.Op, lv, lt, rv, rt2, rt)
 }
@@ -1518,6 +2108,16 @@ func (g *cgen) toStrVal(v string, t Type) string {
 }
 
 func (g *cgen) emitLogical(x *ast.BinaryExpr, rt Type) (string, Type, error) {
+	// Constant left operand: either skip the right side (short-circuit result)
+	// or collapse to the right operand directly.
+	if lc, ok := evalConst(x.Left); ok {
+		truth := constTruthy(lc)
+		if (x.Op == "and" && !truth) || (x.Op == "or" && truth) {
+			v, t := g.emitConstVal(lc)
+			return v, t, nil
+		}
+		return g.emitExpr(x.Right)
+	}
 	// Result Bool: short-circuit into a bool temp.
 	if rt.K == KBool {
 		res := g.newTemp("bool")
@@ -1683,6 +2283,14 @@ func (g *cgen) emitCompareValue(op string, lv string, lt Type, rv string, rt2 Ty
 		case ">=":
 			g.line("%s = rt_str_cmp(%s, %s) >= 0;", res, lv, rv)
 		}
+		return res, Type{K: KBool}, nil
+	}
+	if lt.K == KBool && rt2.K == KBool && (op == "==" || op == "~=") {
+		cop := "=="
+		if op == "~=" {
+			cop = "!="
+		}
+		g.line("%s = (%s %s %s);", res, lv, cop, rv)
 		return res, Type{K: KBool}, nil
 	}
 	// Dynamic path: handles Any/Unknown values, exact mixed int/float
@@ -2477,17 +3085,40 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		if len(s.Clauses) == 0 {
 			return nil
 		}
+		// Constant-condition branch elimination.
+		clauses := s.Clauses
+		start := 0
+		for start < len(clauses) {
+			c, ok := evalConst(clauses[start].Cond)
+			if !ok {
+				break
+			}
+			if constTruthy(c) {
+				for _, b := range clauses[start].Body {
+					if err := g.genStmt(b); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			start++
+		}
+		if start >= len(clauses) {
+			for _, b := range s.Else {
+				if err := g.genStmt(b); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		clauses = clauses[start:]
 		// Each elseif condition is evaluated inside the else block of the
 		// previous clause. That keeps any temporaries declared while emitting
 		// the condition in the right C scope and preserves lazy evaluation.
 		var genClause func(i int) error
 		genClause = func(i int) error {
-			cl := s.Clauses[i]
-			cv, ct, err := g.emitExpr(cl.Cond)
-			if err != nil {
-				return err
-			}
-			cc, err := g.condC(cv, ct)
+			cl := clauses[i]
+			cc, err := g.emitCondExpr(cl.Cond)
 			if err != nil {
 				return err
 			}
@@ -2499,7 +3130,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 				}
 			}
 			g.indent--
-			if i+1 < len(s.Clauses) {
+			if i+1 < len(clauses) {
 				g.line("} else {")
 				g.indent++
 				if err := genClause(i + 1); err != nil {
@@ -2524,18 +3155,23 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		}
 		return genClause(0)
 	case *ast.WhileStmt:
+		always := false
+		if c, ok := evalConst(s.Cond); ok {
+			if !constTruthy(c) {
+				return nil // while false / while nil
+			}
+			always = true
+		}
 		contL := g.newLabel()
 		breakL := g.newLabel()
 		g.line("L%d: ;", contL)
-		cv, ct, err := g.emitExpr(s.Cond)
-		if err != nil {
-			return err
+		if !always {
+			cc, err := g.emitCondExpr(s.Cond)
+			if err != nil {
+				return err
+			}
+			g.line("if (!(%s)) goto L%d;", cc, breakL)
 		}
-		cc, err := g.condC(cv, ct)
-		if err != nil {
-			return err
-		}
-		g.line("if (!(%s)) goto L%d;", cc, breakL)
 		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: contL})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
@@ -2559,11 +3195,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		}
 		g.loopStack = g.loopStack[:len(g.loopStack)-1]
 		g.line("L%d: ;", condL)
-		cv, ct, err := g.emitExpr(s.Cond)
-		if err != nil {
-			return err
-		}
-		cc, err := g.condC(cv, ct)
+		cc, err := g.emitCondExpr(s.Cond)
 		if err != nil {
 			return err
 		}
@@ -2610,6 +3242,12 @@ func (g *cgen) genAssignTarget(tgt ast.Expr, val string, valT Type) error {
 		kv, kt, err := g.emitExpr(t.Index)
 		if err != nil {
 			return err
+		}
+		if xt.K == KTable && kt.K == KInt && valT.K == KBool {
+			ki := g.coerce(kv, kt, Type{K: KInt})
+			bv := g.coerce(val, valT, Type{K: KBool})
+			g.line("rt_tbl_set_b_i(%s, %s, %s);", xv, ki, bv)
+			return nil
 		}
 		va := g.coerce(val, valT, Type{K: KAny})
 		if xt.K == KTable {

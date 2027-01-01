@@ -265,11 +265,18 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 	if err := os.WriteFile(cpath, []byte(csrc), 0o644); err != nil {
 		return err
 	}
-	ccs := []string{"gcc", "cc", "clang"}
-	if cc := os.Getenv("CC"); cc != "" {
-		ccs = append([]string{cc}, ccs...)
-	}
 	pluginArgs, explicitPlugin := luPluginFlags()
+	var ccs []string
+	if cc := os.Getenv("CC"); cc != "" {
+		ccs = append(ccs, cc)
+	}
+	if len(pluginArgs) > 0 && runtime.GOOS == "windows" && os.Getenv("CC") == "" {
+		// When the Lu plugin is available, make it the default by preferring a
+		// plugin-capable GCC over a PATH gcc that cannot load plugins (e.g.
+		// WinLibs) .
+		ccs = append(ccs, pluginCapableGCCs()...)
+	}
+	ccs = append(ccs, "gcc", "cc", "clang")
 	var lastErr error
 	for _, cc := range ccs {
 		if _, err := exec.LookPath(cc); err != nil {
@@ -310,6 +317,7 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		var errs []string
 		for _, args := range attempts {
 			cmd := exec.Command(cc, args...)
+			cmd.Env = compilerEnv(cc)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				return nil
@@ -319,6 +327,62 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		return fmt.Errorf("C compiler %s failed:\n%s", cc, strings.Join(errs, "\n"))
 	}
 	return fmt.Errorf("no C compiler found (tried gcc, cc, clang): %v", lastErr)
+}
+
+// compilerEnv returns the current environment with the compiler's own
+// directory prepended to PATH. This lets a compiler selected by absolute
+// path (e.g. MSYS2 UCRT64 gcc) find its runtime DLLs and plugin dependencies
+// even when that directory is not on the user's PATH.
+func compilerEnv(cc string) []string {
+	p, err := exec.LookPath(cc)
+	if err != nil {
+		return nil
+	}
+	dir := filepath.Dir(p)
+	oldPath := os.Getenv("PATH")
+	env := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env, "PATH="+dir+string(os.PathListSeparator)+oldPath)
+	return env
+}
+
+// pluginCapableGCCs finds GCC executables on Windows that ship the plugin
+// import library (MSYS2 UCRT64/MINGW64 and any plugin-capable gcc on PATH).
+func pluginCapableGCCs() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" || seen[p] {
+			return
+		}
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			return
+		}
+		if !compilerHasPluginImportLib(p) {
+			return
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir != "" {
+			add(filepath.Join(dir, "gcc.exe"))
+		}
+	}
+	add(`C:\msys64\ucrt64\bin\gcc.exe`)
+	add(`C:\msys64\mingw64\bin\gcc.exe`)
+	add(`C:\msys64\clang64\bin\gcc.exe`)
+	if root := os.Getenv("MSYS2_ROOT"); root != "" {
+		add(filepath.Join(root, "ucrt64", "bin", "gcc.exe"))
+		add(filepath.Join(root, "mingw64", "bin", "gcc.exe"))
+	}
+	return out
 }
 
 // compilerHasPluginImportLib reports whether cc's GCC plugin directory ships

@@ -25,7 +25,7 @@ ifeq ($(OS),Windows_NT)
   CXXFLAGS += -I stubs
   # GCC on Windows requires the cc1.exe import library (ships with MSYS2's
   # mingw-w64-*-gcc-plugin package). Plain WinLibs builds do not provide it.
-  PLUGIN_LIBS := "$(PLUGIN_DIR)/cc1.exe.a" -static-libgcc -static-libstdc++
+  PLUGIN_LIBS := "$(PLUGIN_DIR)/cc1.exe.a" -static -static-libgcc -static-libstdc++
 else
   PLUGIN_TARGET := lu_opt.so
   PLUGIN_LIBS :=

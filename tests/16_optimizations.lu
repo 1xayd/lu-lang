@@ -1,0 +1,50 @@
+-- Optimization / compact-table regression checks
+print(1 + 2 * 3, 10 // 3, -7 // 2, -7 % 2, 7 % -2, 1 << 3, ~0, 0xFF & 0x0F)
+print(1.5 + 2.5, 5.0 // 2.0, (-5.5) % 2.0, 2.0 ^ 10.0)
+print("ab" .. "cd", #("hello"), "x" .. "")
+print(false == 0, true ~= 1, false == false, not not true)
+local x = 5
+print(x + 0, x * 1, x * 8, 0 - x, x // 1, x % 1)
+print(x & -1, x & 0, x | 0, x ~ 0, x << 0, x >> 0)
+if false then print("bad") else print("ok") end
+local n = 0
+while false do n = n + 1 end
+print(n)
+if true then print("yes") end
+local calls = 0
+local function bump()
+    calls = calls + 1
+    return 7
+end
+print(false and bump(), calls)
+print(true or bump(), calls)
+print(true and bump(), calls)
+print(false or bump(), calls)
+local t = {}
+t[1] = true
+t[2] = false
+t[3] = true
+t[3] = 99
+print(t[1], t[2], t[3])
+local u = {}
+u[2] = false
+u[1] = true
+print(u[1], u[2], u[3] == nil)
+for k, v in pairs(u) do print(k, v) end
+-- EXPECT: 7.000000	3.000000	-4.000000	1.000000	-1.000000	8.000000	-1.000000	15.000000
+-- EXPECT: 4.000000	2.000000	0.500000	1024.000000
+-- EXPECT: abcd	5.000000	x
+-- EXPECT: false	true	true	true
+-- EXPECT: 5.000000	5.000000	40.000000	-5.000000	5.000000	0.000000
+-- EXPECT: 5.000000	0.000000	5.000000	5.000000	5.000000	5.000000
+-- EXPECT: ok
+-- EXPECT: 0.000000
+-- EXPECT: yes
+-- EXPECT: false	0.000000
+-- EXPECT: true	0.000000
+-- EXPECT: 7.000000	1.000000
+-- EXPECT: 7.000000	2.000000
+-- EXPECT: true	false	99.000000
+-- EXPECT: true	false	true
+-- EXPECT: 1.000000	true
+-- EXPECT: 2.000000	false

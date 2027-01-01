@@ -106,6 +106,8 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 
 - Flags: `-O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11
   -fno-ident -s` (fallback `-O2 -fwrapv`).
+- See `docs/OPTIMIZATIONS.md` for the full catalog of compiler, runtime,
+  compact-table, GC and plugin optimizations (100+ numbered techniques).
 - The Lu-specific GCC plugin lives in `plugin/` (`lu_opt_plugin.cc`):
   it registers the `lu_optimize` attribute emitted on Lu-generated functions
   and `main` when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after
