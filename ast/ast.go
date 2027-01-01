@@ -43,9 +43,18 @@ type FuncDeclStmt struct {
 
 func (*FuncDeclStmt) stmtNode() {}
 
-type ExprStmt struct{ X Expr }
+type ExprStmt struct {
+	Line int
+	X    Expr
+}
 
 func (*ExprStmt) stmtNode() {}
+
+// GroupStmt executes its statements in the enclosing scope (used for syntax
+// desugaring such as struct declarations).
+type GroupStmt struct{ Stmts []Stmt }
+
+func (*GroupStmt) stmtNode() {}
 
 type ReturnStmt struct {
 	Line   int
@@ -62,11 +71,15 @@ type ContinueStmt struct{ Line int }
 
 func (*ContinueStmt) stmtNode() {}
 
-type DoStmt struct{ Body []Stmt }
+type DoStmt struct {
+	Line int
+	Body []Stmt
+}
 
 func (*DoStmt) stmtNode() {}
 
 type WhileStmt struct {
+	Line int
 	Cond Expr
 	Body []Stmt
 }
@@ -74,6 +87,7 @@ type WhileStmt struct {
 func (*WhileStmt) stmtNode() {}
 
 type RepeatStmt struct {
+	Line int
 	Body []Stmt
 	Cond Expr
 }
@@ -103,10 +117,12 @@ type ForInStmt struct {
 func (*ForInStmt) stmtNode() {}
 
 type IfClause struct {
+	Line int
 	Cond Expr
 	Body []Stmt
 }
 type IfStmt struct {
+	Line    int
 	Clauses []IfClause
 	Else    []Stmt
 }
@@ -168,15 +184,17 @@ type Vararg struct{ Line int }
 func (*Vararg) exprNode() {}
 
 type FuncLit struct {
-	Line   int
-	Params []string
-	Vararg bool
-	Body   []Stmt
+	Line     int
+	Params   []string
+	Vararg   bool
+	Body     []Stmt
+	ModuleID string // set for synthetic module loader functions
 }
 
 func (*FuncLit) exprNode() {}
 
 type CallExpr struct {
+	Line   int
 	Callee Expr
 	Args   []Expr
 }
@@ -186,6 +204,7 @@ func (*CallExpr) exprNode() {}
 // MethodCallExpr is obj:name(args). It desugars to obj.name(obj, args) at
 // runtime but keeps the receiver evaluation single.
 type MethodCallExpr struct {
+	Line int
 	X    Expr
 	Name string
 	Args []Expr

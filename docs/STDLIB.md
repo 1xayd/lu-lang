@@ -9,12 +9,14 @@ during compilation/type inference.
 | Function | Notes |
 |---|---|
 | `print(...)` | prints arguments separated by tabs, then newline; numbers use six decimals |
-| `type(v)` | `"number"`, `"string"`, `"boolean"`, `"nil"`, `"table"`, `"function"`, `"pointer"`, `"file"` |
+| `type(v)` | `"number"`, `"string"`, `"boolean"`, `"nil"`, `"table"`, `"function"`, `"pointer"`, `"file"`, `"buffer"`, `"thread"`, `"mutex"`, `"channel"` |
 | `tostring(v)` | converts to `Str*` (numbers fixed six decimals) |
 | `tonumber(v)` | number passthrough; parses decimal or `0x` hex integers and decimal floats from the whole string (surrounding ASCII whitespace trimmed), returns `nil` on malformed input, overflow, `inf`/`nan`, or embedded NUL |
 | `assert(cond [, msg])` | exits with `msg` (or `"assertion failed"`) when `cond` is falsy; returns its first argument on success |
-| `error(msg)` | prints `runtime error: <msg>` to stderr and exits with status 1 |
-| `rawlen(v)` | string/table length (like `#`) |
+| `error(msg)` | prints `runtime error: <msg>` to stderr (+ stack traceback with `-debug`) and exits with status 1 |
+| `rawlen(v)` | string/table/buffer length (like `#`) |
+| `rawget(t, k)` | table lookup ignoring the prototype chain (struct methods); returns `nil` if absent |
+| `rawset(t, k, v)` | writes an own table entry (never touches the prototype); returns `nil` |
 
 ## `math`
 
@@ -33,6 +35,9 @@ transcendental functions). `math.sqrt` etc. use libm.
 | `math.pow(x, y)` | float |
 | `math.fmod(x, y)` | float |
 | `math.deg(x)`, `math.rad(x)` | float |
+| `math.atan2(y, x)`, `math.hypot(x, y)`, `math.lerp(a, b, t)`, `math.log2(x)`, `math.log10(x)`, `math.cbrt(x)` | float |
+| `math.clamp(x, lo, hi)` | clamps `x` into `[lo, hi]` (integer result when all three are integers, otherwise float) |
+| `math.isnan(x)`, `math.isinf(x)` | boolean predicates |
 | `math.pi` | float constant `3.14159265358979323846` |
 | `math.huge` | `INFINITY` |
 | `math.maxinteger` / `math.mininteger` | `INT64_MAX` / `INT64_MIN` |
@@ -55,6 +60,12 @@ end for `sub`.
 | `string.char(n, ...)` | one-byte string per argument (each in `0..255`, runtime error otherwise), concatenated |
 | `string.find(haystack, needle)` | 1-based plain substring index, `-1` if absent, `1` for empty needle |
 | `string.format(fmt, ...)` | safe C-style formatting: `%d %i %u %o %x %X %f %F %e %E %g %G %c %s %q %%` with flags `-+ #0` and bounded width/precision; invalid or unsupported conversions (including length modifiers) raise a runtime error |
+| `string.split(s, sep)` / `s:split(sep)` | split `s` on literal `sep`; returns an array table (an empty `sep` splits into single bytes; trailing empty pieces are kept) |
+| `string.trim(s [, chars])` / `s:trim(...)` | trim leading/trailing whitespace, or any bytes in `chars`, from both ends |
+| `string.starts_with(s, p)` / `ends_with(s, p)` / `contains(s, p)` | boolean prefix/suffix/substring tests (also as methods) |
+| `string.replace(s, old, new)` / `s:replace(...)` | replace all non-overlapping occurrences of literal `old` (empty `old` returns `s`) |
+| `string.pad_left(s, width [, pad])` / `pad_right` | pad to `width` bytes with the first byte of `pad` (default space) |
+| `string.hex(s)` / `string.unhex(s)` | lowercase hex encoding of bytes / decode hex string (returns `nil` on odd length or non-hex characters) |
 
 Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
 
@@ -69,9 +80,20 @@ Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
 | `table.concat(t [, sep])` / `t:concat(sep)` | concatenate array elements using `tostring` (`nil` separator means empty) |
 | `table.clear(t)` / `t:clear()` | clear array length and hash entries |
 | `table.sort(t [, comp])` | in-place heapsort of the array part; default numeric/string order, optional comparator function `comp(a, b)` returning truthy when `a` should come before `b` |
+| `table.unpack(t [, i [, j]])` | returns values `t[i..j]` as multiple return values (defaults `i=1`, `j=#t`, at most 64 values) |
+| `table.pack(...)` | returns a new array table of all arguments with field `n` set to the argument count |
+| `table.clone(t)` / `t:clone()` | shallow copy of own array/hash entries; the prototype is preserved |
+| `table.contains(t, v)` | boolean, true when any own array/hash value equals `v` |
+| `table.index_of(t, v)` | first 1-based array index whose value equals `v`, or `nil` |
+| `table.reverse(t)` | reverses the array part in place; returns `nil` |
+| `table.slice(t [, i [, j]])` | new array table with elements `i..j` (negative indices count from the end) |
+| `table.keys(t)` / `table.values(t)` | new array tables of live own keys / values (array part then hash entries) |
+| `table.map(t, fn)` / `table.filter(t, fn)` | `fn(value, index)` over the array part; `map` returns a table of transformed values, `filter` keeps truthy results |
+| `table.reduce(t, fn [, init])` | folds the array part: `acc = fn(acc, value)` left-to-right, starting from `init` (default `nil`) |
 
-Not implemented: `table.unpack` (multiple return values are not supported),
-`select`.
+`select(index, ...)` returns all arguments from `index` onward as multiple
+values (`select("#", ...)` returns the count; negative indices count from the
+end).
 
 ## `io`
 
@@ -90,6 +112,9 @@ The GC does not close file handles automatically — call `io.close(f)`.
 | `io.write(f, ...)` | writes all values after `f` via `tostring`; returns boolean of last write |
 | `io.readfile(path)` | reads whole file into a string, or `nil` on failure |
 | `io.writefile(path, data)` | writes string/data to file, returns boolean |
+| `io.appendfile(path, data)` | appends string/data to file, returns boolean |
+| `io.exists(path)` | boolean, whether `path` can be opened for reading |
+| `io.size(path)` | file size in bytes (integer), or `nil` on failure |
 
 `io.write` requires an explicit file handle; it does not write to stdout
 without one. Use `print` for stdout.
@@ -109,6 +134,94 @@ without one. Use `print` for stdout.
 | `os.getcwd()` | current working directory string, or `nil` |
 | `os.platform()` | `"windows"`, `"linux"`, `"macos"`, `"freebsd"`, or `"unix"` |
 | `os.args()` | new table with `argv[1..#]` (index 1 is `argv[0]`, the executable path). Arguments only reach the program when running the compiled executable directly; `lucc run` does not forward extra arguments |
+| `os.timestamp()` | Unix epoch time in milliseconds (integer) |
+| `os.mkdir(path)` | creates a directory, returns boolean success |
+| `os.listdir(path)` | array table of directory entry names (excluding `.`/`..`), or `nil` on failure |
+
+## `buffer` — byte buffers
+
+Buffers are GC-managed fixed-size byte arrays (`type(buf) == "buffer"`).
+`#buf` and `buffer.len(buf)` return the byte length; `buf[i]` gets byte `i`
+(0-based) and `buf[i] = v` sets it. Multi-byte accessors use explicit offsets
+(0-based) and little-endian byte order; out-of-range access raises a clean
+runtime error.
+
+| Function | Notes |
+|---|---|
+| `buffer.new(size [, fill])` | new zeroed buffer (or filled with `fill & 0xff`) |
+| `buffer.from_string(s)` | copy string bytes into a new buffer |
+| `buffer.to_string(buf [, off [, len]])` | copy a byte range into a string |
+| `buffer.len(buf)` | byte length |
+| `buffer.slice(buf [, off [, len]])` | new buffer copy of a range |
+| `buffer.fill(buf, value [, off [, len]])` | fill bytes with `value & 0xff` |
+| `buffer.copy(dst, dstOff, src, srcOff, len)` | copy between buffers (`memmove` semantics) |
+| `buffer.get_u8/i8/u16/i16/u32/i32/i64/u64(buf, off)` | integer reads (signed kinds sign-extend) |
+| `buffer.get_f32/f64(buf, off)` | float reads |
+| `buffer.set_u8/i8/u16/i16/u32/i32/i64/u64(buf, off, value)` | integer writes |
+| `buffer.set_f32/f64(buf, off, value)` | float writes |
+
+## `vec2`, `vec3`, `vec4`, `mat4`
+
+These builtins are implemented by a small Lu prelude injected only into
+programs that mention them. Vectors are tables with fields `x`,`y`,`z`,`w` and
+numeric aliases `[1]..[4]`; matrices store 16 numbers in row-major order at
+indices `1..16`.
+
+- Vectors: `vecN.new(...)`, `zero()`, `one()`, `from(v)`, `add(a,b)`,
+  `sub(a,b)`, `mul(a,b)`, `div(a,b)` (component-wise when `b` is a table,
+  otherwise scalar), `scale(a,s)`, `neg(a)`, `dot(a,b)` (`vec3.cross(a,b)`),
+  `len(a)`/`length(a)`, `normalize(a)`, `lerp(a,b,t)`, `dist(a,b)` (vec2/vec3),
+  `unpack(a)` (multiple returns), `tostring(a)`.
+- Matrices: `mat4.identity()`, `mat4.new(...)`, `translate(x,y,z)`,
+  `scale(x,y,z)`, `rotate_x/y/z(angle)`, `mul(a,b)`/`multiply(a,b)`,
+  `transpose(a)`, `transform_point(m, v|x,y,z)`, `transform_dir(m, v)`,
+  `perspective(fov, aspect, near, far)`, `look_at(eye, target, up)`,
+  `tostring(m)`.
+- Every namespace function also works as a method: `v:add(w)`, `v:dot(w)`,
+  `v:len()`, `m:transform_point(p)` (the receiver becomes the first argument).
+
+## `thread` — OS threads, mutexes, channels
+
+| Function | Notes |
+|---|---|
+| `thread.spawn(fn, ...)` | starts `fn` with the given arguments in a new OS thread; returns a thread handle |
+| `thread.join(t)` | waits for completion and returns all values returned by `fn` as multiple returns |
+| `thread.detach(t)`, `thread.is_done(t)` | detach (fire-and-forget) / poll completion |
+| `thread.yield()`, `thread.sleep(ms)`, `thread.id()`, `thread.count()` | scheduler hints, current thread id, active worker count |
+| `thread.mutex()` | create a mutex object |
+| `thread.lock(m)`, `thread.unlock(m)` | lock/unlock (non-reentrant; not tied to ownership) |
+| `thread.with(m, fn, ...)` | run `fn(...)` while holding `m`, unlock even on success, return its result |
+| `thread.channel()` | create an unbounded FIFO channel |
+| `thread.send(ch, v)`, `thread.recv(ch)`, `thread.try_recv(ch)` | enqueue, blocking dequeue (returns `nil` after close+drain), non-blocking dequeue (`nil` if empty) |
+| `thread.close(ch)`, `thread.is_closed(ch)` | close (wakes waiters) / query closed state |
+
+All runtime allocations are mutex-protected. Automatic GC collection is paused
+while any worker thread is active (`gc_active_threads > 0`) and resumes after
+all threads finish and are joined/detached; shared mutable tables still need
+user-level synchronization via mutexes/channels.
+
+## `gc`
+
+| Function | Notes |
+|---|---|
+| `gc.collect()` / `gc.step()` | run a full mark-sweep collection now (returns `false` in DLL-module mode or while threads are active) |
+| `gc.count()` | live heap bytes |
+| `gc.stats()` | table: `allocated`, `freed`, `collections`, `threshold`, `paused`, `threads` |
+| `gc.pause()` / `gc.resume()` / `gc.is_paused()` | pause/resume automatic threshold-triggered collection (manual `gc.collect()` still works) |
+| `gc.threshold([bytes])` | get/set the collection threshold (minimum 4096), returns the previous value |
+
+## `debug`
+
+| Function | Notes |
+|---|---|
+| `debug.traceback()` | current stack traceback string (populated when compiled with `-debug`) |
+| `debug.getinfo([level])` | table with `name`, `file`, `line`, `level` for the stack frame at `level` (1 = current function), or `nil` |
+
+## Modules and `require`
+
+`require("name")` is a compile-time-resolved builtin that loads a module file
+once and returns its cached value. See `LANGUAGE.md` for resolution rules and
+`BUILDING.md` for project folder and shared-library build details.
 
 ## `ffi` — DLL / shared library access
 
@@ -121,8 +234,15 @@ values (`pointer`, `nil`, `number`).
 | `ffi.load(path)` | loads library; returns pointer handle or `nil` |
 | `ffi.sym(lib, name)` | resolves symbol; returns function/data pointer or `nil` |
 | `ffi.close(lib)` | unloads library handle and clears the handle cell in place; later `ffi.sym` on it raises a clean runtime error |
-| `ffi.call_i(fn, ...)` | calls function with up to 6 integer/pointer arguments; returns integer (pointer-returning APIs return their address bits as integer). String arguments are passed as `char*` to NUL-terminated bytes. Integer, float (truncated), boolean, string, pointer, and file arguments are accepted |
-| `ffi.call_d(fn, ...)` | calls double function with up to 4 double arguments (numeric args converted with int→double) |
+| `ffi.call_i(fn, ...)` | calls function with up to 8 integer/pointer arguments; returns integer (pointer-returning APIs return their address bits as integer). String arguments are passed as `char*` to NUL-terminated bytes. Integer, float (truncated), boolean, string, pointer, buffer, and file arguments are accepted |
+| `ffi.call_d(fn, ...)` | calls double function with up to 6 double arguments (numeric args converted with int→double) |
+| `ffi.call(fn, signature, ...)` | typed generic call. First signature character is the return type, remaining characters are argument types: `i`/`u` int64, `p` pointer (string/buffer/handle/pointer/integer accepted), `s` string pointer, `d` double, `v` void return. Supports up to 4 mixed arguments (31 integer + double combinations), or 8 integer/pointer arguments, or 6 double arguments. Returns integer/pointer/double/string or `nil` according to the return type |
+| `ffi.ptr_add(ptr, offset)`, `ffi.ptr_diff(a, b)` | pointer arithmetic / byte difference (integer) |
+| `ffi.alloc(size)`, `ffi.free(ptr)` | GC-allocated zeroed native memory (a `pointer` value); `free` is a no-op marker (memory is GC-managed) |
+| `ffi.string(ptr [, len])` | copy a NUL-terminated C string (or up to `len` bytes, stopping at NUL) into a Lu string; `nil` for NULL |
+| `ffi.errno()` | current C `errno` value as integer |
+| `ffi.read_u8/i8/u16/i16/u32/i32/i64/f32/f64(ptr [, off])` | read a value from a native pointer + byte offset (little-endian) |
+| `ffi.write_u8/i8/u16/i16/u32/i32/i64/f32/f64(ptr, value [, off])` | write a value through a native pointer + byte offset |
 
 Examples:
 
@@ -133,6 +253,11 @@ local t = ffi.call_i(tick)
 
 local lstrlen = ffi.sym(k, "lstrlenA")
 print(ffi.call_i(lstrlen, "hello")) -- 5.000000
+print(ffi.call(lstrlen, "ip", "hello")) -- 5.000000
+local mem = ffi.alloc(8)
+ffi.write_i32(mem, 42, 0)
+print(ffi.read_i32(mem, 0)) -- 42.000000
+ffi.free(mem)
 ffi.close(k)
 ```
 
@@ -145,11 +270,17 @@ ffi.close(user32)
 ```
 
 Limits:
-- No structs, unions, variadic C functions, callbacks, or by-reference out
-  parameters.
+- No C struct/union declarations, variadic C functions, callbacks, or
+  by-reference out parameters; use `ffi.alloc`/`ffi.read_*`/`ffi.write_*` and
+  explicit layouts for structs.
 - `ffi.call_i` treats argument/return types as 64-bit integers; for 32-bit
   Windows APIs this is normally fine for `DWORD`/`BOOL`/handles, but not for
-  `float`/`double` parameters or 128-bit returns.
+  `float`/`double` parameters or 128-bit returns. Use `ffi.call` for mixed
+  integer/double signatures (max 4 mixed arguments, or 8 integer / 6 double,
+  and no variadic functions).
 - Symbol names must be the exported C names (e.g. `MessageBoxA`, not
   `MessageBoxW` on ANSI builds).
 - No automatic marshalling of wide strings (`wchar_t*`).
+- Passing `NULL` as a string pointer (use `ffi.call` with integer `0`/pointer)
+  is recommended for optional C string outputs; Lu strings are always
+  NUL-terminated but immutable.

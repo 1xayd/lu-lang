@@ -18,9 +18,51 @@ func ParseSource(src string) (*ast.Program, error) {
 	return ps.ParseProgram()
 }
 
+// CompileOptions controls code generation.
+type CompileOptions struct {
+	Debug           bool   // emit line tracking and stack-trace info
+	File            string // source file name used in debug traces
+	ModuleMode      bool   // emit a shared-library module entry instead of main()
+	ModuleID        string // canonical module ID for DLL modules
+	DLLMode         bool   // main program routes require() through external module DLLs
+	Modules         []ModuleDLLRef
+	EmbeddedModules []EmbeddedModuleRef
+	Trace           bool
+	Interactive     bool
+	Breakpoints     []DebugBreakpoint
+}
+
+// DebugBreakpoint is a source location that pauses the debugger.
+type DebugBreakpoint struct {
+	File string
+	Line int
+}
+
+// ModuleDLLRef maps a canonical module ID to its shared-library file name.
+type ModuleDLLRef struct {
+	ID   string
+	File string
+}
+
+// EmbeddedModuleRef links a canonical module ID to the synthetic loader
+// function emitted by Project.combined().
+type EmbeddedModuleRef struct {
+	ID       string
+	FuncName string
+}
+
 // CompileToC compiles Lu source to a self-contained C translation unit.
 func CompileToC(src string) (string, error) {
 	prog, err := ParseSource(src)
+	if err != nil {
+		return "", err
+	}
+	return CompileASTToC(prog, CompileOptions{})
+}
+
+// CompileASTToC compiles an already parsed program to C.
+func CompileASTToC(prog *ast.Program, opts CompileOptions) (string, error) {
+	prog, err := withPrelude(prog)
 	if err != nil {
 		return "", err
 	}
@@ -30,12 +72,16 @@ func CompileToC(src string) (string, error) {
 	}
 	g := &cgen{
 		r:       r,
+		opts:    opts,
 		strMap:  map[string]int{},
 		litDecl: &strings.Builder{},
 		protos:  &strings.Builder{},
 		funcsB:  &strings.Builder{},
 		wrapsB:  &strings.Builder{},
 		envsB:   &strings.Builder{},
+	}
+	if g.opts.File == "" {
+		g.opts.File = "main.lu"
 	}
 	g.out = &strings.Builder{}
 	return g.generate()
@@ -53,9 +99,15 @@ const cRuntime = `
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <process.h>
+#include <direct.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
+#include <pthread.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sched.h>
 #endif
 
 /* Set by lucc when compiling with the lu_opt GCC plugin. */
@@ -73,10 +125,46 @@ typedef struct Val {
     union { int64_t i; double f; bool b; Str* s; Tbl* t; Clo* fn; void* p; } u;
 } Val;
 typedef struct Entry { Val key; Val val; } Entry;
-struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount; };
+struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount; struct Tbl* proto; };
+#define RT_MAX_RET 64
 typedef Val (*WrapFn)(void*, int, Val*);
-struct Clo { WrapFn fn; void* env; };
-enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB };
+typedef struct Ret { int32_t n; Val v[RT_MAX_RET]; } Ret;
+typedef Ret (*WrapFnRet)(void*, int, Val*);
+typedef Val (*LuHostRequireFn)(const char*, int64_t);
+struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
+enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
+typedef struct Buf { int64_t len; unsigned char data[]; } Buf;
+typedef struct RtMutex {
+#ifdef _WIN32
+    CRITICAL_SECTION cs;
+#else
+    pthread_mutex_t mu;
+#endif
+} RtMutex;
+typedef struct ThreadObj {
+    int started, joined, detached, done;
+    Val fn;
+    int argc;
+    Val* args;
+    Val result;
+    Ret ret;
+#ifdef _WIN32
+    HANDLE handle;
+#else
+    pthread_t handle;
+#endif
+} ThreadObj;
+typedef struct ChannelObj {
+    RtMutex mu;
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+#else
+    pthread_cond_t cv;
+#endif
+    Tbl* q;
+    int64_t head;
+    bool closed;
+} ChannelObj;
 
 /* ---------------- fast conservative mark-sweep GC ----------------
  * - bump-pointer allocation with segregated free lists for reuse
@@ -95,7 +183,25 @@ static unsigned char* gc_stack_base = NULL;
 static size_t gc_threshold = 4u << 20;
 static size_t gc_alloc_since = 0;
 static size_t gc_live_bytes = 0;
+static size_t gc_freed_bytes = 0;
 static int gc_collecting = 0;
+static int gc_enabled = 1;
+static int gc_paused = 0;
+static size_t gc_ncollections = 0;
+static int gc_threads_started = 0;
+static volatile int gc_active_threads = 0;
+#ifdef _WIN32
+static CRITICAL_SECTION gc_mu;
+static int gc_mu_ready = 0;
+static void gc_lock_init(void) { if (!gc_mu_ready) { InitializeCriticalSection(&gc_mu); gc_mu_ready = 1; } }
+static void gc_lock(void) { if (!gc_mu_ready) gc_lock_init(); EnterCriticalSection(&gc_mu); }
+static void gc_unlock(void) { LeaveCriticalSection(&gc_mu); }
+#else
+static pthread_mutex_t gc_mu = PTHREAD_MUTEX_INITIALIZER;
+static void gc_lock_init(void) { }
+static void gc_lock(void) { pthread_mutex_lock(&gc_mu); }
+static void gc_unlock(void) { pthread_mutex_unlock(&gc_mu); }
+#endif
 typedef struct { void* addr; size_t size; } GCRoot;
 static GCRoot* gc_roots = NULL;
 static size_t gc_nroots = 0, gc_croots = 0;
@@ -107,8 +213,9 @@ static void gc_add_root(void* addr, size_t size) {
     if (gc_nroots == gc_croots) { gc_croots = gc_croots ? gc_croots * 2 : 64; gc_roots = (GCRoot*)realloc(gc_roots, gc_croots * sizeof(GCRoot)); if (!gc_roots) gc_die(); }
     gc_roots[gc_nroots].addr = addr; gc_roots[gc_nroots].size = size; gc_nroots++;
 }
-static void gc_init(void* frame_addr) { gc_stack_base = (unsigned char*)frame_addr; }
+static void gc_init(void* frame_addr) { gc_lock_init(); gc_stack_base = (unsigned char*)frame_addr; }
 static void* gc_alloc_raw(size_t data_size) {
+    if (gc_threads_started) gc_lock();
     size_t sz = (data_size + 15) & ~(size_t)15;
     if (!sz) sz = 16;
     GCHdr* h = NULL;
@@ -138,11 +245,12 @@ static void* gc_alloc_raw(size_t data_size) {
     void* p = (void*)(h + 1);
     memset(p, 0, sz);
     gc_alloc_since += sz; gc_live_bytes += sz;
+    if (gc_threads_started) gc_unlock();
     return p;
 }
 static void gc_collect(void);
 static void* gc_alloc(size_t n) {
-    if (!gc_collecting && gc_alloc_since >= gc_threshold) gc_collect();
+    if (gc_enabled && !gc_paused && !gc_collecting && gc_alloc_since >= gc_threshold && (!gc_threads_started || gc_active_threads == 0)) gc_collect();
     return gc_alloc_raw(n);
 }
 static void* gc_calloc(size_t n, size_t m) {
@@ -182,8 +290,9 @@ static void gc_drain(void) {
     }
 }
 static void gc_collect(void) {
-    if (gc_collecting) return;
+    if (!gc_enabled || gc_collecting || gc_active_threads > 0) return;
     gc_collecting = 1;
+    gc_ncollections++;
     jmp_buf jb; setjmp(jb);
     volatile char here;
     uintptr_t* lo = (uintptr_t*)((uintptr_t)&here & ~(uintptr_t)7);
@@ -206,7 +315,7 @@ static void gc_collect(void) {
             unsigned char* next = p + sizeof(GCHdr) + h->size;
             if (h->state == 2) h->state = 1;
             else {
-                if (h->state == 1) gc_live_bytes -= h->size;
+                if (h->state == 1) { gc_live_bytes -= h->size; gc_freed_bytes += h->size; }
                 h->state = 0;
                 if (h->size <= 512) {
                     uint32_t cls = h->size / 16 - 1;
@@ -222,8 +331,77 @@ static void gc_collect(void) {
     if (gc_threshold < (4u << 20)) gc_threshold = 4u << 20;
     gc_collecting = 0;
 }
+static void rt_gc_disable(void) { gc_enabled = 0; }
+static void rt_gc_enable(void) { gc_enabled = 1; }
+static int rt_gc_is_enabled(void) { return gc_enabled; }
 
-static void rt_die_msg(const char* m) { fprintf(stderr, "runtime error: %s\n", m); exit(1); }
+/* ---------------- debugger / line reporting ---------------- */
+typedef struct DbgFrame { const char* fn; const char* file; int line; struct DbgFrame* prev; } DbgFrame;
+static DbgFrame* rt_dbg_top = NULL;
+static int rt_dbg_active = 0;
+static int rt_dbg_trace_on = 0;
+static int rt_dbg_interactive = 0;
+static int rt_dbg_step = 0;
+typedef struct { const char* file; int line; } DbgBreak;
+static DbgBreak rt_dbg_breaks[128];
+static int rt_dbg_nbreaks = 0;
+static void rt_dbg_push(DbgFrame* f, const char* fn, const char* file, int line) {
+    f->fn = fn; f->file = file; f->line = line; f->prev = rt_dbg_top; rt_dbg_top = f;
+}
+static void rt_dbg_pop(DbgFrame* f) { if (rt_dbg_top == f) rt_dbg_top = f->prev; }
+static void rt_dbg_refresh_active(void) { rt_dbg_active = rt_dbg_trace_on || rt_dbg_interactive || rt_dbg_nbreaks > 0 || rt_dbg_step; }
+static void rt_dbg_set_trace(int on) { rt_dbg_trace_on = on; rt_dbg_refresh_active(); }
+static void rt_dbg_set_interactive(int on) { rt_dbg_interactive = on; rt_dbg_refresh_active(); }
+static void rt_dbg_add_breakpoint(const char* file, int line) {
+    if (rt_dbg_nbreaks < 128) { rt_dbg_breaks[rt_dbg_nbreaks].file = file; rt_dbg_breaks[rt_dbg_nbreaks].line = line; rt_dbg_nbreaks++; }
+    rt_dbg_refresh_active();
+}
+static void rt_dbg_print_stack(void) {
+    if (!rt_dbg_top) return;
+    fprintf(stderr, "stack traceback:\n");
+    for (DbgFrame* f = rt_dbg_top; f; f = f->prev) {
+        fprintf(stderr, "  at %s (%s:%d)\n", f->fn ? f->fn : "?", f->file ? f->file : "?", f->line);
+    }
+}
+static const char* rt_dbg_current_file(void) { return (rt_dbg_top && rt_dbg_top->file) ? rt_dbg_top->file : "main.lu"; }
+static int rt_dbg_is_break(const char* file, int line) {
+    for (int i = 0; i < rt_dbg_nbreaks; i++) {
+        if (rt_dbg_breaks[i].line == line && rt_dbg_breaks[i].file && strcmp(rt_dbg_breaks[i].file, file) == 0) return 1;
+    }
+    return 0;
+}
+static void rt_dbg_pause(const char* file, int line) {
+    if (!rt_dbg_interactive) {
+        fprintf(stderr, "[breakpoint] %s:%d\n", file, line);
+        fflush(stderr);
+        return;
+    }
+    fprintf(stderr, "[breakpoint] %s:%d\n(dbg) ", file, line);
+    fflush(stderr);
+    char buf[256];
+    for (;;) {
+        if (!fgets(buf, sizeof(buf), stdin)) { rt_dbg_interactive = 0; rt_dbg_refresh_active(); return; }
+        char c = buf[0];
+        if (c == 'q') { exit(0); }
+        if (c == 'c') { rt_dbg_step = 0; rt_dbg_refresh_active(); return; }
+        if (c == 'n' || c == 's') { rt_dbg_step = 1; rt_dbg_refresh_active(); return; }
+        if (c == 'b') { rt_dbg_print_stack(); }
+        else if (c == 'h' || c == '?') { fprintf(stderr, "commands: c(continue) n(next) s(step) b(backtrace) q(quit)\n"); }
+        else if (c == '\n' || c == '\r') { continue; }
+        else { fprintf(stderr, "unknown command %c\n", c); }
+        fprintf(stderr, "(dbg) "); fflush(stderr);
+    }
+}
+static inline void rt_dbg_tick(int line) {
+    if (rt_dbg_top) rt_dbg_top->line = line;
+    if (!rt_dbg_active) return;
+    const char* file = rt_dbg_current_file();
+    if (rt_dbg_trace_on) fprintf(stderr, "[trace] %s:%d\n", file, line);
+    if (rt_dbg_step) { rt_dbg_step = 0; rt_dbg_refresh_active(); rt_dbg_pause(file, line); return; }
+    if (rt_dbg_is_break(file, line)) rt_dbg_pause(file, line);
+}
+static void rt_dbg_print_stack(void);
+static void rt_die_msg(const char* m) { fprintf(stderr, "runtime error: %s\n", m); rt_dbg_print_stack(); exit(1); }
 static Val rt_nil(void) { Val v; memset(&v, 0, sizeof v); return v; }
 static Val rt_box_int(int64_t x) { Val v = rt_nil(); v.tag = T_INT; v.u.i = x; return v; }
 static Val rt_box_float(double x) { Val v = rt_nil(); v.tag = T_FLOAT; v.u.f = x; return v; }
@@ -234,9 +412,18 @@ static Val rt_box_func(Clo* x) { Val v = rt_nil(); v.tag = T_FUNC; v.u.fn = x; r
 static Val rt_box_ptr(void* x) { Val v = rt_nil(); v.tag = T_PTR; v.u.p = x; return v; }
 static Val rt_box_file(FILE* x) { Val v = rt_nil(); v.tag = T_FILE; void** cell = (void**)gc_alloc(sizeof(void*)); *cell = (void*)x; v.u.p = cell; return v; }
 static Val rt_box_lib(void* x) { Val v = rt_nil(); v.tag = T_LIB; void** cell = (void**)gc_alloc(sizeof(void*)); *cell = x; v.u.p = cell; return v; }
+static Val rt_box_buf(Buf* x) { Val v = rt_nil(); v.tag = T_BUFFER; v.u.p = x; return v; }
+static Val rt_box_thread(ThreadObj* x) { Val v = rt_nil(); v.tag = T_THREAD; v.u.p = x; return v; }
+static Val rt_box_mutex(RtMutex* x) { Val v = rt_nil(); v.tag = T_MUTEX; v.u.p = x; return v; }
+static Val rt_box_channel(ChannelObj* x) { Val v = rt_nil(); v.tag = T_CHANNEL; v.u.p = x; return v; }
+static Buf* rt_unbox_buf(Val v) { if (v.tag != T_BUFFER || !v.u.p) rt_die_msg("expected buffer"); return (Buf*)v.u.p; }
+static ThreadObj* rt_unbox_thread(Val v) { if (v.tag != T_THREAD || !v.u.p) rt_die_msg("expected thread"); return (ThreadObj*)v.u.p; }
+static RtMutex* rt_unbox_mutex(Val v) { if (v.tag != T_MUTEX || !v.u.p) rt_die_msg("expected mutex"); return (RtMutex*)v.u.p; }
+static ChannelObj* rt_unbox_channel(Val v) { if (v.tag != T_CHANNEL || !v.u.p) rt_die_msg("expected channel"); return (ChannelObj*)v.u.p; }
 static Str* rt_str_lit(const char* p, int64_t n) { if (n < 0 || (uint64_t)n > SIZE_MAX - sizeof(Str) - 1) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; if (n) memcpy(s->data, p, (size_t)n); s->data[n] = 0; return s; }
 static Str* rt_str_new(int64_t n) { if (n < 0 || (uint64_t)n > SIZE_MAX - sizeof(Str) - 1) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; s->data[n] = 0; return s; }
-static Clo* rt_clo_new(WrapFn f, void* env) { Clo* c = (Clo*)gc_alloc(sizeof(Clo)); c->fn = f; c->env = env; return c; }
+static Clo* rt_clo_new_full(WrapFn f, WrapFnRet mfn, void* env) { Clo* c = (Clo*)gc_alloc(sizeof(Clo)); c->fn = f; c->mfn = mfn; c->env = env; return c; }
+static Clo* rt_clo_new(WrapFn f, void* env) { return rt_clo_new_full(f, NULL, env); }
 static void rt_link_closure(void* p, void* env) { (void)p; (void)env; }
 
 static double rt_num_d(Val v) {
@@ -292,16 +479,20 @@ static Str* rt_tostr(Val v) {
     case T_FUNC: return rt_str_lit("function", 8);
     case T_PTR: case T_LIB: return rt_str_lit("pointer", 7);
     case T_FILE: return rt_str_lit("file", 4);
+    case T_THREAD: return rt_str_lit("thread", 6);
+    case T_MUTEX: return rt_str_lit("mutex", 5);
+    case T_BUFFER: return rt_str_lit("buffer", 6);
+    case T_CHANNEL: return rt_str_lit("channel", 7);
     }
     return rt_str_lit("nil", 3);
 }
 static void rt_print_val(Val v) { Str* s = rt_tostr(v); if (s->len) fwrite(s->data, 1, (size_t)s->len, stdout); }
 static void rt_print_tab(void) { fputc('\t', stdout); }
 static void rt_print_nl(void) { fputc('\n', stdout); }
-static void rt_error(Val msg) { Str* s = rt_tostr(msg); fprintf(stderr, "runtime error: "); fwrite(s->data, 1, (size_t)s->len, stderr); fputc('\n', stderr); exit(1); }
+static void rt_error(Val msg) { Str* s = rt_tostr(msg); fprintf(stderr, "runtime error: "); fwrite(s->data, 1, (size_t)s->len, stderr); fputc('\n', stderr); rt_dbg_print_stack(); exit(1); }
 static Val rt_type(Val v) {
     const char* n = "nil"; int64_t l = 3;
-    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; default: break; }
+    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; default: break; }
     Str* s = rt_str_new(l); memcpy(s->data, n, (size_t)l); return rt_box_str(s);
 }
 static bool rt_is_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
@@ -646,15 +837,17 @@ static void rt_tbl_set(Tbl* t, Val k, Val v) {
 }
 static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k) {
     if (k >= 1 && k <= t->arrlen) return rt_tbl_arr_get(t, k - 1);
-    if (!t->hcap) return rt_nil();
-    uint64_t h = (uint64_t)k * 11400714819323198485ull;
-    int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
-    for (int64_t c = 0; c < t->hcap; c++) {
-        Entry* e = &t->hash[idx];
-        if (e->key.tag == T_NIL) return rt_nil();
-        if (e->key.tag == T_INT && e->key.u.i == k) return e->val;
-        idx = (idx + 1) & mask;
+    if (t->hcap) {
+        uint64_t h = (uint64_t)k * 11400714819323198485ull;
+        int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
+        for (int64_t c = 0; c < t->hcap; c++) {
+            Entry* e = &t->hash[idx];
+            if (e->key.tag == T_NIL) break;
+            if (e->key.tag == T_INT && e->key.u.i == k) return e->val;
+            idx = (idx + 1) & mask;
+        }
     }
+    if (t->proto) return rt_tbl_get_i(t->proto, k);
     return rt_nil();
 }
 static inline __attribute__((always_inline)) bool rt_tbl_truthy_i(Tbl* t, int64_t k) {
@@ -667,14 +860,35 @@ static inline __attribute__((always_inline)) bool rt_tbl_truthy_i(Tbl* t, int64_
 static Val rt_tbl_get(Tbl* t, Val k) {
     k = rt_norm_key(k);
     if (k.tag == T_INT) return rt_tbl_get_i(t, k.u.i);
-    if (k.tag == T_NIL || !t->hcap) return rt_nil();
-    uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
-    for (int64_t c=0;c<t->hcap;c++) {
-        if (t->hash[idx].key.tag == T_NIL) return rt_nil();
-        if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
-        idx = (idx + 1) & (t->hcap - 1);
+    if (k.tag != T_NIL && k.tag != T_FLOAT) {
+        if (t->hcap) {
+            uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+            for (int64_t c=0;c<t->hcap;c++) {
+                if (t->hash[idx].key.tag == T_NIL) break;
+                if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
+                idx = (idx + 1) & (t->hcap - 1);
+            }
+        }
+    } else if (k.tag == T_FLOAT) {
+        if (t->hcap) {
+            uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+            for (int64_t c=0;c<t->hcap;c++) {
+                if (t->hash[idx].key.tag == T_NIL) break;
+                if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
+                idx = (idx + 1) & (t->hcap - 1);
+            }
+        }
     }
+    if (t->proto) return rt_tbl_get(t->proto, k);
     return rt_nil();
+}
+static void rt_tbl_setproto(Tbl* t, Tbl* p) {
+    if (!t) rt_die_msg("setproto expects a table");
+    if (p == t) rt_die_msg("prototype cycle");
+    for (Tbl* q = p; q; q = q->proto) {
+        if (q == t) rt_die_msg("prototype cycle");
+    }
+    t->proto = p;
 }
 static void rt_tbl_insert(Tbl* t, Val v) { rt_tbl_set(t, rt_box_int(t->arrlen + 1), v); }
 static void rt_tbl_insert_at(Tbl* t, Val v, int64_t pos) {
@@ -718,12 +932,166 @@ static void rt_tbl_clear(Tbl* t) {
     if (t->hash) memset(t->hash, 0, (size_t)t->hcap * sizeof(Entry));
 }
 
+static int64_t rt_double_to_int_checked(double x, const char* what);
 static Val rt_index_get(Val x, Val k) {
     if (x.tag == T_TABLE) return rt_tbl_get(x.u.t, k);
     if (x.tag == T_STR) { return rt_box_str(rt_str_char(x.u.s, rt_unbox_i(k))); }
+    if (x.tag == T_BUFFER) {
+        Buf* b = (Buf*)x.u.p;
+        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "buffer index must be an integer") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
+        if (i < 0 || i >= b->len) rt_die_msg("buffer access out of bounds");
+        return rt_box_int((int64_t)b->data[i]);
+    }
     rt_die_msg("attempt to index non-table"); return rt_nil();
 }
-static void rt_index_set(Val x, Val k, Val v) { if (x.tag != T_TABLE) rt_die_msg("attempt to index non-table"); rt_tbl_set(x.u.t, k, v); }
+static void rt_index_set(Val x, Val k, Val v) {
+    if (x.tag == T_TABLE) { rt_tbl_set(x.u.t, k, v); return; }
+    if (x.tag == T_BUFFER) {
+        Buf* b = (Buf*)x.u.p;
+        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "buffer index must be an integer") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
+        int64_t n = (v.tag == T_INT) ? v.u.i : (v.tag == T_FLOAT ? rt_double_to_int_checked(v.u.f, "buffer value must be an integer") : (rt_die_msg("buffer value must be a number"), (int64_t)0));
+        if (i < 0 || i >= b->len) rt_die_msg("buffer access out of bounds");
+        b->data[i] = (unsigned char)(n & 0xff);
+        return;
+    }
+    rt_die_msg("attempt to index non-table");
+}
+/* ---------------- byte buffers ---------------- */
+static int64_t rt_buf_i64(Val v, const char* what) {
+    if (v.tag == T_INT) return v.u.i;
+    if (v.tag == T_FLOAT) return rt_double_to_int_checked(v.u.f, what);
+    rt_die_msg(what);
+    return 0;
+}
+static Buf* rt_buf_alloc(int64_t len) {
+    if (len < 0) rt_die_msg("buffer size must be non-negative");
+    if ((uint64_t)len > (uint64_t)SIZE_MAX - sizeof(Buf) - 1) rt_die_msg("buffer too large");
+    Buf* b = (Buf*)gc_alloc(sizeof(Buf) + (size_t)len + 1);
+    b->len = len;
+    b->data[len] = 0;
+    return b;
+}
+static Val rt_buffer_new(Val sizev, Val fillv) {
+    int64_t n = rt_buf_i64(sizev, "buffer.new expects an integer size");
+    Buf* b = rt_buf_alloc(n);
+    if (fillv.tag != T_NIL) {
+        int64_t f = rt_buf_i64(fillv, "buffer.new fill must be an integer");
+        memset(b->data, (int)(f & 0xff), (size_t)n);
+    }
+    return rt_box_buf(b);
+}
+static Val rt_buffer_from_string(Val sv) {
+    Str* s = rt_tostr(sv);
+    Buf* b = rt_buf_alloc(s->len);
+    if (s->len > 0) memcpy(b->data, s->data, (size_t)s->len);
+    return rt_box_buf(b);
+}
+static Val rt_buffer_to_string(Val bv, Val offv, Val lenv) {
+    Buf* b = rt_unbox_buf(bv);
+    int64_t off = (offv.tag == T_NIL) ? 0 : rt_buf_i64(offv, "buffer offset must be an integer");
+    int64_t len = (lenv.tag == T_NIL) ? b->len - off : rt_buf_i64(lenv, "buffer length must be an integer");
+    if (off < 0 || len < 0 || off > b->len || len > b->len - off) rt_die_msg("buffer range out of bounds");
+    return rt_box_str(rt_str_lit((const char*)b->data + off, len));
+}
+static int rt_buf_width(int kind) {
+    static const int w[10] = {1, 1, 2, 2, 4, 4, 8, 8, 4, 8};
+    if (kind < 0 || kind > 9) rt_die_msg("invalid buffer element kind");
+    return w[kind];
+}
+static unsigned char* rt_buf_at(Val bv, Val offv, int width) {
+    Buf* b = rt_unbox_buf(bv);
+    int64_t off = rt_buf_i64(offv, "buffer offset must be an integer");
+    if (off < 0 || off > b->len - width) rt_die_msg("buffer access out of bounds");
+    return b->data + off;
+}
+static uint64_t rt_buf_read_le(const unsigned char* p, int w) {
+    uint64_t v = 0;
+    for (int i = 0; i < w; i++) v |= ((uint64_t)p[i]) << (8 * i);
+    return v;
+}
+static void rt_buf_write_le(unsigned char* p, int w, uint64_t v) {
+    for (int i = 0; i < w; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+static Val rt_buf_get_int(Val bv, Val offv, int kind) {
+    int w = rt_buf_width(kind);
+    if (kind == 8 || kind == 9) rt_die_msg("buffer float accessor used for non-float");
+    unsigned char* p = rt_buf_at(bv, offv, w);
+    uint64_t u = rt_buf_read_le(p, w);
+    if (kind == 1 || kind == 3 || kind == 5 || kind == 6) {
+        if (w < 8 && (u & ((uint64_t)1 << (w * 8 - 1)))) u |= ~(uint64_t)0 << (w * 8);
+        return rt_box_int((int64_t)u);
+    }
+    return rt_box_int((int64_t)u);
+}
+static Val rt_buf_get_float(Val bv, Val offv, int kind) {
+    if (kind == 8) {
+        unsigned char* p = rt_buf_at(bv, offv, 4);
+        uint32_t u = (uint32_t)rt_buf_read_le(p, 4);
+        float f; memcpy(&f, &u, 4);
+        return rt_box_float((double)f);
+    }
+    if (kind == 9) {
+        unsigned char* p = rt_buf_at(bv, offv, 8);
+        uint64_t u = rt_buf_read_le(p, 8);
+        double d; memcpy(&d, &u, 8);
+        return rt_box_float(d);
+    }
+    rt_die_msg("buffer integer accessor used for float");
+    return rt_nil();
+}
+static Val rt_buf_set_int(Val bv, Val offv, Val val, int kind) {
+    int w = rt_buf_width(kind);
+    if (kind == 8 || kind == 9) rt_die_msg("buffer float accessor used for non-float");
+    unsigned char* p = rt_buf_at(bv, offv, w);
+    int64_t x = rt_buf_i64(val, "buffer value must be an integer");
+    rt_buf_write_le(p, w, (uint64_t)x);
+    return rt_nil();
+}
+static Val rt_buf_set_float(Val bv, Val offv, Val val, int kind) {
+    double d = (val.tag == T_INT) ? (double)val.u.i : (val.tag == T_FLOAT ? val.u.f : (rt_die_msg("buffer value must be a number"), 0.0));
+    if (kind == 8) {
+        unsigned char* p = rt_buf_at(bv, offv, 4);
+        float f = (float)d; uint32_t u; memcpy(&u, &f, 4);
+        rt_buf_write_le(p, 4, u);
+        return rt_nil();
+    }
+    if (kind == 9) {
+        unsigned char* p = rt_buf_at(bv, offv, 8);
+        uint64_t u; memcpy(&u, &d, 8);
+        rt_buf_write_le(p, 8, u);
+        return rt_nil();
+    }
+    rt_die_msg("buffer float accessor used for non-float");
+    return rt_nil();
+}
+static Val rt_buffer_fill(Val bv, Val val, Val offv, Val lenv) {
+    Buf* b = rt_unbox_buf(bv);
+    int64_t off = (offv.tag == T_NIL) ? 0 : rt_buf_i64(offv, "buffer offset must be an integer");
+    int64_t len = (lenv.tag == T_NIL) ? b->len - off : rt_buf_i64(lenv, "buffer length must be an integer");
+    if (off < 0 || len < 0 || off > b->len || len > b->len - off) rt_die_msg("buffer range out of bounds");
+    int64_t f = rt_buf_i64(val, "buffer fill value must be an integer");
+    memset(b->data + off, (int)(f & 0xff), (size_t)len);
+    return rt_nil();
+}
+static Val rt_buffer_copy(Val dv, Val doffv, Val sv, Val soffv, Val lenv) {
+    Buf* d = rt_unbox_buf(dv);
+    Buf* s = rt_unbox_buf(sv);
+    int64_t doff = rt_buf_i64(doffv, "buffer destination offset must be an integer");
+    int64_t soff = rt_buf_i64(soffv, "buffer source offset must be an integer");
+    int64_t len = rt_buf_i64(lenv, "buffer copy length must be an integer");
+    if (doff < 0 || soff < 0 || len < 0 || doff > d->len || len > d->len - doff || soff > s->len || len > s->len - soff) rt_die_msg("buffer range out of bounds");
+    if (len > 0) memmove(d->data + doff, s->data + soff, (size_t)len);
+    return rt_nil();
+}
+static Val rt_buffer_slice(Val bv, Val offv, Val lenv) {
+    Buf* b = rt_unbox_buf(bv);
+    int64_t off = (offv.tag == T_NIL) ? 0 : rt_buf_i64(offv, "buffer offset must be an integer");
+    int64_t len = (lenv.tag == T_NIL) ? b->len - off : rt_buf_i64(lenv, "buffer length must be an integer");
+    if (off < 0 || len < 0 || off > b->len || len > b->len - off) rt_die_msg("buffer range out of bounds");
+    Buf* out = rt_buf_alloc(len);
+    if (len > 0) memcpy(out->data, b->data + off, (size_t)len);
+    return rt_box_buf(out);
+}
 
 static Str* rt_num_to_str_raw(double d) { return rt_float_str(d); }
 static Val rt_add(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) return rt_box_int(a.u.i + b.u.i); return rt_box_float(rt_num_d(a) + rt_num_d(b)); }
@@ -796,10 +1164,461 @@ static int rt_le(Val a, Val b) {
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_cmp(a.u.s, b.u.s) <= 0;
     rt_die_msg("comparison error"); return 0;
 }
-static int64_t rt_len(Val v) { if (v.tag==T_STR && v.u.s) return v.u.s->len; if (v.tag==T_TABLE && v.u.t) return v.u.t->arrlen; rt_die_msg("bad length"); return 0; }
+static int64_t rt_len(Val v) { if (v.tag==T_STR && v.u.s) return v.u.s->len; if (v.tag==T_TABLE && v.u.t) return v.u.t->arrlen; if (v.tag==T_BUFFER && v.u.p) return ((Buf*)v.u.p)->len; rt_die_msg("bad length"); return 0; }
 static int64_t rt_len_str(Str* s) { if (!s) rt_die_msg("bad length"); return s->len; }
 static int64_t rt_len_tbl(Tbl* t) { if (!t) rt_die_msg("bad length"); return t->arrlen; }
-static Val rt_call(Val f, int argc, Val* argv) { if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function"); return f.u.fn->fn(f.u.fn->env, argc, argv); }
+static inline Val rt_ret_at(Ret* r, int i) { if (i < 0 || i >= r->n) return rt_nil(); return r->v[i]; }
+static Ret rt_ret1(Val v) { Ret r; r.n = 1; r.v[0] = v; return r; }
+static Ret rt_call_multi(Val f, int argc, Val* argv) {
+    if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function");
+    if (f.u.fn->mfn) return f.u.fn->mfn(f.u.fn->env, argc, argv);
+    return rt_ret1(f.u.fn->fn(f.u.fn->env, argc, argv));
+}
+static Val rt_call(Val f, int argc, Val* argv) {
+    if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function");
+    if (f.u.fn->mfn) { Ret r = f.u.fn->mfn(f.u.fn->env, argc, argv); return r.n > 0 ? r.v[0] : rt_nil(); }
+    return f.u.fn->fn(f.u.fn->env, argc, argv);
+}
+/* Tables used as vararg lists and multi-return expansion. */
+static Tbl* rt_tbl_from_args(int n, Val* args) {
+    Tbl* t = rt_tbl_new();
+    for (int i = 0; i < n; i++) rt_tbl_set_i(t, i + 1, args[i]);
+    return t;
+}
+static Ret rt_ret_from_tbl(Tbl* t) {
+    Ret r; r.n = 0;
+    if (!t) return r;
+    for (int64_t i = 1; i <= t->arrlen && r.n < RT_MAX_RET; i++) r.v[r.n++] = rt_tbl_arr_get(t, i - 1);
+    return r;
+}
+static Ret rt_tbl_unpack_ret(Tbl* t, int64_t i, int64_t j) {
+    if (!t) rt_die_msg("table.unpack expects a table");
+    Ret r; r.n = 0;
+    if (i > j) return r;
+    for (int64_t k = i; k <= j; k++) {
+        if (r.n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+        r.v[r.n++] = rt_tbl_get_i(t, k);
+    }
+    return r;
+}
+static Ret rt_tbl_unpack(Val tv, Val iv, Val jv) {
+    if (tv.tag != T_TABLE || !tv.u.t) rt_die_msg("table.unpack expects a table");
+    Tbl* t = tv.u.t;
+    int64_t i = 1, j = t->arrlen;
+    if (iv.tag != T_NIL) {
+        if (iv.tag == T_INT) i = iv.u.i;
+        else if (iv.tag == T_FLOAT) i = rt_double_to_int_checked(iv.u.f, "table.unpack index must be an integer");
+        else rt_die_msg("table.unpack index must be a number");
+    }
+    if (jv.tag != T_NIL) {
+        if (jv.tag == T_INT) j = jv.u.i;
+        else if (jv.tag == T_FLOAT) j = rt_double_to_int_checked(jv.u.f, "table.unpack index must be an integer");
+        else rt_die_msg("table.unpack index must be a number");
+    }
+    return rt_tbl_unpack_ret(t, i, j);
+}
+static Tbl* rt_tbl_pack(int argc, Val* argv) {
+    Tbl* t = rt_tbl_new();
+    for (int i = 0; i < argc; i++) rt_tbl_set_i(t, i + 1, argv[i]);
+    rt_tbl_set(t, rt_box_str(rt_str_lit("n", 1)), rt_box_int(argc));
+    return t;
+}
+static Tbl* rt_tbl_from_ret(Ret* r, int start) {
+    Tbl* t = rt_tbl_new();
+    int64_t k = 1;
+    for (int i = start; i < r->n; i++) rt_tbl_set_i(t, k++, r->v[i]);
+    return t;
+}
+static Ret rt_select_ret(Val idx, int argc, Val* argv) {
+    int64_t n = 1;
+    if (idx.tag == T_INT) n = idx.u.i;
+    else if (idx.tag == T_FLOAT) n = rt_double_to_int_checked(idx.u.f, "select index must be an integer");
+    else rt_die_msg("select index must be a number");
+    Ret r; r.n = 0;
+    if (n < 0) n = (int64_t)argc + n + 1;
+    if (n < 1) n = 1;
+    for (int64_t i = n - 1; i < argc; i++) {
+        if (r.n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+        r.v[r.n++] = argv[i];
+    }
+    return r;
+}
+/* ---------------- extended stdlib helpers ---------------- */
+static Tbl* rt_str_split(Str* s, Str* sep) {
+    Tbl* out = rt_tbl_new();
+    if (sep->len == 0) {
+        for (int64_t i = 0; i < s->len; i++) rt_tbl_set_i(out, i + 1, rt_box_str(rt_str_char(s, i + 1)));
+        return out;
+    }
+    int64_t start = 0, idx = 1;
+    for (int64_t i = 0; i + sep->len <= s->len;) {
+        if (memcmp(s->data + i, sep->data, (size_t)sep->len) == 0) {
+            rt_tbl_set_i(out, idx++, rt_box_str(rt_str_lit((const char*)s->data + start, i - start)));
+            i += sep->len;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    rt_tbl_set_i(out, idx, rt_box_str(rt_str_lit((const char*)s->data + start, s->len - start)));
+    return out;
+}
+static bool rt_str_has_char(const Str* chars, unsigned char c) {
+    for (int64_t i = 0; i < chars->len; i++) if (chars->data[i] == c) return true;
+    return false;
+}
+static Str* rt_str_trim(Str* s, Str* chars) {
+    int64_t a = 0, b = s->len;
+    if (chars->len == 0) {
+        while (a < b && rt_is_space(s->data[a])) a++;
+        while (b > a && rt_is_space(s->data[b - 1])) b--;
+    } else {
+        while (a < b && rt_str_has_char(chars, s->data[a])) a++;
+        while (b > a && rt_str_has_char(chars, s->data[b - 1])) b--;
+    }
+    return rt_str_lit((const char*)s->data + a, b - a);
+}
+static bool rt_str_starts(Str* s, Str* p) {
+    return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);
+}
+static bool rt_str_ends(Str* s, Str* p) {
+    return p->len <= s->len && (p->len == 0 || memcmp(s->data + s->len - p->len, p->data, (size_t)p->len) == 0);
+}
+static bool rt_str_contains(Str* s, Str* n) {
+    if (n->len == 0) return true;
+    for (int64_t i = 0; i + n->len <= s->len; i++) {
+        if (memcmp(s->data + i, n->data, (size_t)n->len) == 0) return true;
+    }
+    return false;
+}
+static Str* rt_str_replace(Str* s, Str* old, Str* neu) {
+    if (old->len == 0) return s;
+    size_t cap = (size_t)s->len + (size_t)neu->len + 32, len = 0;
+    char* out = (char*)malloc(cap);
+    if (!out) rt_die_msg("out of memory");
+    for (int64_t i = 0; i < s->len;) {
+        if (i + old->len <= s->len && memcmp(s->data + i, old->data, (size_t)old->len) == 0) {
+            if (len + (size_t)neu->len + 1 > cap) { while (len + (size_t)neu->len + 1 > cap) cap *= 2; out = (char*)realloc(out, cap); if (!out) rt_die_msg("out of memory"); }
+            if (neu->len) memcpy(out + len, neu->data, (size_t)neu->len);
+            len += (size_t)neu->len;
+            i += old->len;
+        } else {
+            if (len + 2 > cap) { cap *= 2; out = (char*)realloc(out, cap); if (!out) rt_die_msg("out of memory"); }
+            out[len++] = (char)s->data[i++];
+        }
+    }
+    Str* r = rt_str_lit(out, (int64_t)len);
+    free(out);
+    return r;
+}
+static Str* rt_str_pad(Str* s, int64_t width, Str* pad, bool left) {
+    if (width <= s->len) return s;
+    char pc = ' ';
+    if (pad && pad->len > 0) pc = (char)pad->data[0];
+    int64_t need = width - s->len;
+    Str* r = rt_str_new(width);
+    if (left) {
+        memset(r->data, pc, (size_t)need);
+        memcpy(r->data + need, s->data, (size_t)s->len);
+    } else {
+        memcpy(r->data, s->data, (size_t)s->len);
+        memset(r->data + s->len, pc, (size_t)need);
+    }
+    return r;
+}
+static Str* rt_str_hex(Str* s) {
+    static const char* d = "0123456789abcdef";
+    Str* r = rt_str_new(s->len * 2);
+    for (int64_t i = 0; i < s->len; i++) {
+        r->data[i * 2] = (unsigned char)d[s->data[i] >> 4];
+        r->data[i * 2 + 1] = (unsigned char)d[s->data[i] & 15];
+    }
+    return r;
+}
+static int rt_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static Val rt_str_unhex(Str* s) {
+    if (s->len % 2 != 0) return rt_nil();
+    Str* r = rt_str_new(s->len / 2);
+    for (int64_t i = 0; i < r->len; i++) {
+        int a = rt_hex_val(s->data[i * 2]), b = rt_hex_val(s->data[i * 2 + 1]);
+        if (a < 0 || b < 0) return rt_nil();
+        r->data[i] = (unsigned char)((a << 4) | b);
+    }
+    return rt_box_str(r);
+}
+static Tbl* rt_tbl_clone(Tbl* t) {
+    if (!t) rt_die_msg("table.clone expects a table");
+    Tbl* n = rt_tbl_new();
+    n->proto = t->proto;
+    for (int64_t i = 0; i < t->arrlen; i++) rt_tbl_set_i(n, i + 1, rt_tbl_arr_get(t, i));
+    if (t->hcap) {
+        for (int64_t i = 0; i < t->hcap; i++) {
+            Entry* e = &t->hash[i];
+            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set(n, e->key, e->val);
+        }
+    }
+    return n;
+}
+static bool rt_tbl_contains(Tbl* t, Val v) {
+    if (!t) rt_die_msg("table.contains expects a table");
+    for (int64_t i = 0; i < t->arrlen; i++) if (rt_eq(rt_tbl_arr_get(t, i), v)) return true;
+    if (t->hcap) {
+        for (int64_t i = 0; i < t->hcap; i++) {
+            Entry* e = &t->hash[i];
+            if (e->key.tag != T_NIL && e->val.tag != T_NIL && rt_eq(e->val, v)) return true;
+        }
+    }
+    return false;
+}
+static Val rt_tbl_index_of(Tbl* t, Val v) {
+    if (!t) rt_die_msg("table.index_of expects a table");
+    for (int64_t i = 0; i < t->arrlen; i++) if (rt_eq(rt_tbl_arr_get(t, i), v)) return rt_box_int(i + 1);
+    return rt_nil();
+}
+static void rt_tbl_reverse(Tbl* t) {
+    if (!t) rt_die_msg("table.reverse expects a table");
+    for (int64_t i = 0; i < t->arrlen / 2; i++) {
+        Val a = rt_tbl_arr_get(t, i), b = rt_tbl_arr_get(t, t->arrlen - 1 - i);
+        rt_tbl_arr_set(t, i, b);
+        rt_tbl_arr_set(t, t->arrlen - 1 - i, a);
+    }
+}
+static Tbl* rt_tbl_slice(Tbl* t, Val iv, Val jv) {
+    if (!t) rt_die_msg("table.slice expects a table");
+    int64_t n = t->arrlen;
+    int64_t i = (iv.tag == T_NIL) ? 1 : rt_buf_i64(iv, "table.slice index must be an integer");
+    int64_t j = (jv.tag == T_NIL) ? n : rt_buf_i64(jv, "table.slice index must be an integer");
+    if (i < 0) i = n + i + 1;
+    if (j < 0) j = n + j + 1;
+    if (i < 1) i = 1;
+    if (j > n) j = n;
+    Tbl* out = rt_tbl_new();
+    int64_t k = 1;
+    for (int64_t x = i; x <= j; x++) rt_tbl_set_i(out, k++, rt_tbl_get_i(t, x));
+    return out;
+}
+static Tbl* rt_tbl_keys(Tbl* t) {
+    if (!t) rt_die_msg("table.keys expects a table");
+    Tbl* out = rt_tbl_new();
+    int64_t k = 1;
+    for (int64_t i = 0; i < t->arrlen; i++) if (rt_tbl_arr_get(t, i).tag != T_NIL) rt_tbl_set_i(out, k++, rt_box_int(i + 1));
+    if (t->hcap) {
+        for (int64_t i = 0; i < t->hcap; i++) {
+            Entry* e = &t->hash[i];
+            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->key);
+        }
+    }
+    return out;
+}
+static Tbl* rt_tbl_values(Tbl* t) {
+    if (!t) rt_die_msg("table.values expects a table");
+    Tbl* out = rt_tbl_new();
+    int64_t k = 1;
+    for (int64_t i = 0; i < t->arrlen; i++) { Val v = rt_tbl_arr_get(t, i); if (v.tag != T_NIL) rt_tbl_set_i(out, k++, v); }
+    if (t->hcap) {
+        for (int64_t i = 0; i < t->hcap; i++) {
+            Entry* e = &t->hash[i];
+            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->val);
+        }
+    }
+    return out;
+}
+static Tbl* rt_tbl_map(Tbl* t, Val fn) {
+    if (!t) rt_die_msg("table.map expects a table");
+    if (fn.tag != T_FUNC) rt_die_msg("table.map expects a function");
+    Tbl* out = rt_tbl_new();
+    for (int64_t i = 0; i < t->arrlen; i++) {
+        Val args[2]; args[0] = rt_tbl_arr_get(t, i); args[1] = rt_box_int(i + 1);
+        rt_tbl_set_i(out, i + 1, rt_call(fn, 2, args));
+    }
+    return out;
+}
+static Tbl* rt_tbl_filter(Tbl* t, Val fn) {
+    if (!t) rt_die_msg("table.filter expects a table");
+    if (fn.tag != T_FUNC) rt_die_msg("table.filter expects a function");
+    Tbl* out = rt_tbl_new();
+    int64_t k = 1;
+    for (int64_t i = 0; i < t->arrlen; i++) {
+        Val v = rt_tbl_arr_get(t, i);
+        Val args[2]; args[0] = v; args[1] = rt_box_int(i + 1);
+        if (rt_truthy(rt_call(fn, 2, args))) rt_tbl_set_i(out, k++, v);
+    }
+    return out;
+}
+static Val rt_tbl_reduce(Tbl* t, Val fn, Val init) {
+    if (!t) rt_die_msg("table.reduce expects a table");
+    if (fn.tag != T_FUNC) rt_die_msg("table.reduce expects a function");
+    Val acc = init;
+    for (int64_t i = 0; i < t->arrlen; i++) {
+        Val args[2]; args[0] = acc; args[1] = rt_tbl_arr_get(t, i);
+        acc = rt_call(fn, 2, args);
+    }
+    return acc;
+}
+static Val rt_os_mkdir(Val path) {
+    Str* p = rt_unbox_s(path);
+#ifdef _WIN32
+    int r = _mkdir((const char*)p->data);
+#else
+    int r = mkdir((const char*)p->data, 0755);
+#endif
+    return rt_box_bool(r == 0);
+}
+static Val rt_os_listdir(Val path) {
+    Str* p = rt_unbox_s(path);
+    Tbl* out = rt_tbl_new();
+    int64_t idx = 1;
+#ifdef _WIN32
+    char pat[4096];
+    snprintf(pat, sizeof(pat), "%s\\*", (const char*)p->data);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return rt_nil();
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        rt_tbl_set_i(out, idx++, rt_box_str(rt_str_lit(fd.cFileName, (int64_t)strlen(fd.cFileName))));
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir((const char*)p->data);
+    if (!d) return rt_nil();
+    struct dirent* e;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        rt_tbl_set_i(out, idx++, rt_box_str(rt_str_lit(e->d_name, (int64_t)strlen(e->d_name))));
+    }
+    closedir(d);
+#endif
+    return rt_box_table(out);
+}
+static Val rt_os_timestamp(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    return rt_box_int((int64_t)((u.QuadPart - 116444736000000000ULL) / 10000ULL));
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return rt_box_int((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+#endif
+}
+static Val rt_io_exists(Val path) {
+    Str* p = rt_tostr(path);
+    FILE* f = fopen((const char*)p->data, "rb");
+    if (f) { fclose(f); return rt_box_bool(true); }
+    return rt_box_bool(false);
+}
+static Val rt_io_size(Val path) {
+    Str* p = rt_tostr(path);
+    FILE* f = fopen((const char*)p->data, "rb");
+    if (!f) return rt_nil();
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return rt_nil(); }
+    long n = ftell(f);
+    fclose(f);
+    if (n < 0) return rt_nil();
+    return rt_box_int((int64_t)n);
+}
+static Val rt_io_appendfile(Val path, Val content) {
+    Str* p = rt_tostr(path); Str* s = rt_tostr(content);
+    FILE* f = fopen((const char*)p->data, "ab");
+    if (!f) return rt_box_bool(false);
+    size_t n = fwrite(s->data, 1, (size_t)s->len, f);
+    int c = fclose(f);
+    return rt_box_bool(n == (size_t)s->len && c == 0);
+}
+static Val rt_gc_api(Val op, Val a) {
+    if (op.tag != T_STR || !op.u.s) rt_die_msg("gc op must be a string");
+    const char* s = (const char*)op.u.s->data;
+    if (strcmp(s, "collect") == 0 || strcmp(s, "step") == 0) {
+        if (gc_enabled && gc_active_threads == 0) { gc_collect(); return rt_box_bool(true); }
+        return rt_box_bool(false);
+    }
+    if (strcmp(s, "count") == 0) return rt_box_int((int64_t)gc_live_bytes);
+    if (strcmp(s, "stats") == 0) {
+        Tbl* t = rt_tbl_new();
+        rt_tbl_set(t, rt_box_str(rt_str_lit("allocated", 9)), rt_box_int((int64_t)gc_live_bytes));
+        rt_tbl_set(t, rt_box_str(rt_str_lit("freed", 5)), rt_box_int((int64_t)gc_freed_bytes));
+        rt_tbl_set(t, rt_box_str(rt_str_lit("collections", 11)), rt_box_int((int64_t)gc_ncollections));
+        rt_tbl_set(t, rt_box_str(rt_str_lit("threshold", 9)), rt_box_int((int64_t)gc_threshold));
+        rt_tbl_set(t, rt_box_str(rt_str_lit("paused", 6)), rt_box_bool(gc_paused || !gc_enabled || gc_active_threads > 0));
+        rt_tbl_set(t, rt_box_str(rt_str_lit("threads", 7)), rt_box_int((int64_t)gc_active_threads));
+        return rt_box_table(t);
+    }
+    if (strcmp(s, "pause") == 0) { gc_paused = 1; return rt_nil(); }
+    if (strcmp(s, "resume") == 0) { gc_paused = 0; return rt_nil(); }
+    if (strcmp(s, "is_paused") == 0) return rt_box_bool(gc_paused != 0);
+    if (strcmp(s, "threshold") == 0) {
+        size_t old = gc_threshold;
+        if (a.tag != T_NIL) {
+            int64_t n = rt_buf_i64(a, "gc.threshold expects an integer");
+            if (n < 4096) rt_die_msg("gc.threshold must be at least 4096");
+            gc_threshold = (size_t)n;
+        }
+        return rt_box_int((int64_t)old);
+    }
+    rt_die_msg("unknown gc operation");
+    return rt_nil();
+}
+/* ---------------- modules / require ---------------- */
+static Tbl* rt_module_loaders = NULL;
+static Tbl* rt_module_cache = NULL;
+static Tbl* rt_dll_registry = NULL;
+static int rt_module_sentinel = 0;
+static Val (*rt_host_require)(const char*, int64_t) = NULL;
+static Val rt_dll_require_host(const char* name, int64_t n);
+static void rt_modules_init(void) {
+    gc_add_root(&rt_module_loaders, sizeof(rt_module_loaders));
+    gc_add_root(&rt_module_cache, sizeof(rt_module_cache));
+    gc_add_root(&rt_dll_registry, sizeof(rt_dll_registry));
+    rt_module_loaders = rt_tbl_new();
+    rt_module_cache = rt_tbl_new();
+    rt_dll_registry = rt_tbl_new();
+}
+static void rt_register_module(const char* name, int64_t n, Val loader) {
+    if (!rt_module_loaders) rt_die_msg("module system not initialized");
+    rt_tbl_set(rt_module_loaders, rt_box_str(rt_str_lit(name, n)), loader);
+}
+static void rt_dll_register(const char* id, int64_t n, const char* file) {
+    if (!rt_dll_registry) rt_die_msg("module system not initialized");
+    rt_tbl_set(rt_dll_registry, rt_box_str(rt_str_lit(id, n)), rt_box_str(rt_str_lit(file, (int64_t)strlen(file))));
+}
+static void rt_dll_enable(void) {
+    rt_host_require = rt_dll_require_host;
+    rt_gc_disable();
+}
+static Val rt_require(const char* name, int64_t n) {
+    if (!rt_module_cache) rt_die_msg("module system not initialized");
+    Val key = rt_box_str(rt_str_lit(name, n));
+    Val cached = rt_tbl_get(rt_module_cache, key);
+    if (cached.tag != T_NIL) {
+        if (cached.tag == T_PTR && cached.u.p == (void*)&rt_module_sentinel) rt_die_msg("circular require");
+        return cached;
+    }
+    Val loader = rt_tbl_get(rt_module_loaders, key);
+    if (loader.tag == T_FUNC) {
+        rt_tbl_set(rt_module_cache, key, rt_box_ptr((void*)&rt_module_sentinel));
+        Val res = rt_call(loader, 0, NULL);
+        if (res.tag == T_NIL) res = rt_box_bool(true);
+        rt_tbl_set(rt_module_cache, key, res);
+        return res;
+    }
+    if (rt_host_require) {
+        rt_tbl_set(rt_module_cache, key, rt_box_ptr((void*)&rt_module_sentinel));
+        Val res = rt_host_require(name, n);
+        if (res.tag == T_NIL) res = rt_box_bool(true);
+        rt_tbl_set(rt_module_cache, key, res);
+        return res;
+    }
+    rt_die_msg("module not found");
+    return rt_nil();
+}
 typedef struct { bool custom; Val fn; } RTSortCtx;
 static bool rt_sort_less(Val a, Val b, RTSortCtx* ctx) {
     if (ctx->custom) {
@@ -1038,6 +1857,277 @@ static void rt_dl_close(void* h) {
     dlclose(h);
 #endif
 }
+static int rt_file_exists(const char* p) { FILE* f = fopen(p, "rb"); if (f) { fclose(f); return 1; } return 0; }
+static void rt_exe_dir(char* out, size_t cap) {
+    out[0] = 0;
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, out, (DWORD)cap);
+    if (n == 0 || n >= cap) { out[0] = 0; return; }
+    char* s = strrchr(out, '\\'); char* t = strrchr(out, '/');
+    if (!s || (t && t > s)) s = t;
+    if (s) *s = 0; else out[0] = 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n > 0) {
+        out[n] = 0;
+        char* s = strrchr(out, '/');
+        if (s) *s = 0; else out[0] = 0;
+    }
+#endif
+}
+static Val rt_dll_require_host(const char* name, int64_t n) {
+    if (!rt_dll_registry) rt_die_msg("module system not initialized");
+    Val key = rt_box_str(rt_str_lit(name, n));
+    Val fv = rt_tbl_get(rt_dll_registry, key);
+    if (fv.tag != T_STR || !fv.u.s) { fprintf(stderr, "runtime error: module not found: %.*s\n", (int)n, name); exit(1); }
+    const char* file = (const char*)fv.u.s->data;
+    char dir[4096]; char path[8192];
+    rt_exe_dir(dir, sizeof(dir));
+    void* h = NULL;
+    if (dir[0]) {
+        snprintf(path, sizeof(path), "%s/%s", dir, file);
+        if (rt_file_exists(path)) h = rt_dl_open(path);
+    }
+    if (!h) {
+        snprintf(path, sizeof(path), "%s", file);
+        h = rt_dl_open(path);
+    }
+    if (!h) { fprintf(stderr, "runtime error: cannot load module library: %s\n", file); exit(1); }
+    void* initp = rt_dl_sym(h, "lu_module_init");
+    if (!initp) { fprintf(stderr, "runtime error: module library %s has no lu_module_init\n", file); exit(1); }
+    void* sethostp = rt_dl_sym(h, "lu_module_sethost");
+    if (sethostp) {
+        void (*sethost)(LuHostRequireFn) = (void (*)(LuHostRequireFn))sethostp;
+        sethost(rt_require);
+    }
+    Val (*initfn)(void) = (Val (*)(void))initp;
+    return initfn();
+}
+/* ---------------- threads / synchronization ---------------- */
+static void rt_mu_init(RtMutex* m) {
+#ifdef _WIN32
+    InitializeCriticalSection(&m->cs);
+#else
+    pthread_mutex_init(&m->mu, NULL);
+#endif
+}
+static void rt_mu_lock(RtMutex* m) {
+#ifdef _WIN32
+    EnterCriticalSection(&m->cs);
+#else
+    pthread_mutex_lock(&m->mu);
+#endif
+}
+static void rt_mu_unlock(RtMutex* m) {
+#ifdef _WIN32
+    LeaveCriticalSection(&m->cs);
+#else
+    pthread_mutex_unlock(&m->mu);
+#endif
+}
+#ifdef _WIN32
+static void rt_cv_wait(ChannelObj* ch) { SleepConditionVariableCS(&ch->cv, &ch->mu.cs, INFINITE); }
+static void rt_cv_wake_all(ChannelObj* ch) { WakeAllConditionVariable(&ch->cv); }
+static unsigned __stdcall rt_thread_tramp(void* arg) {
+    ThreadObj* th = (ThreadObj*)arg;
+    Ret r = rt_call_multi(th->fn, th->argc, th->args);
+    gc_lock();
+    th->ret = r;
+    th->result = r.n > 0 ? r.v[0] : rt_nil();
+    th->done = 1;
+    gc_active_threads--;
+    gc_unlock();
+    return 0;
+}
+#else
+static void rt_cv_wait(ChannelObj* ch) { pthread_cond_wait(&ch->cv, &ch->mu.mu); }
+static void rt_cv_wake_all(ChannelObj* ch) { pthread_cond_broadcast(&ch->cv); }
+static void* rt_thread_tramp(void* arg) {
+    ThreadObj* th = (ThreadObj*)arg;
+    Ret r = rt_call_multi(th->fn, th->argc, th->args);
+    gc_lock();
+    th->ret = r;
+    th->result = r.n > 0 ? r.v[0] : rt_nil();
+    th->done = 1;
+    gc_active_threads--;
+    gc_unlock();
+    return NULL;
+}
+#endif
+static Val rt_thread_spawn_impl(Val fn, int argc, Val* argv) {
+    if (fn.tag != T_FUNC || !fn.u.fn) rt_die_msg("thread.spawn expects a function");
+    ThreadObj* th = (ThreadObj*)gc_calloc(1, sizeof(ThreadObj));
+    th->fn = fn;
+    th->argc = argc;
+    if (argc > 0) {
+        th->args = (Val*)gc_alloc(sizeof(Val) * (size_t)argc);
+        memcpy(th->args, argv, sizeof(Val) * (size_t)argc);
+    }
+    gc_lock();
+    gc_threads_started = 1;
+    gc_active_threads++;
+    gc_unlock();
+    th->started = 1;
+#ifdef _WIN32
+    th->handle = (HANDLE)_beginthreadex(NULL, 0, rt_thread_tramp, th, 0, NULL);
+    if (!th->handle) {
+        gc_lock(); gc_active_threads--; gc_unlock();
+        rt_die_msg("failed to create thread");
+    }
+#else
+    if (pthread_create(&th->handle, NULL, rt_thread_tramp, th) != 0) {
+        gc_lock(); gc_active_threads--; gc_unlock();
+        rt_die_msg("failed to create thread");
+    }
+#endif
+    return rt_box_thread(th);
+}
+static Ret rt_thread_join_ret(Val tv) {
+    ThreadObj* th = rt_unbox_thread(tv);
+    gc_lock();
+    if (th->detached) { gc_unlock(); rt_die_msg("cannot join a detached thread"); }
+    int need_wait = !th->joined;
+    gc_unlock();
+    if (need_wait) {
+#ifdef _WIN32
+        WaitForSingleObject(th->handle, INFINITE);
+#else
+        pthread_join(th->handle, NULL);
+#endif
+        gc_lock();
+        th->joined = 1;
+        gc_unlock();
+    }
+    gc_lock();
+    Ret r = th->ret;
+    gc_unlock();
+    return r;
+}
+static Val rt_thread_join_first(Val tv) { Ret r = rt_thread_join_ret(tv); return r.n > 0 ? r.v[0] : rt_nil(); }
+static Val rt_thread_detach(Val tv) {
+    ThreadObj* th = rt_unbox_thread(tv);
+    gc_lock();
+    if (th->detached || th->joined) { gc_unlock(); return rt_nil(); }
+    th->detached = 1;
+#ifdef _WIN32
+    if (th->handle) { CloseHandle(th->handle); th->handle = NULL; }
+#else
+    pthread_detach(th->handle);
+#endif
+    gc_unlock();
+    return rt_nil();
+}
+static Val rt_thread_is_done(Val tv) {
+    ThreadObj* th = rt_unbox_thread(tv);
+    gc_lock();
+    int d = th->done;
+    gc_unlock();
+    return rt_box_bool(d != 0);
+}
+static Val rt_thread_yield(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+    return rt_nil();
+}
+static Val rt_thread_sleep_ms(Val ms) {
+    double d = rt_num_d(ms);
+    if (d < 0) d = 0;
+    if (d > 2147483647.0) d = 2147483647.0;
+#ifdef _WIN32
+    Sleep((DWORD)d);
+#else
+    usleep((useconds_t)(d * 1000.0));
+#endif
+    return rt_nil();
+}
+static Val rt_thread_id(void) {
+#ifdef _WIN32
+    return rt_box_int((int64_t)GetCurrentThreadId());
+#else
+    return rt_box_int((int64_t)(uintptr_t)pthread_self());
+#endif
+}
+static Val rt_thread_count(void) {
+    gc_lock();
+    int64_t n = gc_active_threads;
+    gc_unlock();
+    return rt_box_int(n);
+}
+static Val rt_thread_mutex_new(void) {
+    RtMutex* m = (RtMutex*)gc_calloc(1, sizeof(RtMutex));
+    rt_mu_init(m);
+    return rt_box_mutex(m);
+}
+static Val rt_thread_lock(Val mv) { rt_mu_lock(rt_unbox_mutex(mv)); return rt_nil(); }
+static Val rt_thread_unlock(Val mv) { rt_mu_unlock(rt_unbox_mutex(mv)); return rt_nil(); }
+static Val rt_channel_new(Val capv) {
+    ChannelObj* ch = (ChannelObj*)gc_calloc(1, sizeof(ChannelObj));
+    rt_mu_init(&ch->mu);
+#ifdef _WIN32
+    InitializeConditionVariable(&ch->cv);
+#else
+    pthread_cond_init(&ch->cv, NULL);
+#endif
+    ch->q = rt_tbl_new();
+    ch->head = 0;
+    ch->closed = false;
+    (void)capv;
+    return rt_box_channel(ch);
+}
+static Val rt_channel_send(Val cv, Val v) {
+    ChannelObj* ch = rt_unbox_channel(cv);
+    rt_mu_lock(&ch->mu);
+    if (ch->closed) { rt_mu_unlock(&ch->mu); rt_die_msg("channel is closed"); }
+    rt_tbl_set_i(ch->q, ch->q->arrlen + 1, v);
+    rt_cv_wake_all(ch);
+    rt_mu_unlock(&ch->mu);
+    return rt_nil();
+}
+static Val rt_channel_recv(Val cv) {
+    ChannelObj* ch = rt_unbox_channel(cv);
+    rt_mu_lock(&ch->mu);
+    while (ch->head >= ch->q->arrlen && !ch->closed) rt_cv_wait(ch);
+    if (ch->head >= ch->q->arrlen) { rt_mu_unlock(&ch->mu); return rt_nil(); }
+    ch->head++;
+    Val v = rt_tbl_get_i(ch->q, ch->head);
+    rt_mu_unlock(&ch->mu);
+    return v;
+}
+static Val rt_channel_try_recv(Val cv) {
+    ChannelObj* ch = rt_unbox_channel(cv);
+    rt_mu_lock(&ch->mu);
+    if (ch->head >= ch->q->arrlen) { rt_mu_unlock(&ch->mu); return rt_nil(); }
+    ch->head++;
+    Val v = rt_tbl_get_i(ch->q, ch->head);
+    rt_mu_unlock(&ch->mu);
+    return v;
+}
+static Val rt_channel_close(Val cv) {
+    ChannelObj* ch = rt_unbox_channel(cv);
+    rt_mu_lock(&ch->mu);
+    ch->closed = true;
+    rt_cv_wake_all(ch);
+    rt_mu_unlock(&ch->mu);
+    return rt_nil();
+}
+static Val rt_channel_is_closed(Val cv) {
+    ChannelObj* ch = rt_unbox_channel(cv);
+    rt_mu_lock(&ch->mu);
+    bool c = ch->closed;
+    rt_mu_unlock(&ch->mu);
+    return rt_box_bool(c);
+}
+static Val rt_thread_with(Val mv, Val fn, int argc, Val* argv) {
+    if (fn.tag != T_FUNC || !fn.u.fn) rt_die_msg("thread.with expects a function");
+    RtMutex* m = rt_unbox_mutex(mv);
+    rt_mu_lock(m);
+    Val r = rt_call(fn, argc, argv);
+    rt_mu_unlock(m);
+    return r;
+}
 static Val rt_ffi_load(Val name) {
     Str* s = rt_unbox_s(name);
     void* h = rt_dl_open((const char*)s->data);
@@ -1064,24 +2154,99 @@ static int64_t rt_ffi_arg(Val v) {
     case T_STR: return (int64_t)(intptr_t)v.u.s->data;
     case T_PTR: return (int64_t)(intptr_t)v.u.p;
     case T_FILE: case T_LIB: return (int64_t)(intptr_t)(v.u.p ? *(void**)v.u.p : NULL);
+    case T_BUFFER: return (int64_t)(intptr_t)(v.u.p ? ((Buf*)v.u.p)->data : NULL);
     default: return 0;
     }
 }
-typedef int64_t (*rt_ffi_fn6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+typedef int64_t (*rt_ffi_fn8)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 static Val rt_ffi_call_i(Val fn, int argc, Val* argv) {
     if (fn.tag != T_PTR || !fn.u.p) rt_die_msg("ffi.call_i expects a function pointer");
-    int64_t a[6] = {0,0,0,0,0,0};
-    for (int i = 0; i < argc && i < 6; i++) a[i] = rt_ffi_arg(argv[i]);
-    rt_ffi_fn6 f = (rt_ffi_fn6)fn.u.p;
-    return rt_box_int(f(a[0], a[1], a[2], a[3], a[4], a[5]));
+    int64_t a[8] = {0,0,0,0,0,0,0,0};
+    for (int i = 0; i < argc && i < 8; i++) a[i] = rt_ffi_arg(argv[i]);
+    if (argc > 8) rt_die_msg("ffi.call_i supports at most 8 arguments");
+    rt_ffi_fn8 f = (rt_ffi_fn8)fn.u.p;
+    return rt_box_int(f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]));
 }
-typedef double (*rt_ffi_d4)(double, double, double, double);
+typedef double (*rt_ffi_d6)(double, double, double, double, double, double);
 static Val rt_ffi_call_d(Val fn, int argc, Val* argv) {
     if (fn.tag != T_PTR || !fn.u.p) rt_die_msg("ffi.call_d expects a function pointer");
-    double a[4] = {0,0,0,0};
-    for (int i = 0; i < argc && i < 4; i++) a[i] = rt_num_d(argv[i]);
-    rt_ffi_d4 f = (rt_ffi_d4)fn.u.p;
-    return rt_box_float(f(a[0], a[1], a[2], a[3]));
+    double a[6] = {0,0,0,0,0,0};
+    for (int i = 0; i < argc && i < 6; i++) a[i] = rt_num_d(argv[i]);
+    if (argc > 6) rt_die_msg("ffi.call_d supports at most 6 arguments");
+    rt_ffi_d6 f = (rt_ffi_d6)fn.u.p;
+    return rt_box_float(f(a[0], a[1], a[2], a[3], a[4], a[5]));
+}
+static int64_t rt_ffi_ptr_i64(Val v) {
+    switch (v.tag) {
+    case T_PTR: return (int64_t)(intptr_t)v.u.p;
+    case T_INT: return v.u.i;
+    case T_STR: return (int64_t)(intptr_t)(v.u.s ? v.u.s->data : NULL);
+    case T_BUFFER: return (int64_t)(intptr_t)(v.u.p ? ((Buf*)v.u.p)->data : NULL);
+    case T_FILE: case T_LIB: return (int64_t)(intptr_t)(v.u.p ? *(void**)v.u.p : NULL);
+    default: return rt_ffi_arg(v);
+    }
+}
+static Val rt_ffi_ptr_add(Val p, Val offv) {
+    int64_t off = rt_buf_i64(offv, "ffi.ptr_add offset must be an integer");
+    return rt_box_ptr((void*)(intptr_t)(rt_ffi_ptr_i64(p) + off));
+}
+static Val rt_ffi_ptr_diff(Val a, Val b) { return rt_box_int(rt_ffi_ptr_i64(a) - rt_ffi_ptr_i64(b)); }
+static Val rt_ffi_alloc(Val sizev) {
+    int64_t n = rt_buf_i64(sizev, "ffi.alloc size must be an integer");
+    if (n < 0) rt_die_msg("ffi.alloc size must be non-negative");
+    return rt_box_ptr(gc_alloc((size_t)n));
+}
+static Val rt_ffi_free(Val p) { (void)p; return rt_nil(); }
+static Val rt_ffi_errno_get(void) { return rt_box_int((int64_t)errno); }
+static Val rt_ffi_read(Val pv, Val offv, int kind) {
+    int64_t base = rt_ffi_ptr_i64(pv);
+    int64_t off = (offv.tag == T_NIL) ? 0 : rt_buf_i64(offv, "ffi offset must be an integer");
+    int w = rt_buf_width(kind);
+    unsigned char* p = (unsigned char*)(intptr_t)(base + off);
+    if (!p) rt_die_msg("ffi.read from NULL pointer");
+    uint64_t u = rt_buf_read_le(p, w);
+    if (kind == 8) { uint32_t x = (uint32_t)u; float f; memcpy(&f, &x, 4); return rt_box_float((double)f); }
+    if (kind == 9) { double d; memcpy(&d, &u, 8); return rt_box_float(d); }
+    if (kind == 1 || kind == 3 || kind == 5 || kind == 6) {
+        if (w < 8 && (u & ((uint64_t)1 << (w * 8 - 1)))) u |= ~(uint64_t)0 << (w * 8);
+        return rt_box_int((int64_t)u);
+    }
+    return rt_box_int((int64_t)u);
+}
+static Val rt_ffi_write(Val pv, Val val, Val offv, int kind) {
+    int64_t base = rt_ffi_ptr_i64(pv);
+    int64_t off = (offv.tag == T_NIL) ? 0 : rt_buf_i64(offv, "ffi offset must be an integer");
+    int w = rt_buf_width(kind);
+    unsigned char* p = (unsigned char*)(intptr_t)(base + off);
+    if (!p) rt_die_msg("ffi.write to NULL pointer");
+    if (kind == 8) {
+        double d = (val.tag == T_INT) ? (double)val.u.i : (val.tag == T_FLOAT ? val.u.f : (rt_die_msg("ffi.write value must be a number"), 0.0));
+        float f = (float)d; uint32_t x; memcpy(&x, &f, 4); rt_buf_write_le(p, 4, x); return rt_nil();
+    }
+    if (kind == 9) {
+        double d = (val.tag == T_INT) ? (double)val.u.i : (val.tag == T_FLOAT ? val.u.f : (rt_die_msg("ffi.write value must be a number"), 0.0));
+        uint64_t x; memcpy(&x, &d, 8); rt_buf_write_le(p, 8, x); return rt_nil();
+    }
+    int64_t x = rt_buf_i64(val, "ffi.write value must be an integer");
+    rt_buf_write_le(p, w, (uint64_t)x);
+    return rt_nil();
+}
+static Val rt_ffi_cstr_val(const char* p) {
+    if (!p) return rt_nil();
+    return rt_box_str(rt_str_lit(p, (int64_t)strlen(p)));
+}
+static Val rt_ffi_string(Val pv, Val lenv) {
+    int64_t base = rt_ffi_ptr_i64(pv);
+    const char* p = (const char*)(intptr_t)base;
+    if (!p) return rt_nil();
+    int64_t n;
+    if (lenv.tag == T_NIL) n = (int64_t)strlen(p);
+    else {
+        n = rt_buf_i64(lenv, "ffi.string length must be an integer");
+        if (n < 0) rt_die_msg("ffi.string length must be non-negative");
+        int64_t l = 0; while (l < n && p[l]) l++; n = l;
+    }
+    return rt_box_str(rt_str_lit(p, n));
 }
 
 /* ---------------- string.format ---------------- */
@@ -1229,10 +2394,168 @@ static Str* rt_str_format(Str* fmt, int argc, Val* argv) {
     free(out);
     return res;
 }
+/* ---------------- math / raw / debug helpers ---------------- */
+static Val rt_math_clamp(Val x, Val lo, Val hi) {
+    if (x.tag == T_INT && lo.tag == T_INT && hi.tag == T_INT) {
+        int64_t v = x.u.i;
+        if (v < lo.u.i) v = lo.u.i;
+        if (v > hi.u.i) v = hi.u.i;
+        return rt_box_int(v);
+    }
+    double v = rt_num_d(x), a = rt_num_d(lo), b = rt_num_d(hi);
+    if (v < a) v = a;
+    if (v > b) v = b;
+    return rt_box_float(v);
+}
+static Val rt_math_lerp(Val a, Val b, Val t) {
+    double x = rt_num_d(a), y = rt_num_d(b), u = rt_num_d(t);
+    return rt_box_float(x + (y - x) * u);
+}
+static Val rt_tbl_get_raw(Tbl* t, Val k) {
+    k = rt_norm_key(k);
+    if (k.tag == T_INT) {
+        int64_t iv = k.u.i;
+        if (iv >= 1 && iv <= t->arrlen) return rt_tbl_arr_get(t, iv - 1);
+        if (!t->hcap) return rt_nil();
+        uint64_t h = (uint64_t)iv * 11400714819323198485ull;
+        int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
+        for (int64_t c = 0; c < t->hcap; c++) {
+            Entry* e = &t->hash[idx];
+            if (e->key.tag == T_NIL) break;
+            if (e->key.tag == T_INT && e->key.u.i == iv) return e->val;
+            idx = (idx + 1) & mask;
+        }
+        return rt_nil();
+    }
+    if (k.tag == T_NIL || !t->hcap) return rt_nil();
+    uint64_t h = rt_key_hash(k);
+    int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+    for (int64_t c = 0; c < t->hcap; c++) {
+        if (t->hash[idx].key.tag == T_NIL) return rt_nil();
+        if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
+        idx = (idx + 1) & (t->hcap - 1);
+    }
+    return rt_nil();
+}
+static Str* rt_debug_traceback_str(void) {
+    char* out = NULL; size_t len = 0, cap = 0; char tmp[600];
+    rt_sb_append(&out, &len, &cap, "stack traceback:", 16);
+    for (DbgFrame* f = rt_dbg_top; f; f = f->prev) {
+        int n = snprintf(tmp, sizeof(tmp), "\n  at %s (%s:%d)", f->fn ? f->fn : "?", f->file ? f->file : "?", f->line);
+        if (n > 0) rt_sb_append(&out, &len, &cap, tmp, (size_t)n);
+    }
+    if (!out) { out = (char*)malloc(1); if (!out) rt_die_msg("out of memory"); out[0] = 0; }
+    Str* r = rt_str_lit(out, (int64_t)len);
+    free(out);
+    return r;
+}
+static Val rt_debug_getinfo(Val levelv) {
+    int64_t level = 1;
+    if (levelv.tag == T_INT) level = levelv.u.i;
+    else if (levelv.tag == T_FLOAT) level = rt_double_to_int_checked(levelv.u.f, "debug.getinfo level must be an integer");
+    if (level < 1) level = 1;
+    DbgFrame* f = rt_dbg_top;
+    for (int64_t i = 1; f && i < level; i++) f = f->prev;
+    if (!f) return rt_nil();
+    Tbl* t = rt_tbl_new();
+    const char* nm = f->fn ? f->fn : "?";
+    const char* fl = f->file ? f->file : "?";
+    rt_tbl_set(t, rt_box_str(rt_str_lit("name", 4)), rt_box_str(rt_str_lit(nm, (int64_t)strlen(nm))));
+    rt_tbl_set(t, rt_box_str(rt_str_lit("file", 4)), rt_box_str(rt_str_lit(fl, (int64_t)strlen(fl))));
+    rt_tbl_set(t, rt_box_str(rt_str_lit("line", 4)), rt_box_int(f->line));
+    rt_tbl_set(t, rt_box_str(rt_str_lit("level", 5)), rt_box_int(level));
+    return rt_box_table(t);
+}
 `
 
+// ffiGenericC is generated once and appended to the runtime: it implements
+// ffi.call(fn, signature, ...) with mixed integer/pointer/double arguments.
+var ffiGenericC = buildFFIGenericC()
+
+func buildFFIGenericC() string {
+	var sb strings.Builder
+	sb.WriteString(`
+static Val rt_ffi_call_generic(Val fn, Val sigv, int argc, Val* argv) {
+    if (fn.tag != T_PTR || !fn.u.p) rt_die_msg("ffi.call expects a function pointer");
+    Str* sig = rt_unbox_s(sigv);
+    if (sig->len < 1) rt_die_msg("ffi.call signature must start with a return type");
+    char ret = (char)sig->data[0];
+    int n = (int)sig->len - 1;
+    if (argc != n) rt_die_msg("ffi.call argument count does not match signature");
+    int mask = 0;
+    for (int i = 0; i < n; i++) {
+        char c = (char)sig->data[i + 1];
+        if (c == 'd') mask |= 1 << i;
+        else if (c != 'i' && c != 'p' && c != 's' && c != 'u') rt_die_msg("ffi.call signature types are i, p, s, u (integer) and d (double)");
+    }
+    if (ret != 'i' && ret != 'p' && ret != 's' && ret != 'd' && ret != 'v' && ret != 'u') rt_die_msg("ffi.call return type must be i, p, s, d, u or v");
+    if (n > 4) {
+        if (mask == 0 && n <= 8) {
+            if (ret == 'd') rt_die_msg("ffi.call: double return with more than 4 all-integer arguments is not supported");
+            int64_t a[8] = {0};
+            for (int i = 0; i < n; i++) a[i] = rt_ffi_arg(argv[i]);
+            typedef int64_t (*F)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);
+            int64_t r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]);
+            if (ret == 'v') return rt_nil();
+            if (ret == 'p') return rt_box_ptr((void*)(intptr_t)r);
+            if (ret == 's') return rt_ffi_cstr_val((const char*)(intptr_t)r);
+            return rt_box_int(r);
+        }
+        if (mask == ((1 << n) - 1) && n <= 6) {
+            if (ret != 'd' && ret != 'v') rt_die_msg("ffi.call: integer/pointer return with more than 4 all-double arguments is not supported");
+            double a[6] = {0};
+            for (int i = 0; i < n; i++) a[i] = rt_num_d(argv[i]);
+            typedef double (*F)(double,double,double,double,double,double);
+            double r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5]);
+            if (ret == 'v') return rt_nil();
+            return rt_box_float(r);
+        }
+        rt_die_msg("ffi.call supports at most 4 mixed arguments (8 integer or 6 double)");
+        return rt_nil();
+    }
+    if (ret == 'd') {
+        switch ((n << 4) | mask) {
+`)
+	for n := 0; n <= 4; n++ {
+		for mask := 0; mask < (1 << n); mask++ {
+			var types, args []string
+			for i := 0; i < n; i++ {
+				if mask&(1<<i) != 0 {
+					types = append(types, "double")
+					args = append(args, fmt.Sprintf("rt_num_d(argv[%d])", i))
+				} else {
+					types = append(types, "int64_t")
+					args = append(args, fmt.Sprintf("rt_ffi_arg(argv[%d])", i))
+				}
+			}
+			fmt.Fprintf(&sb, "        case %d: { typedef double (*F)(%s); double r = ((F)fn.u.p)(%s); return rt_box_float(r); }\n",
+				(n<<4)|mask, strings.Join(types, ","), strings.Join(args, ","))
+		}
+	}
+	sb.WriteString("        }\n    } else {\n        switch ((n << 4) | mask) {\n")
+	for n := 0; n <= 4; n++ {
+		for mask := 0; mask < (1 << n); mask++ {
+			var types, args []string
+			for i := 0; i < n; i++ {
+				if mask&(1<<i) != 0 {
+					types = append(types, "double")
+					args = append(args, fmt.Sprintf("rt_num_d(argv[%d])", i))
+				} else {
+					types = append(types, "int64_t")
+					args = append(args, fmt.Sprintf("rt_ffi_arg(argv[%d])", i))
+				}
+			}
+			fmt.Fprintf(&sb, "        case %d: { typedef int64_t (*F)(%s); int64_t r = ((F)fn.u.p)(%s); if (ret == 'v') return rt_nil(); if (ret == 'p') return rt_box_ptr((void*)(intptr_t)r); if (ret == 's') return rt_ffi_cstr_val((const char*)(intptr_t)r); return rt_box_int(r); }\n",
+				(n<<4)|mask, strings.Join(types, ","), strings.Join(args, ","))
+		}
+	}
+	sb.WriteString("        }\n    }\n    return rt_nil();\n}\n")
+	return sb.String()
+}
+
 type cgen struct {
-	r *resolver
+	r    *resolver
+	opts CompileOptions
 
 	strMap  map[string]int
 	strList []string
@@ -1534,6 +2857,49 @@ func (g *cgen) loopCtx() (int, int) {
 	return g.labelN * 2, g.labelN*2 + 1
 }
 
+// emitRet emits a return statement, popping the debug frame first when debug
+// info is enabled.
+func (g *cgen) emitRet(expr string) {
+	if g.opts.Debug {
+		g.line("rt_dbg_pop(&__df);")
+	}
+	g.line("return %s;", expr)
+}
+
+func stmtLine(st ast.Stmt) int {
+	switch s := st.(type) {
+	case *ast.LocalStmt:
+		return s.Line
+	case *ast.LocalFuncStmt:
+		return s.Line
+	case *ast.FuncDeclStmt:
+		return s.Line
+	case *ast.AssignStmt:
+		return s.Line
+	case *ast.ExprStmt:
+		return s.Line
+	case *ast.ReturnStmt:
+		return s.Line
+	case *ast.BreakStmt:
+		return s.Line
+	case *ast.ContinueStmt:
+		return s.Line
+	case *ast.DoStmt:
+		return s.Line
+	case *ast.WhileStmt:
+		return s.Line
+	case *ast.RepeatStmt:
+		return s.Line
+	case *ast.ForNumStmt:
+		return s.Line
+	case *ast.ForInStmt:
+		return s.Line
+	case *ast.IfStmt:
+		return s.Line
+	}
+	return 0
+}
+
 // generate builds the complete C file.
 func (g *cgen) generate() (string, error) {
 	// Env structs for functions that allocate an environment. Captured slots
@@ -1589,14 +2955,59 @@ func (g *cgen) generate() (string, error) {
 		g.line("myenv->parent = NULL;")
 		g.captureParams(mainFn)
 	}
+	if g.opts.Debug {
+		frameName := "main"
+		if g.opts.ModuleMode && g.opts.ModuleID != "" {
+			frameName = g.opts.ModuleID
+		}
+		g.line("DbgFrame __df; rt_dbg_push(&__df, \"%s\", \"%s\", 1);", cEscapeBytes(frameName), cEscapeBytes(g.opts.File))
+	}
+	// Embedded module loader closures are registered before the main body runs.
+	for _, em := range g.opts.EmbeddedModules {
+		for _, st := range mainFn.Body {
+			lf, ok := st.(*ast.LocalFuncStmt)
+			if !ok || lf.Name != em.FuncName {
+				continue
+			}
+			fi := g.r.funcsByLit[lf.Func]
+			if fi == nil {
+				continue
+			}
+			val := g.closureExpr(fi)
+			g.line("rt_register_module(\"%s\", %d, %s);", cEscapeBytes(em.ID), len(em.ID), boxExpr(val, Type{K: KFunc, Fn: fi}))
+			break
+		}
+	}
 	for _, st := range mainFn.Body {
 		if err := g.genStmt(st); err != nil {
 			return "", err
 		}
 	}
+	var moduleResultSym *Symbol
+	if g.opts.ModuleMode {
+		for _, st := range mainFn.Body {
+			if ls, ok := st.(*ast.LocalStmt); ok && len(ls.Names) == 1 && ls.Names[0] == "__lu_module_result" {
+				if syms := g.r.localSyms[ls]; len(syms) == 1 {
+					moduleResultSym = syms[0]
+				}
+			}
+		}
+		if moduleResultSym == nil {
+			return "", fmt.Errorf("internal: module result local not found")
+		}
+		val := g.coerce(g.symLValue(moduleResultSym), moduleResultSym.Type, Type{K: KAny})
+		if g.opts.Debug {
+			tmp := g.newTemp("Val")
+			g.line("%s = %s;", tmp, val)
+			g.emitRet(tmp)
+		} else {
+			g.line("return %s;", val)
+		}
+	}
 	// assemble
 	var out strings.Builder
 	out.WriteString(cRuntime)
+	out.WriteString(ffiGenericC)
 	out.WriteString("\n")
 	out.WriteString(g.envsB.String())
 	out.WriteString("\n")
@@ -1616,6 +3027,7 @@ func (g *cgen) generate() (string, error) {
 		g.genWrapper(fn, &wrapsDefs)
 	}
 	out.WriteString(cRuntime)
+	out.WriteString(ffiGenericC)
 	out.WriteString("\n")
 	out.WriteString(g.envsB.String())
 	out.WriteString("\n")
@@ -1630,9 +3042,40 @@ func (g *cgen) generate() (string, error) {
 	out.WriteString(g.funcsB.String())
 	out.WriteString("\n")
 	out.WriteString(wrapsDefs.String())
-	out.WriteString("\nLU_OPT_ATTR int main(int argc, char** argv) {\n")
-	out.WriteString("    gc_init(__builtin_frame_address(0));\n")
-	out.WriteString("    rt_set_args(argc, argv);\n")
+	if g.opts.ModuleMode {
+		out.WriteString("\n#ifdef _WIN32\n#define LU_EXPORT __declspec(dllexport)\n#else\n#define LU_EXPORT __attribute__((visibility(\"default\")))\n#endif\n")
+		out.WriteString("LU_EXPORT void lu_module_sethost(LuHostRequireFn fn) { rt_host_require = fn; }\n")
+		out.WriteString("LU_EXPORT Val lu_module_init(void) {\n")
+		out.WriteString("    gc_init(__builtin_frame_address(0));\n")
+		out.WriteString("    rt_modules_init();\n")
+		out.WriteString("    rt_gc_disable();\n")
+		if g.opts.Debug && g.opts.Trace {
+			out.WriteString("    rt_dbg_set_trace(1);\n")
+		}
+	} else {
+		out.WriteString("\nLU_OPT_ATTR int main(int argc, char** argv) {\n")
+		out.WriteString("    gc_init(__builtin_frame_address(0));\n")
+		out.WriteString("    rt_modules_init();\n")
+		if g.opts.DLLMode {
+			out.WriteString("    rt_gc_disable();\n")
+			out.WriteString("    rt_dll_enable();\n")
+			for _, m := range g.opts.Modules {
+				fmt.Fprintf(&out, "    rt_dll_register(\"%s\", %d, \"%s\");\n", cEscapeBytes(m.ID), len(m.ID), cEscapeBytes(m.File))
+			}
+		}
+		out.WriteString("    rt_set_args(argc, argv);\n")
+		if g.opts.Debug {
+			if g.opts.Trace {
+				out.WriteString("    rt_dbg_set_trace(1);\n")
+			}
+			if g.opts.Interactive {
+				out.WriteString("    rt_dbg_set_interactive(1);\n")
+			}
+			for _, bp := range g.opts.Breakpoints {
+				fmt.Fprintf(&out, "    rt_dbg_add_breakpoint(\"%s\", %d);\n", cEscapeBytes(bp.File), bp.Line)
+			}
+		}
+	}
 	// Register all generated static roots (literal pointers + typed globals).
 	for i := range g.strList {
 		fmt.Fprintf(&out, "    gc_add_root(&SL_%d, sizeof(SL_%d));\n", i, i)
@@ -1644,7 +3087,14 @@ func (g *cgen) generate() (string, error) {
 		fmt.Fprintf(&out, "    SL_%d = rt_str_lit(\"%s\", %d);\n", i, cEscapeBytes(s), len(s))
 	}
 	out.WriteString(mbuild.String())
-	out.WriteString("    return 0;\n}\n")
+	if g.opts.ModuleMode {
+		out.WriteString("}\n")
+	} else {
+		if g.opts.Debug {
+			out.WriteString("    rt_dbg_pop(&__df);\n")
+		}
+		out.WriteString("    return 0;\n}\n")
+	}
 	return out.String(), nil
 }
 
@@ -1662,7 +3112,9 @@ func (g *cgen) cFuncSignature(fn *FuncInfo) string {
 		params = append(params, fmt.Sprintf("%s p_%d", cType(fn.VarargSym.Type), fn.VarargSym.ID))
 	}
 	ret := cType(fn.ReturnType)
-	if fn.ReturnType.K == KNil || fn.ReturnType.K == KUnknown {
+	if fn.Multi {
+		ret = "Ret"
+	} else if fn.ReturnType.K == KNil || fn.ReturnType.K == KUnknown {
 		ret = "Val"
 	}
 	return fmt.Sprintf("static %s LU_OPT_ATTR fn_%d(%s)", ret, fn.ID, strings.Join(params, ", "))
@@ -1670,6 +3122,9 @@ func (g *cgen) cFuncSignature(fn *FuncInfo) string {
 
 func (g *cgen) cWrapProto(fn *FuncInfo) {
 	g.protos.WriteString(fmt.Sprintf("static Val wrap_%d(void*, int, Val*);\n", fn.ID))
+	if fn.Multi {
+		g.protos.WriteString(fmt.Sprintf("static Ret mwrap_%d(void*, int, Val*);\n", fn.ID))
+	}
 }
 
 func (g *cgen) declareLocals(fn *FuncInfo) {
@@ -1719,6 +3174,25 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 		g.captureParams(fn)
 	}
 	g.line("(void)parent_env;")
+	if g.opts.Debug {
+		fnName := fn.Name
+		if fnName == "" {
+			fnName = "anonymous"
+		}
+		file := g.opts.File
+		startLine := 1
+		if fn.Lit != nil {
+			if fn.Lit.ModuleID == "prelude" {
+				file = "<builtin>"
+			} else if fn.Lit.ModuleID != "" {
+				file = fn.Lit.ModuleID + ".lu"
+			}
+			if fn.Lit.Line > 0 {
+				startLine = fn.Lit.Line
+			}
+		}
+		g.line("DbgFrame __df; rt_dbg_push(&__df, \"%s\", \"%s\", %d);", cEscapeBytes(fnName), cEscapeBytes(file), startLine)
+	}
 	bodySrc := fn.Body
 	if fn.Lit != nil {
 		bodySrc = fn.Lit.Body
@@ -1728,10 +3202,18 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 			return err
 		}
 	}
+	if g.opts.Debug {
+		g.line("rt_dbg_pop(&__df);")
+	}
 	// Implicit fallthrough return. Functions that may fall through were joined
 	// with nil during inference and use boxed Val returns; concrete return
 	// functions cannot reach here, so fail loudly rather than returning NULL.
-	if fn.ReturnType.K == KNil || fn.ReturnType.K == KAny || fn.ReturnType.K == KUnknown {
+	if g.opts.Debug {
+		// Frame already popped above before the implicit fallthrough return.
+	}
+	if fn.Multi {
+		g.line("Ret __r; __r.n = 0; return __r;")
+	} else if fn.ReturnType.K == KNil || fn.ReturnType.K == KAny || fn.ReturnType.K == KUnknown {
 		g.line("return rt_nil();")
 	} else {
 		g.line("rt_die_msg(\"function ended without returning a value\");")
@@ -1752,8 +3234,7 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 }
 
 func (g *cgen) genWrapper(fn *FuncInfo, out *strings.Builder) {
-	// Wrapper is generated into a temporary body builder, then appended.
-	var body strings.Builder
+	// Wrappers are generated into a temporary body builder, then appended.
 	savedBody := g.body
 	savedIndent := g.indent
 	savedTemp := g.tempN
@@ -1761,54 +3242,71 @@ func (g *cgen) genWrapper(fn *FuncInfo, out *strings.Builder) {
 	savedLoops := g.loopStack
 	savedFn := g.curFn
 	g.curFn = fn
-	g.body = &body
-	g.indent = 1
-	g.tempN = 0
-	g.labelN = 0
 	g.loopStack = nil
-	fmt.Fprintf(out, "static Val wrap_%d(void* penv, int argc, Val* argv) {\n", fn.ID)
-	nslots := len(fn.Params)
-	if fn.VarargSym != nil {
-		nslots++
-	}
-	var args []string
-	for i := 0; i < nslots; i++ {
-		var sym *Symbol
-		if i < len(fn.Params) {
-			sym = fn.Params[i]
+	emitOne := func(multi bool) {
+		var body strings.Builder
+		g.body = &body
+		g.indent = 1
+		g.tempN = 0
+		g.labelN = 0
+		if multi {
+			fmt.Fprintf(out, "static Ret mwrap_%d(void* penv, int argc, Val* argv) {\n", fn.ID)
 		} else {
-			sym = fn.VarargSym
+			fmt.Fprintf(out, "static Val wrap_%d(void* penv, int argc, Val* argv) {\n", fn.ID)
 		}
-		ct := cType(sym.Type)
-		valName := g.newTemp(ct)
-		concrete := sym.Type.K == KInt || sym.Type.K == KFloat || sym.Type.K == KBool ||
-			sym.Type.K == KString || sym.Type.K == KTable || sym.Type.K == KFunc
-		if concrete {
-			g.line("if (argc <= %d) rt_die_msg(\"missing required argument\");", i)
-			g.line("%s = %s;", valName, unboxExpr(fmt.Sprintf("argv[%d]", i), sym.Type))
+		nfixed := len(fn.Params)
+		var args []string
+		for i := 0; i < nfixed; i++ {
+			sym := fn.Params[i]
+			ct := cType(sym.Type)
+			valName := g.newTemp(ct)
+			concrete := sym.Type.K == KInt || sym.Type.K == KFloat || sym.Type.K == KBool ||
+				sym.Type.K == KString || sym.Type.K == KTable || sym.Type.K == KFunc
+			if concrete {
+				g.line("if (argc <= %d) rt_die_msg(\"missing required argument\");", i)
+				g.line("%s = %s;", valName, unboxExpr(fmt.Sprintf("argv[%d]", i), sym.Type))
+			} else {
+				g.line("%s = %s;", valName, cDefaultC(sym.Type))
+				g.line("if (argc > %d) %s = %s;", i, valName, unboxExpr(fmt.Sprintf("argv[%d]", i), sym.Type))
+			}
+			args = append(args, valName)
+		}
+		if fn.VarargSym != nil {
+			vname := g.newTemp("Tbl*")
+			g.line("%s = rt_tbl_from_args(argc > %d ? argc - %d : 0, argc > %d ? argv + %d : NULL);", vname, nfixed, nfixed, nfixed, nfixed)
+			args = append(args, vname)
+		}
+		callArgs := append([]string{"penv"}, args...)
+		if fn.Multi {
+			g.line("Ret r = fn_%d(%s);", fn.ID, strings.Join(callArgs, ", "))
+			if multi {
+				g.line("return r;")
+			} else {
+				g.line("return rt_ret_at(&r, 0);")
+			}
 		} else {
-			g.line("%s = %s;", valName, cDefaultC(sym.Type))
-			g.line("if (argc > %d) %s = %s;", i, valName, unboxExpr(fmt.Sprintf("argv[%d]", i), sym.Type))
+			retT := fn.ReturnType
+			if retT.K == KNil || retT.K == KUnknown {
+				retT = Type{K: KNil}
+			}
+			if retT.K == KAny {
+				g.line("Val r = fn_%d(%s);", fn.ID, strings.Join(callArgs, ", "))
+				g.line("return r;")
+			} else if retT.K == KNil {
+				g.line("fn_%d(%s);", fn.ID, strings.Join(callArgs, ", "))
+				g.line("return rt_nil();")
+			} else {
+				g.line("%s r = fn_%d(%s);", cType(retT), fn.ID, strings.Join(callArgs, ", "))
+				g.line("return %s;", boxExpr("r", retT))
+			}
 		}
-		args = append(args, valName)
+		body.WriteString("}\n\n")
+		out.WriteString(body.String())
 	}
-	callArgs := append([]string{"penv"}, args...)
-	retT := fn.ReturnType
-	if retT.K == KNil || retT.K == KUnknown {
-		retT = Type{K: KNil}
+	emitOne(false)
+	if fn.Multi {
+		emitOne(true)
 	}
-	if retT.K == KAny {
-		g.line("Val r = fn_%d(%s);", fn.ID, strings.Join(callArgs, ", "))
-		g.line("return r;")
-	} else if retT.K == KNil {
-		g.line("fn_%d(%s);", fn.ID, strings.Join(callArgs, ", "))
-		g.line("return rt_nil();")
-	} else {
-		g.line("%s r = fn_%d(%s);", cType(retT), fn.ID, strings.Join(callArgs, ", "))
-		g.line("return %s;", boxExpr("r", retT))
-	}
-	body.WriteString("}\n\n")
-	out.WriteString(body.String())
 	g.body = savedBody
 	g.indent = savedIndent
 	g.tempN = savedTemp
@@ -2235,7 +3733,13 @@ func (g *cgen) emitExpr(e ast.Expr) (string, Type, error) {
 		}
 		return g.symLValue(sym), sym.Type, nil
 	case *ast.Vararg:
-		return g.symLValue(fn.VarargSym), fn.VarargSym.Type, nil
+		if fn.VarargSym == nil {
+			return "", Type{}, fmt.Errorf("semantic error: '...' used outside a vararg function")
+		}
+		tbl := g.symLValue(fn.VarargSym)
+		res := g.newTemp("Val")
+		g.line("%s = rt_tbl_get_i(%s, 1);", res, tbl)
+		return res, Type{K: KAny}, nil
 	case *ast.ParenExpr:
 		return g.emitExpr(x.X)
 	case *ast.FuncLit:
@@ -2262,7 +3766,16 @@ func (g *cgen) emitTableLit(x *ast.TableLit) (string, Type, error) {
 	tbl := g.newTemp("Tbl*")
 	g.line("%s = rt_tbl_new();", tbl)
 	var arrIdx int64 = 1
-	for _, f := range x.Fields {
+	for fi, f := range x.Fields {
+		if f.Key == nil && fi == len(x.Fields)-1 && g.multiCapable(f.Value) {
+			ret, _, err := g.emitMultiValues(f.Value)
+			if err != nil {
+				return "", Type{}, err
+			}
+			g.line("for (int __ti = 0; __ti < %s.n; __ti++) rt_tbl_set_i(%s, %d + __ti, %s.v[__ti]);", ret, tbl, arrIdx, ret)
+			arrIdx++
+			continue
+		}
 		if f.Key == nil {
 			vv, vt, err := g.emitExpr(f.Value)
 			if err != nil {
@@ -2874,6 +4387,283 @@ func (g *cgen) emitCompareValue(op string, lv string, lt Type, rv string, rt2 Ty
 
 // ---------------- calls ----------------
 
+// retShape returns the static per-position types a (possibly) multi-value
+// expression can produce when used in a multi-value context.
+func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
+	fn := g.curFn
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return []Type{g.r.exprType(fn, x.X)}, 1, false
+	case *ast.Vararg:
+		if fn.VarargSym != nil {
+			return nil, maxReturnValues, true
+		}
+		return []Type{{K: KAny}}, 1, false
+	case *ast.CallExpr:
+		if name := g.r.builtinCallName(fn, x); name != "" {
+			switch name {
+			case "table.unpack", "thread.join":
+				return nil, maxReturnValues, true
+			case "select":
+				if len(x.Args) > 0 {
+					if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
+						return []Type{{K: KInt}}, 1, false
+					}
+				}
+				return nil, maxReturnValues, true
+			}
+			return []Type{g.r.callReturnType(fn, x)}, 1, false
+		}
+		ct := g.r.exprType(fn, x.Callee)
+		if ct.K == KFunc && ct.Fn != nil {
+			f2 := ct.Fn
+			if f2.Multi {
+				out := make([]Type, f2.ReturnCount)
+				for i := range out {
+					if i < len(f2.ReturnTypes) {
+						out[i] = f2.ReturnTypes[i]
+					} else {
+						out[i] = Type{K: KAny}
+					}
+					if out[i].K == KUnknown {
+						out[i] = Type{K: KAny}
+					}
+				}
+				if len(out) == 0 {
+					out = []Type{{K: KAny}}
+				}
+				return out, len(out), false
+			}
+			return []Type{ct.Fn.ReturnType}, 1, false
+		}
+		return []Type{{K: KAny}}, maxReturnValues, true
+	case *ast.MethodCallExpr:
+		if name := g.r.builtinCallName(fn, x); name != "" {
+			return []Type{g.r.methodReturnType(fn, x)}, 1, false
+		}
+		return []Type{{K: KAny}}, maxReturnValues, true
+	}
+	return []Type{g.r.exprType(fn, e)}, 1, false
+}
+
+func (g *cgen) multiCapable(e ast.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.(type) {
+	case *ast.CallExpr, *ast.MethodCallExpr, *ast.Vararg:
+	default:
+		return false
+	}
+	_, maxN, unbounded := g.retShape(e)
+	return unbounded || maxN > 1
+}
+
+// retTypeAt returns the static type at position k of a multi-value result.
+func (g *cgen) retTypeAt(types []Type, k int) Type {
+	if k >= 0 && k < len(types) {
+		t := types[k]
+		if t.K == KUnknown || t.K == KNil {
+			return Type{K: KAny}
+		}
+		return t
+	}
+	return Type{K: KAny}
+}
+
+// emitFromRet extracts position idx from a Ret temporary as a typed value.
+func (g *cgen) emitFromRet(retVar string, idx int) (string, Type) {
+	v := g.newTemp("Val")
+	g.line("%s = rt_ret_at(&%s, %d);", v, retVar, idx)
+	return v, Type{K: KAny}
+}
+
+// packCallArgs evaluates `lead` (already boxed Vals) followed by args. When
+// expandLast is true and the final argument can produce multiple values, those
+// values are appended to the argument array (Lua call semantics). It returns
+// the Val array variable and a C expression for the argument count.
+func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (string, string, error) {
+	expand := expandLast && len(args) > 0 && g.multiCapable(args[len(args)-1])
+	arr := g.newArray("Val", maxReturnValues)
+	pos := 0
+	for _, l := range lead {
+		g.line("%s[%d] = %s;", arr, pos, l)
+		pos++
+	}
+	if !expand {
+		for _, a := range args {
+			av, at, err := g.emitExpr(a)
+			if err != nil {
+				return "", "", err
+			}
+			g.line("%s[%d] = %s;", arr, pos, g.coerce(av, at, Type{K: KAny}))
+			pos++
+		}
+		return arr, strconv.Itoa(pos), nil
+	}
+	last := len(args) - 1
+	for i := 0; i < last; i++ {
+		av, at, err := g.emitExpr(args[i])
+		if err != nil {
+			return "", "", err
+		}
+		g.line("%s[%d] = %s;", arr, pos, g.coerce(av, at, Type{K: KAny}))
+		pos++
+	}
+	ret, _, err := g.emitMultiValues(args[last])
+	if err != nil {
+		return "", "", err
+	}
+	cnt := g.newTemp("int")
+	g.line("%s = %d;", cnt, pos)
+	g.line("for (int __ri = 0; __ri < %s.n; __ri++) { if (%s >= RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\"); %s[%s++] = %s.v[__ri]; }", ret, cnt, arr, cnt, ret)
+	return arr, cnt, nil
+}
+
+// emitMultiValues evaluates e, expanding multiple values, into a Ret temp.
+// It returns the C variable name of the Ret and the static position types.
+func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
+	fn := g.curFn
+	wrapSingle := func() (string, []Type, error) {
+		v, t, err := g.emitExpr(e)
+		if err != nil {
+			return "", nil, err
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s.n = 1;", ret)
+		g.line("%s.v[0] = %s;", ret, g.coerce(v, t, Type{K: KAny}))
+		return ret, []Type{t}, nil
+	}
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return wrapSingle()
+	case *ast.Vararg:
+		if fn.VarargSym == nil {
+			return "", nil, fmt.Errorf("semantic error: '...' used outside a vararg function")
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s = rt_ret_from_tbl(%s);", ret, g.symLValue(fn.VarargSym))
+		return ret, nil, nil
+	case *ast.CallExpr:
+		if name := g.r.builtinCallName(fn, x); name != "" {
+			switch name {
+			case "table.unpack":
+				eval := func(i int, def string) (string, error) {
+					if i >= len(x.Args) {
+						return def, nil
+					}
+					v, t, err := g.emitExpr(x.Args[i])
+					if err != nil {
+						return "", err
+					}
+					return g.coerce(v, t, Type{K: KAny}), nil
+				}
+				a0, err := eval(0, "rt_nil()")
+				if err != nil {
+					return "", nil, err
+				}
+				a1, err := eval(1, "rt_nil()")
+				if err != nil {
+					return "", nil, err
+				}
+				a2, err := eval(2, "rt_nil()")
+				if err != nil {
+					return "", nil, err
+				}
+				ret := g.newTemp("Ret")
+				g.line("%s = rt_tbl_unpack(%s, %s, %s);", ret, a0, a1, a2)
+				return ret, nil, nil
+			case "thread.join":
+				tv, tt, err := g.emitExpr(x.Args[0])
+				if err != nil {
+					return "", nil, err
+				}
+				ta := g.coerce(tv, tt, Type{K: KAny})
+				ret := g.newTemp("Ret")
+				g.line("%s = rt_thread_join_ret(%s);", ret, ta)
+				return ret, nil, nil
+			case "select":
+				if len(x.Args) == 0 {
+					return "", nil, fmt.Errorf("type error: select() missing argument")
+				}
+				if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
+					return wrapSingle()
+				}
+				iv, it, err := g.emitExpr(x.Args[0])
+				if err != nil {
+					return "", nil, err
+				}
+				idx := g.coerce(iv, it, Type{K: KAny})
+				arr, cnt, err := g.packCallArgs(nil, x.Args[1:], true)
+				if err != nil {
+					return "", nil, err
+				}
+				ret := g.newTemp("Ret")
+				g.line("%s = rt_select_ret(%s, %s, %s);", ret, idx, cnt, arr)
+				return ret, nil, nil
+			}
+			return wrapSingle()
+		}
+		ct := g.r.exprType(fn, x.Callee)
+		if ct.K == KFunc && ct.Fn != nil {
+			if ct.Fn.Multi {
+				ret, types, err := g.emitDirectCallRet(ct.Fn, x.Callee, x.Args)
+				return ret, types, err
+			}
+			return wrapSingle()
+		}
+		cv, ct2, err := g.emitExpr(x.Callee)
+		if err != nil {
+			return "", nil, err
+		}
+		calleeAny := g.snap(g.coerce(cv, ct2, Type{K: KAny}), Type{K: KAny})
+		arr, cnt, err := g.packCallArgs(nil, x.Args, true)
+		if err != nil {
+			return "", nil, err
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s = rt_call_multi(%s, %s, %s);", ret, calleeAny, cnt, arr)
+		return ret, nil, nil
+	case *ast.MethodCallExpr:
+		if name := g.r.builtinCallName(fn, x); name != "" {
+			return wrapSingle()
+		}
+		fieldVal, recvAny, err := g.methodReceiver(x)
+		if err != nil {
+			return "", nil, err
+		}
+		arr, cnt, err := g.packCallArgs([]string{recvAny}, x.Args, true)
+		if err != nil {
+			return "", nil, err
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s = rt_call_multi(%s, %s, %s);", ret, fieldVal, cnt, arr)
+		return ret, nil, nil
+	}
+	return wrapSingle()
+}
+
+// methodReceiver evaluates obj:method receiver and resolves the method field.
+func (g *cgen) methodReceiver(x *ast.MethodCallExpr) (fieldVal, recvAny string, err error) {
+	rv, rt, err := g.emitExpr(x.X)
+	if err != nil {
+		return "", "", err
+	}
+	rv = g.snap(rv, rt)
+	if rt.K == KTable {
+		key := boxExpr(g.strLit(x.Name), Type{K: KString})
+		fieldVal = g.newTemp("Val")
+		g.line("%s = rt_tbl_get(%s, %s);", fieldVal, rv, key)
+	} else {
+		ra := g.coerce(rv, rt, Type{K: KAny})
+		key := boxExpr(g.strLit(x.Name), Type{K: KString})
+		fieldVal = g.newTemp("Val")
+		g.line("%s = rt_index_get(%s, %s);", fieldVal, ra, key)
+	}
+	recvAny = g.snap(g.coerce(rv, rt, Type{K: KAny}), Type{K: KAny})
+	return fieldVal, recvAny, nil
+}
+
 func (g *cgen) emitCall(x *ast.CallExpr) (string, Type, error) {
 	fn := g.curFn
 	if name := g.r.builtinCallName(fn, x); name != "" {
@@ -2889,24 +4679,12 @@ func (g *cgen) emitCall(x *ast.CallExpr) (string, Type, error) {
 		return "", Type{}, err
 	}
 	calleeAny := g.snap(g.coerce(cv, ct2, Type{K: KAny}), Type{K: KAny})
-	args := make([]string, 0, len(x.Args))
-	for _, a := range x.Args {
-		av, at, err := g.emitExpr(a)
-		if err != nil {
-			return "", Type{}, err
-		}
-		args = append(args, g.snap(g.coerce(av, at, Type{K: KAny}), Type{K: KAny}))
+	arr, cnt, err := g.packCallArgs(nil, x.Args, true)
+	if err != nil {
+		return "", Type{}, err
 	}
 	res := g.newTemp("Val")
-	if len(args) == 0 {
-		g.line("%s = rt_call(%s, 0, NULL);", res, calleeAny)
-	} else {
-		arr := g.newArray("Val", len(args))
-		for i, a := range args {
-			g.line("%s[%d] = %s;", arr, i, a)
-		}
-		g.line("%s = rt_call(%s, %d, %s);", res, calleeAny, len(args), arr)
-	}
+	g.line("%s = rt_call(%s, %s, %s);", res, calleeAny, cnt, arr)
 	return res, Type{K: KAny}, nil
 }
 
@@ -2915,42 +4693,20 @@ func (g *cgen) emitMethodCall(x *ast.MethodCallExpr) (string, Type, error) {
 	if name := g.r.builtinCallName(fn, x); name != "" {
 		return g.emitBuiltinCall(name, x.Args, x.X)
 	}
-	// obj:method(args) => field = obj.method; call field(obj, args)
-	rv, rt, err := g.emitExpr(x.X)
+	fieldVal, recvAny, err := g.methodReceiver(x)
 	if err != nil {
 		return "", Type{}, err
 	}
-	rv = g.snap(rv, rt)
-	var fieldVal string
-	if rt.K == KTable {
-		key := boxExpr(g.strLit(x.Name), Type{K: KString})
-		fieldVal = g.newTemp("Val")
-		g.line("%s = rt_tbl_get(%s, %s);", fieldVal, rv, key)
-	} else {
-		ra := g.coerce(rv, rt, Type{K: KAny})
-		key := boxExpr(g.strLit(x.Name), Type{K: KString})
-		fieldVal = g.newTemp("Val")
-		g.line("%s = rt_index_get(%s, %s);", fieldVal, ra, key)
-	}
-	args := make([]string, 0, len(x.Args)+1)
-	args = append(args, g.snap(g.coerce(rv, rt, Type{K: KAny}), Type{K: KAny}))
-	for _, a := range x.Args {
-		av, at, err := g.emitExpr(a)
-		if err != nil {
-			return "", Type{}, err
-		}
-		args = append(args, g.snap(g.coerce(av, at, Type{K: KAny}), Type{K: KAny}))
+	arr, cnt, err := g.packCallArgs([]string{recvAny}, x.Args, true)
+	if err != nil {
+		return "", Type{}, err
 	}
 	res := g.newTemp("Val")
-	arr := g.newArray("Val", len(args))
-	for i, a := range args {
-		g.line("%s[%d] = %s;", arr, i, a)
-	}
-	g.line("%s = rt_call(%s, %d, %s);", res, fieldVal, len(args), arr)
+	g.line("%s = rt_call(%s, %s, %s);", res, fieldVal, cnt, arr)
 	return res, Type{K: KAny}, nil
 }
 
-func (g *cgen) emitDirectCall(target *FuncInfo, calleeExpr ast.Expr, argExprs []ast.Expr) (string, Type, error) {
+func (g *cgen) directCallEnv(target *FuncInfo, calleeExpr ast.Expr) (string, error) {
 	// A callee that is a plain variable reference has no side effects. If it is
 	// the current function (self-recursion) the recursive call must receive the
 	// current closure environment (`parent_env`); if the target needs no
@@ -2964,64 +4720,169 @@ func (g *cgen) emitDirectCall(target *FuncInfo, calleeExpr ast.Expr, argExprs []
 		break
 	}
 	_, plainVar := ce.(*ast.Var)
-	envArg := ""
 	if plainVar && target == g.curFn {
-		// Self-recursion: the closure environment captured by this invocation
-		// is exactly parent_env at every nesting level.
-		envArg = "parent_env"
-	} else {
-		// Evaluate and snapshot the callee closure first, and reject a nil
-		// closure cleanly instead of dereferencing NULL.
-		calleeVal, calleeT, err := g.emitExpr(calleeExpr)
-		if err != nil {
-			return "", Type{}, err
-		}
-		calleeVal = g.snap(calleeVal, calleeT)
-		g.line("if (!%s) rt_die_msg(\"attempt to call nil\");", calleeVal)
-		if target.NeedsEnv {
-			envArg = fmt.Sprintf("(%s)->env", calleeVal)
-		} else {
-			envArg = "NULL"
-		}
+		return "parent_env", nil
 	}
-	nslots := len(target.Params)
-	if target.VarargSym != nil {
+	calleeVal, calleeT, err := g.emitExpr(calleeExpr)
+	if err != nil {
+		return "", err
+	}
+	calleeVal = g.snap(calleeVal, calleeT)
+	g.line("if (!%s) rt_die_msg(\"attempt to call nil\");", calleeVal)
+	if target.NeedsEnv {
+		return fmt.Sprintf("(%s)->env", calleeVal), nil
+	}
+	return "NULL", nil
+}
+
+// evalDirectArgs evaluates arguments for a statically known direct call,
+// including vararg table construction and expansion of a multi-valued last
+// argument.
+func (g *cgen) evalDirectArgs(target *FuncInfo, argExprs []ast.Expr) ([]string, error) {
+	nfixed := len(target.Params)
+	hasVar := target.VarargSym != nil
+	nslots := nfixed
+	if hasVar {
 		nslots++
 	}
 	argVals := make([]string, nslots)
-	for i := 0; i < len(argExprs); i++ {
+	paramT := func(i int) Type {
+		t := target.Params[i].Type
+		if t.K == KNil || t.K == KUnknown {
+			return Type{K: KAny}
+		}
+		return t
+	}
+	var extras []string
+	expand := len(argExprs) > 0 && g.multiCapable(argExprs[len(argExprs)-1])
+	lastIdx := len(argExprs) - 1
+	limit := len(argExprs)
+	if expand {
+		limit = lastIdx
+	}
+	for i := 0; i < limit; i++ {
 		v, t, err := g.emitExpr(argExprs[i])
 		if err != nil {
-			return "", Type{}, err
+			return nil, err
 		}
-		if i < nslots {
-			var pt Type
-			if i < len(target.Params) {
-				pt = target.Params[i].Type
-			} else {
-				pt = target.VarargSym.Type
-			}
-			cv := g.coerce(v, t, pt)
-			argVals[i] = g.snap(cv, pt)
+		if i < nfixed {
+			pt := paramT(i)
+			argVals[i] = g.snap(g.coerce(v, t, pt), pt)
+		} else if hasVar {
+			extras = append(extras, g.snap(g.coerce(v, t, Type{K: KAny}), Type{K: KAny}))
 		}
 	}
-	for i := len(argExprs); i < nslots; i++ {
-		var pt Type
-		if i < len(target.Params) {
-			pt = target.Params[i].Type
-		} else {
-			pt = target.VarargSym.Type
+	if expand {
+		ret, _, err := g.emitMultiValues(argExprs[lastIdx])
+		if err != nil {
+			return nil, err
 		}
-		argVals[i] = cDefaultC(pt)
+		for p := lastIdx; p < nfixed; p++ {
+			j := p - lastIdx
+			tv := g.newTemp("Val")
+			g.line("%s = rt_ret_at(&%s, %d);", tv, ret, j)
+			pt := paramT(p)
+			argVals[p] = g.snap(g.coerce(tv, Type{K: KAny}, pt), pt)
+		}
+		if hasVar {
+			vt := g.newTemp("Tbl*")
+			g.line("%s = rt_tbl_new();", vt)
+			k := g.newTemp("int64_t")
+			g.line("%s = 1;", k)
+			for _, e := range extras {
+				g.line("rt_tbl_set_i(%s, %s++, %s);", vt, k, e)
+			}
+			start := 0
+			if lastIdx < nfixed {
+				start = nfixed - lastIdx
+			}
+			g.line("for (int __vi = %d; __vi < %s.n; __vi++) rt_tbl_set_i(%s, %s++, %s.v[__vi]);", start, ret, vt, k, ret)
+			argVals[nfixed] = vt
+		}
+	} else {
+		for i := limit; i < len(argExprs); i++ {
+			v, t, err := g.emitExpr(argExprs[i])
+			if err != nil {
+				return nil, err
+			}
+			if i < nfixed {
+				pt := paramT(i)
+				argVals[i] = g.snap(g.coerce(v, t, pt), pt)
+			} else if hasVar {
+				extras = append(extras, g.snap(g.coerce(v, t, Type{K: KAny}), Type{K: KAny}))
+			}
+		}
+		for i := len(argExprs); i < nfixed; i++ {
+			argVals[i] = cDefaultC(paramT(i))
+		}
+		if hasVar {
+			vt := g.newTemp("Tbl*")
+			g.line("%s = rt_tbl_new();", vt)
+			for i, e := range extras {
+				g.line("rt_tbl_set_i(%s, %d, %s);", vt, i+1, e)
+			}
+			argVals[nfixed] = vt
+		}
+	}
+	return argVals, nil
+}
+
+// emitDirectCallRet emits a direct call to a multi-return function, returning
+// the Ret temporary and its static position types.
+func (g *cgen) emitDirectCallRet(target *FuncInfo, calleeExpr ast.Expr, argExprs []ast.Expr) (string, []Type, error) {
+	envArg, err := g.directCallEnv(target, calleeExpr)
+	if err != nil {
+		return "", nil, err
+	}
+	argVals, err := g.evalDirectArgs(target, argExprs)
+	if err != nil {
+		return "", nil, err
+	}
+	args := append([]string{envArg}, argVals...)
+	ret := g.newTemp("Ret")
+	g.line("%s = fn_%d(%s);", ret, target.ID, strings.Join(args, ", "))
+	types := make([]Type, target.ReturnCount)
+	for i := range types {
+		if i < len(target.ReturnTypes) {
+			types[i] = target.ReturnTypes[i]
+		} else {
+			types[i] = Type{K: KAny}
+		}
+		if types[i].K == KUnknown || types[i].K == KNil {
+			types[i] = Type{K: KAny}
+		}
+	}
+	return ret, types, nil
+}
+
+func (g *cgen) emitDirectCall(target *FuncInfo, calleeExpr ast.Expr, argExprs []ast.Expr) (string, Type, error) {
+	envArg, err := g.directCallEnv(target, calleeExpr)
+	if err != nil {
+		return "", Type{}, err
+	}
+	argVals, err := g.evalDirectArgs(target, argExprs)
+	if err != nil {
+		return "", Type{}, err
 	}
 	args := append([]string{envArg}, argVals...)
 	retT := target.ReturnType
-	if retT.K == KNil || retT.K == KUnknown {
-		res := g.newTemp("Val")
-		g.line("%s = fn_%d(%s);", res, target.ID, strings.Join(args, ", "))
-		return res, retT, nil
+	if target.Multi {
+		ret := g.newTemp("Ret")
+		g.line("%s = fn_%d(%s);", ret, target.ID, strings.Join(args, ", "))
+		firstT := retT
+		if firstT.K == KUnknown || firstT.K == KNil {
+			firstT = Type{K: KAny}
+		}
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
+		if firstT.K == KAny {
+			return v, Type{K: KAny}, nil
+		}
+		ct := g.newTemp(cType(firstT))
+		g.line("%s = %s;", ct, unboxExpr(v, firstT))
+		return ct, firstT, nil
 	}
-	if retT.K == KAny {
+	if retT.K == KNil || retT.K == KUnknown || retT.K == KAny {
 		res := g.newTemp("Val")
 		g.line("%s = fn_%d(%s);", res, target.ID, strings.Join(args, ", "))
 		return res, retT, nil
@@ -3029,6 +4890,10 @@ func (g *cgen) emitDirectCall(target *FuncInfo, calleeExpr ast.Expr, argExprs []
 	res := g.newTemp(cType(retT))
 	g.line("%s = fn_%d(%s);", res, target.ID, strings.Join(args, ", "))
 	return res, retT, nil
+}
+
+var elemKindCodes = map[string]int{
+	"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "i64": 6, "u64": 7, "f32": 8, "f64": 9,
 }
 
 func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) (string, Type, error) {
@@ -3051,23 +4916,103 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 	}
 	nilVal := func() (string, Type, error) { return "rt_nil()", Type{K: KNil}, nil }
 	switch name {
+	case "require":
+		if len(allArgs) != 1 {
+			return "", Type{}, fmt.Errorf("type error: require expects 1 argument")
+		}
+		sl, ok := allArgs[0].(*ast.StringLit)
+		if !ok {
+			return "", Type{}, fmt.Errorf("type error: require expects a string literal module name")
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_require(\"%s\", %d);", res, cEscapeBytes(sl.Value), len(sl.Value))
+		return res, Type{K: KAny}, nil
+	case "__setproto":
+		a0, t0, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a1, t1, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		p0 := g.coerce(a0, t0, Type{K: KTable})
+		p1 := g.coerce(a1, t1, Type{K: KTable})
+		g.line("rt_tbl_setproto(%s, %s);", p0, p1)
+		return nilVal()
 	case "print":
-		vals := make([]string, len(allArgs))
-		for i := range allArgs {
-			v, t, err := eval(i)
+		arr, cnt, err := g.packCallArgs(nil, allArgs, true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		n := g.newTemp("int")
+		g.line("%s = %s;", n, cnt)
+		g.line("for (int __pi = 0; __pi < %s; __pi++) { if (__pi) rt_print_tab(); rt_print_val(%s[__pi]); }", n, arr)
+		g.line("rt_print_nl();")
+		return "rt_nil()", Type{K: KNil}, nil
+	case "select":
+		if len(allArgs) == 0 {
+			return "", Type{}, fmt.Errorf("type error: select() missing argument")
+		}
+		if sl, ok := allArgs[0].(*ast.StringLit); ok && sl.Value == "#" {
+			_, cnt, err := g.packCallArgs(nil, allArgs[1:], true)
 			if err != nil {
 				return "", Type{}, err
 			}
-			vals[i] = g.coerce(v, t, Type{K: KAny})
+			res := g.newTemp("int64_t")
+			g.line("%s = (int64_t)(%s);", res, cnt)
+			return res, Type{K: KInt}, nil
 		}
-		for i, v := range vals {
-			if i > 0 {
-				g.line("rt_print_tab();")
+		iv, it, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		idx := g.coerce(iv, it, Type{K: KAny})
+		arr, cnt, err := g.packCallArgs(nil, allArgs[1:], true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s = rt_select_ret(%s, %s, %s);", ret, idx, cnt, arr)
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
+		return v, Type{K: KAny}, nil
+	case "table.unpack":
+		evalDef := func(i int) (string, error) {
+			if i >= len(allArgs) {
+				return "rt_nil()", nil
 			}
-			g.line("rt_print_val(%s);", v)
+			v, t, err := eval(i)
+			if err != nil {
+				return "", err
+			}
+			return g.coerce(v, t, Type{K: KAny}), nil
 		}
-		g.line("rt_print_nl();")
-		return "rt_nil()", Type{K: KNil}, nil
+		a0, err := evalDef(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a1, err := evalDef(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a2, err := evalDef(2)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ret := g.newTemp("Ret")
+		g.line("%s = rt_tbl_unpack(%s, %s, %s);", ret, a0, a1, a2)
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
+		return v, Type{K: KAny}, nil
+	case "table.pack":
+		arr, cnt, err := g.packCallArgs(nil, allArgs, true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Tbl*")
+		g.line("%s = rt_tbl_pack(%s, %s);", res, cnt, arr)
+		return res, Type{K: KTable}, nil
 	case "type":
 		v, t, err := eval(0)
 		if err != nil {
@@ -3479,20 +5424,16 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		fmtStr := g.coerce(fv, ft, Type{K: KString})
-		n := len(allArgs) - 1
-		arr := "NULL"
-		if n > 0 {
-			arr = g.newArray("Val", n)
-			for i := 0; i < n; i++ {
-				av, at, err := eval(i + 1)
-				if err != nil {
-					return "", Type{}, err
-				}
-				g.line("%s[%d] = %s;", arr, i, g.coerce(av, at, Type{K: KAny}))
-			}
+		var rest []ast.Expr
+		if len(allArgs) > 1 {
+			rest = allArgs[1:]
+		}
+		arr, cnt, err := g.packCallArgs(nil, rest, true)
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Str*")
-		g.line("%s = rt_str_format(%s, %d, %s);", res, fmtStr, n, arr)
+		g.line("%s = rt_str_format(%s, (int)(%s), %s);", res, fmtStr, cnt, arr)
 		return res, Type{K: KString}, nil
 	case "table.insert":
 		tv, tt, err := eval(0)
@@ -3719,6 +5660,821 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		g.line("%s = %s(%s, %d, %s);", res, cname, fnAny, n, arr)
 		return res, Type{K: KAny}, nil
+	case "rawget":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		kv, kt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ka := g.coerce(kv, kt, Type{K: KAny})
+		res := g.newTemp("Val")
+		g.line("%s = rt_tbl_get_raw(%s, %s);", res, tbl, ka)
+		return res, Type{K: KAny}, nil
+	case "rawset":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		kv, kt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		vv, vt, err := eval(2)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ka := g.coerce(kv, kt, Type{K: KAny})
+		va := g.coerce(vv, vt, Type{K: KAny})
+		g.line("rt_tbl_set(%s, %s, %s);", tbl, ka, va)
+		return nilVal()
+	case "string.split":
+		sv, st, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		sepv, sept, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s0 := g.coerce(sv, st, Type{K: KString})
+		s1 := g.coerce(sepv, sept, Type{K: KString})
+		res := g.newTemp("Tbl*")
+		g.line("%s = rt_str_split(%s, %s);", res, s0, s1)
+		return res, Type{K: KTable}, nil
+	case "string.trim":
+		sv, st, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s0 := g.coerce(sv, st, Type{K: KString})
+		chars := g.strLit("")
+		if len(allArgs) > 1 {
+			cv, ct, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			chars = g.coerce(cv, ct, Type{K: KString})
+		}
+		res := g.newTemp("Str*")
+		g.line("%s = rt_str_trim(%s, %s);", res, s0, chars)
+		return res, Type{K: KString}, nil
+	case "string.starts_with", "string.ends_with", "string.contains":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		bv, bt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a0 := g.coerce(av, at, Type{K: KString})
+		a1 := g.coerce(bv, bt, Type{K: KString})
+		res := g.newTemp("bool")
+		fn := map[string]string{"string.starts_with": "rt_str_starts", "string.ends_with": "rt_str_ends", "string.contains": "rt_str_contains"}[name]
+		g.line("%s = %s(%s, %s);", res, fn, a0, a1)
+		return res, Type{K: KBool}, nil
+	case "string.replace":
+		var ss [3]string
+		for i := 0; i < 3; i++ {
+			v, t, err := eval(i)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ss[i] = g.coerce(v, t, Type{K: KString})
+		}
+		res := g.newTemp("Str*")
+		g.line("%s = rt_str_replace(%s, %s, %s);", res, ss[0], ss[1], ss[2])
+		return res, Type{K: KString}, nil
+	case "string.pad_left", "string.pad_right":
+		sv, st, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s0 := g.coerce(sv, st, Type{K: KString})
+		wv, wt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		width := g.toInt64(wv, wt)
+		pad := g.strLit("")
+		if len(allArgs) > 2 {
+			pv, pt, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			pad = g.coerce(pv, pt, Type{K: KString})
+		}
+		res := g.newTemp("Str*")
+		left := "true"
+		if name == "string.pad_right" {
+			left = "false"
+		}
+		g.line("%s = rt_str_pad(%s, %s, %s, %s);", res, s0, width, pad, left)
+		return res, Type{K: KString}, nil
+	case "string.hex":
+		sv, st, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s0 := g.coerce(sv, st, Type{K: KString})
+		res := g.newTemp("Str*")
+		g.line("%s = rt_str_hex(%s);", res, s0)
+		return res, Type{K: KString}, nil
+	case "string.unhex":
+		sv, st, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s0 := g.coerce(sv, st, Type{K: KString})
+		res := g.newTemp("Val")
+		g.line("%s = rt_str_unhex(%s);", res, s0)
+		return res, Type{K: KAny}, nil
+	case "math.atan2", "math.hypot":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		bv, bt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a0 := g.toDouble(av, at)
+		a1 := g.toDouble(bv, bt)
+		res := g.newTemp("double")
+		fn := "atan2"
+		if name == "math.hypot" {
+			fn = "hypot"
+		}
+		g.line("%s = %s(%s, %s);", res, fn, a0, a1)
+		return res, Type{K: KFloat}, nil
+	case "math.log2", "math.log10", "math.cbrt":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a0 := g.toDouble(av, at)
+		res := g.newTemp("double")
+		fn := strings.TrimPrefix(name, "math.")
+		g.line("%s = %s(%s);", res, fn, a0)
+		return res, Type{K: KFloat}, nil
+	case "math.clamp", "math.lerp":
+		var vs [3]string
+		for i := 0; i < 3; i++ {
+			v, t, err := eval(i)
+			if err != nil {
+				return "", Type{}, err
+			}
+			vs[i] = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		fn := "rt_math_clamp"
+		if name == "math.lerp" {
+			fn = "rt_math_lerp"
+		}
+		g.line("%s = %s(%s, %s, %s);", res, fn, vs[0], vs[1], vs[2])
+		if name == "math.lerp" {
+			d := g.newTemp("double")
+			g.line("%s = rt_unbox_f(%s);", d, res)
+			return d, Type{K: KFloat}, nil
+		}
+		return res, Type{K: KAny}, nil
+	case "math.isnan", "math.isinf":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a0 := g.toDouble(av, at)
+		res := g.newTemp("bool")
+		fn := "isnan"
+		if name == "math.isinf" {
+			fn = "isinf"
+		}
+		g.line("%s = %s(%s) != 0;", res, fn, a0)
+		return res, Type{K: KBool}, nil
+	case "table.clone", "table.keys", "table.values":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		res := g.newTemp("Tbl*")
+		fn := map[string]string{"table.clone": "rt_tbl_clone", "table.keys": "rt_tbl_keys", "table.values": "rt_tbl_values"}[name]
+		g.line("%s = %s(%s);", res, fn, tbl)
+		return res, Type{K: KTable}, nil
+	case "table.contains":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		vv, vt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		va := g.coerce(vv, vt, Type{K: KAny})
+		res := g.newTemp("bool")
+		g.line("%s = rt_tbl_contains(%s, %s);", res, tbl, va)
+		return res, Type{K: KBool}, nil
+	case "table.index_of":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		vv, vt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		va := g.coerce(vv, vt, Type{K: KAny})
+		res := g.newTemp("Val")
+		g.line("%s = rt_tbl_index_of(%s, %s);", res, tbl, va)
+		return res, Type{K: KAny}, nil
+	case "table.reverse":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		g.line("rt_tbl_reverse(%s);", tbl)
+		return nilVal()
+	case "table.slice":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		iv, jv := "rt_nil()", "rt_nil()"
+		if len(allArgs) > 1 {
+			v, t, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			iv = g.coerce(v, t, Type{K: KAny})
+		}
+		if len(allArgs) > 2 {
+			v, t, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			jv = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Tbl*")
+		g.line("%s = rt_tbl_slice(%s, %s, %s);", res, tbl, iv, jv)
+		return res, Type{K: KTable}, nil
+	case "table.map", "table.filter":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		fv, ft, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		fnVal := g.coerce(fv, ft, Type{K: KAny})
+		res := g.newTemp("Tbl*")
+		fn := "rt_tbl_map"
+		if name == "table.filter" {
+			fn = "rt_tbl_filter"
+		}
+		g.line("%s = %s(%s, %s);", res, fn, tbl, fnVal)
+		return res, Type{K: KTable}, nil
+	case "table.reduce":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		tbl := g.coerce(tv, tt, Type{K: KTable})
+		fv, ft, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		fnVal := g.coerce(fv, ft, Type{K: KAny})
+		initVal := "rt_nil()"
+		if len(allArgs) > 2 {
+			v, t, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			initVal = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_tbl_reduce(%s, %s, %s);", res, tbl, fnVal, initVal)
+		return res, Type{K: KAny}, nil
+	case "os.mkdir", "os.listdir", "os.timestamp":
+		if name == "os.timestamp" {
+			res := g.newTemp("Val")
+			g.line("%s = rt_os_timestamp();", res)
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, res)
+			return i, Type{K: KInt}, nil
+		}
+		pv, pt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		pa := g.coerce(pv, pt, Type{K: KAny})
+		res := g.newTemp("Val")
+		if name == "os.mkdir" {
+			g.line("%s = rt_os_mkdir(%s);", res, pa)
+			b := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", b, res)
+			return b, Type{K: KBool}, nil
+		}
+		g.line("%s = rt_os_listdir(%s);", res, pa)
+		return res, Type{K: KAny}, nil
+	case "io.exists", "io.size", "io.appendfile":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		pa := g.coerce(av, at, Type{K: KAny})
+		if name == "io.appendfile" {
+			bv, bt, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ba := g.coerce(bv, bt, Type{K: KAny})
+			res := g.newTemp("Val")
+			g.line("%s = rt_io_appendfile(%s, %s);", res, pa, ba)
+			b := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", b, res)
+			return b, Type{K: KBool}, nil
+		}
+		res := g.newTemp("Val")
+		if name == "io.exists" {
+			g.line("%s = rt_io_exists(%s);", res, pa)
+			b := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", b, res)
+			return b, Type{K: KBool}, nil
+		}
+		g.line("%s = rt_io_size(%s);", res, pa)
+		return res, Type{K: KAny}, nil
+	case "gc.collect", "gc.step", "gc.count", "gc.stats", "gc.pause", "gc.resume", "gc.is_paused", "gc.threshold":
+		op := strings.TrimPrefix(name, "gc.")
+		arg := "rt_nil()"
+		if name == "gc.threshold" && len(allArgs) > 0 {
+			v, t, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			arg = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_gc_api(rt_box_str(%s), %s);", res, g.strLit(op), arg)
+		switch name {
+		case "gc.collect", "gc.step", "gc.is_paused":
+			b := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", b, res)
+			return b, Type{K: KBool}, nil
+		case "gc.count", "gc.threshold":
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, res)
+			return i, Type{K: KInt}, nil
+		case "gc.stats":
+			tb := g.newTemp("Tbl*")
+			g.line("%s = rt_unbox_t(%s);", tb, res)
+			return tb, Type{K: KTable}, nil
+		}
+		return nilVal()
+	case "buffer.new", "buffer.from_string", "buffer.slice":
+		render := func(args []string) (string, Type, error) {
+			res := g.newTemp("Val")
+			fn := map[string]string{"buffer.new": "rt_buffer_new", "buffer.from_string": "rt_buffer_from_string", "buffer.slice": "rt_buffer_slice"}[name]
+			if name == "buffer.new" {
+				fill := "rt_nil()"
+				v0, t0, err := eval(0)
+				if err != nil {
+					return "", Type{}, err
+				}
+				a0 := g.coerce(v0, t0, Type{K: KAny})
+				if len(allArgs) > 1 {
+					v1, t1, err := eval(1)
+					if err != nil {
+						return "", Type{}, err
+					}
+					fill = g.coerce(v1, t1, Type{K: KAny})
+				}
+				g.line("%s = %s(%s, %s);", res, fn, a0, fill)
+			} else if name == "buffer.from_string" {
+				v0, t0, err := eval(0)
+				if err != nil {
+					return "", Type{}, err
+				}
+				g.line("%s = %s(%s);", res, fn, g.coerce(v0, t0, Type{K: KAny}))
+			} else {
+				v0, t0, err := eval(0)
+				if err != nil {
+					return "", Type{}, err
+				}
+				off, ln := "rt_nil()", "rt_nil()"
+				if len(allArgs) > 1 {
+					v, t, err := eval(1)
+					if err != nil {
+						return "", Type{}, err
+					}
+					off = g.coerce(v, t, Type{K: KAny})
+				}
+				if len(allArgs) > 2 {
+					v, t, err := eval(2)
+					if err != nil {
+						return "", Type{}, err
+					}
+					ln = g.coerce(v, t, Type{K: KAny})
+				}
+				g.line("%s = %s(%s, %s, %s);", res, fn, g.coerce(v0, t0, Type{K: KAny}), off, ln)
+			}
+			return res, Type{K: KAny}, nil
+		}
+		return render(nil)
+	case "buffer.to_string":
+		bv, bt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		off, ln := "rt_nil()", "rt_nil()"
+		if len(allArgs) > 1 {
+			v, t, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			off = g.coerce(v, t, Type{K: KAny})
+		}
+		if len(allArgs) > 2 {
+			v, t, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ln = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_buffer_to_string(%s, %s, %s);", res, g.coerce(bv, bt, Type{K: KAny}), off, ln)
+		s := g.newTemp("Str*")
+		g.line("%s = rt_unbox_s(%s);", s, res)
+		return s, Type{K: KString}, nil
+	case "buffer.len":
+		bv, bt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ba := g.coerce(bv, bt, Type{K: KAny})
+		res := g.newTemp("int64_t")
+		g.line("%s = rt_unbox_buf(%s)->len;", res, ba)
+		return res, Type{K: KInt}, nil
+	case "buffer.fill":
+		bv, bt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		vv, vt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		off, ln := "rt_nil()", "rt_nil()"
+		if len(allArgs) > 2 {
+			v, t, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			off = g.coerce(v, t, Type{K: KAny})
+		}
+		if len(allArgs) > 3 {
+			v, t, err := eval(3)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ln = g.coerce(v, t, Type{K: KAny})
+		}
+		g.line("rt_buffer_fill(%s, %s, %s, %s);", g.coerce(bv, bt, Type{K: KAny}), g.coerce(vv, vt, Type{K: KAny}), off, ln)
+		return nilVal()
+	case "buffer.copy":
+		var a [5]string
+		for i := 0; i < 5; i++ {
+			v, t, err := eval(i)
+			if err != nil {
+				return "", Type{}, err
+			}
+			a[i] = g.coerce(v, t, Type{K: KAny})
+		}
+		g.line("rt_buffer_copy(%s, %s, %s, %s, %s);", a[0], a[1], a[2], a[3], a[4])
+		return nilVal()
+	case "thread.spawn":
+		fv, ft, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		fnVal := g.coerce(fv, ft, Type{K: KAny})
+		var rest []ast.Expr
+		if len(allArgs) > 1 {
+			rest = allArgs[1:]
+		}
+		arr, cnt, err := g.packCallArgs(nil, rest, true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_thread_spawn_impl(%s, (int)(%s), %s);", res, fnVal, cnt, arr)
+		return res, Type{K: KAny}, nil
+	case "thread.join":
+		tv, tt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		ta := g.coerce(tv, tt, Type{K: KAny})
+		res := g.newTemp("Val")
+		g.line("%s = rt_thread_join_first(%s);", res, ta)
+		return res, Type{K: KAny}, nil
+	case "thread.detach", "thread.is_done", "thread.lock", "thread.unlock", "thread.close", "thread.is_closed", "thread.recv", "thread.try_recv", "thread.send":
+		if name == "thread.send" {
+			cv, ct, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			vv, vt, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			g.line("rt_channel_send(%s, %s);", g.coerce(cv, ct, Type{K: KAny}), g.coerce(vv, vt, Type{K: KAny}))
+			return nilVal()
+		}
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		aa := g.coerce(av, at, Type{K: KAny})
+		res := g.newTemp("Val")
+		switch name {
+		case "thread.detach":
+			g.line("%s = rt_thread_detach(%s);", res, aa)
+		case "thread.is_done":
+			g.line("%s = rt_thread_is_done(%s);", res, aa)
+		case "thread.lock":
+			g.line("%s = rt_thread_lock(%s);", res, aa)
+		case "thread.unlock":
+			g.line("%s = rt_thread_unlock(%s);", res, aa)
+		case "thread.close":
+			g.line("%s = rt_channel_close(%s);", res, aa)
+		case "thread.is_closed":
+			g.line("%s = rt_channel_is_closed(%s);", res, aa)
+		case "thread.recv":
+			g.line("%s = rt_channel_recv(%s);", res, aa)
+		case "thread.try_recv":
+			g.line("%s = rt_channel_try_recv(%s);", res, aa)
+		}
+		if name == "thread.is_done" || name == "thread.is_closed" {
+			b := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", b, res)
+			return b, Type{K: KBool}, nil
+		}
+		if name == "thread.detach" || name == "thread.lock" || name == "thread.unlock" || name == "thread.close" {
+			return nilVal()
+		}
+		return res, Type{K: KAny}, nil
+	case "thread.yield", "thread.sleep", "thread.id", "thread.count", "thread.mutex", "thread.channel":
+		switch name {
+		case "thread.yield":
+			g.line("rt_thread_yield();")
+			return nilVal()
+		case "thread.sleep":
+			v, t, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			g.line("rt_thread_sleep_ms(%s);", g.coerce(v, t, Type{K: KAny}))
+			return nilVal()
+		case "thread.id":
+			d := g.newTemp("Val")
+			g.line("%s = rt_thread_id();", d)
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, d)
+			return i, Type{K: KInt}, nil
+		case "thread.count":
+			d := g.newTemp("Val")
+			g.line("%s = rt_thread_count();", d)
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, d)
+			return i, Type{K: KInt}, nil
+		case "thread.mutex":
+			d := g.newTemp("Val")
+			g.line("%s = rt_thread_mutex_new();", d)
+			return d, Type{K: KAny}, nil
+		case "thread.channel":
+			capv := "rt_nil()"
+			if len(allArgs) > 0 {
+				v, t, err := eval(0)
+				if err != nil {
+					return "", Type{}, err
+				}
+				capv = g.coerce(v, t, Type{K: KAny})
+			}
+			d := g.newTemp("Val")
+			g.line("%s = rt_channel_new(%s);", d, capv)
+			return d, Type{K: KAny}, nil
+		}
+	case "thread.with":
+		mv, mt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		fv, ft, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		var rest []ast.Expr
+		if len(allArgs) > 2 {
+			rest = allArgs[2:]
+		}
+		arr, cnt, err := g.packCallArgs(nil, rest, true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_thread_with(%s, %s, (int)(%s), %s);", res, g.coerce(mv, mt, Type{K: KAny}), g.coerce(fv, ft, Type{K: KAny}), cnt, arr)
+		return res, Type{K: KAny}, nil
+	case "debug.traceback":
+		res := g.newTemp("Str*")
+		g.line("%s = rt_debug_traceback_str();", res)
+		return res, Type{K: KString}, nil
+	case "debug.getinfo":
+		lv := "rt_box_int(1)"
+		if len(allArgs) > 0 {
+			v, t, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			lv = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_debug_getinfo(%s);", res, lv)
+		return res, Type{K: KAny}, nil
+	case "ffi.call":
+		fv, ft, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		sv, st, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		fnAny := g.coerce(fv, ft, Type{K: KAny})
+		sigAny := g.coerce(sv, st, Type{K: KAny})
+		var rest []ast.Expr
+		if len(allArgs) > 2 {
+			rest = allArgs[2:]
+		}
+		arr, cnt, err := g.packCallArgs(nil, rest, true)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_ffi_call_generic(%s, %s, (int)(%s), %s);", res, fnAny, sigAny, cnt, arr)
+		return res, Type{K: KAny}, nil
+	case "ffi.ptr_add", "ffi.ptr_diff":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		bv, bt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		a0 := g.coerce(av, at, Type{K: KAny})
+		a1 := g.coerce(bv, bt, Type{K: KAny})
+		res := g.newTemp("Val")
+		if name == "ffi.ptr_add" {
+			g.line("%s = rt_ffi_ptr_add(%s, %s);", res, a0, a1)
+			return res, Type{K: KAny}, nil
+		}
+		g.line("%s = rt_ffi_ptr_diff(%s, %s);", res, a0, a1)
+		i := g.newTemp("int64_t")
+		g.line("%s = rt_unbox_i(%s);", i, res)
+		return i, Type{K: KInt}, nil
+	case "ffi.alloc", "ffi.free", "ffi.errno", "ffi.string":
+		switch name {
+		case "ffi.errno":
+			d := g.newTemp("Val")
+			g.line("%s = rt_ffi_errno_get();", d)
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, d)
+			return i, Type{K: KInt}, nil
+		case "ffi.alloc", "ffi.free":
+			v, t, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			va := g.coerce(v, t, Type{K: KAny})
+			res := g.newTemp("Val")
+			fn := "rt_ffi_alloc"
+			if name == "ffi.free" {
+				fn = "rt_ffi_free"
+			}
+			g.line("%s = %s(%s);", res, fn, va)
+			if name == "ffi.free" {
+				return nilVal()
+			}
+			return res, Type{K: KAny}, nil
+		case "ffi.string":
+			v, t, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ln := "rt_nil()"
+			if len(allArgs) > 1 {
+				v2, t2, err := eval(1)
+				if err != nil {
+					return "", Type{}, err
+				}
+				ln = g.coerce(v2, t2, Type{K: KAny})
+			}
+			res := g.newTemp("Val")
+			g.line("%s = rt_ffi_string(%s, %s);", res, g.coerce(v, t, Type{K: KAny}), ln)
+			return res, Type{K: KAny}, nil
+		}
+	case "ffi.read_u8", "ffi.read_i8", "ffi.read_u16", "ffi.read_i16", "ffi.read_u32", "ffi.read_i32", "ffi.read_i64", "ffi.read_f32", "ffi.read_f64":
+		suffix := strings.TrimPrefix(name, "ffi.read_")
+		kind := elemKindCodes[suffix]
+		pv, pt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		off := "rt_nil()"
+		if len(allArgs) > 1 {
+			v, t, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			off = g.coerce(v, t, Type{K: KAny})
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_ffi_read(%s, %s, %d);", res, g.coerce(pv, pt, Type{K: KAny}), off, kind)
+		return res, Type{K: KAny}, nil
+	case "ffi.write_u8", "ffi.write_i8", "ffi.write_u16", "ffi.write_i16", "ffi.write_u32", "ffi.write_i32", "ffi.write_i64", "ffi.write_f32", "ffi.write_f64":
+		suffix := strings.TrimPrefix(name, "ffi.write_")
+		kind := elemKindCodes[suffix]
+		pv, pt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		vv, vt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		off := "rt_nil()"
+		if len(allArgs) > 2 {
+			v, t, err := eval(2)
+			if err != nil {
+				return "", Type{}, err
+			}
+			off = g.coerce(v, t, Type{K: KAny})
+		}
+		g.line("rt_ffi_write(%s, %s, %s, %d);", g.coerce(pv, pt, Type{K: KAny}), g.coerce(vv, vt, Type{K: KAny}), off, kind)
+		return nilVal()
+	default:
+		if strings.HasPrefix(name, "buffer.get_") || strings.HasPrefix(name, "buffer.set_") {
+			isSet := strings.HasPrefix(name, "buffer.set_")
+			suffix := strings.TrimPrefix(strings.TrimPrefix(name, "buffer.get_"), "buffer.set_")
+			kind := elemKindCodes[suffix]
+			bv, bt, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ov, ot, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			ba := g.coerce(bv, bt, Type{K: KAny})
+			oa := g.coerce(ov, ot, Type{K: KAny})
+			if isSet {
+				vv, vt, err := eval(2)
+				if err != nil {
+					return "", Type{}, err
+				}
+				va := g.coerce(vv, vt, Type{K: KAny})
+				if kind == 8 || kind == 9 {
+					g.line("rt_buf_set_float(%s, %s, %s, %d);", ba, oa, va, kind)
+				} else {
+					g.line("rt_buf_set_int(%s, %s, %s, %d);", ba, oa, va, kind)
+				}
+				return nilVal()
+			}
+			if kind == 8 || kind == 9 {
+				res := g.newTemp("Val")
+				g.line("%s = rt_buf_get_float(%s, %s, %d);", res, ba, oa, kind)
+				d := g.newTemp("double")
+				g.line("%s = rt_unbox_f(%s);", d, res)
+				return d, Type{K: KFloat}, nil
+			}
+			res := g.newTemp("Val")
+			g.line("%s = rt_buf_get_int(%s, %s, %d);", res, ba, oa, kind)
+			i := g.newTemp("int64_t")
+			g.line("%s = rt_unbox_i(%s);", i, res)
+			return i, Type{K: KInt}, nil
+		}
 	}
 	return "", Type{}, fmt.Errorf("type error: builtin %q is not implemented in the C backend", name)
 }
@@ -3747,14 +6503,32 @@ type cLoop struct {
 }
 
 func (g *cgen) genStmt(st ast.Stmt) error {
+	if g.opts.Debug {
+		if ln := stmtLine(st); ln > 0 {
+			g.line("rt_dbg_tick(%d);", ln)
+		}
+	}
 	switch s := st.(type) {
 	case *ast.LocalStmt:
 		syms := g.r.localSyms[s]
 		// Evaluate every initializer left-to-right into snapshots before any
 		// of the new locals become visible; extra values are still evaluated.
-		rawVals := make([]string, len(s.Values))
-		rawTypes := make([]Type, len(s.Values))
+		n := len(syms)
+		m := len(s.Values)
+		rawVals := make([]string, m)
+		rawTypes := make([]Type, m)
+		expandIdx := -1
+		retVar := ""
 		for i, ve := range s.Values {
+			if i == m-1 && n > m && g.multiCapable(ve) {
+				var err error
+				retVar, _, err = g.emitMultiValues(ve)
+				if err != nil {
+					return err
+				}
+				expandIdx = i
+				break
+			}
 			v, t, err := g.emitExpr(ve)
 			if err != nil {
 				return err
@@ -3764,7 +6538,10 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		}
 		for i, sym := range syms {
 			var cv string
-			if i < len(s.Values) {
+			if expandIdx >= 0 && i >= expandIdx {
+				tv, _ := g.emitFromRet(retVar, i-expandIdx)
+				cv = g.coerce(tv, Type{K: KAny}, sym.Type)
+			} else if i < m {
 				cv = g.coerce(rawVals[i], rawTypes[i], sym.Type)
 			} else {
 				cv = cDefaultC(sym.Type)
@@ -3804,16 +6581,45 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		return g.genAssignTarget(s.Target, g.snap(val, Type{K: KFunc, Fn: fi}), Type{K: KFunc, Fn: fi})
 	case *ast.AssignStmt:
 		return g.genAssign(s)
+	case *ast.GroupStmt:
+		for _, b := range s.Stmts {
+			if err := g.genStmt(b); err != nil {
+				return err
+			}
+		}
+		return nil
 	case *ast.ExprStmt:
 		_, _, err := g.emitExpr(s.X)
 		return err
 	case *ast.ReturnStmt:
+		if g.curFn.Multi {
+			ret := g.newTemp("Ret")
+			g.line("%s.n = 0;", ret)
+			for i, ve := range s.Values {
+				if i == len(s.Values)-1 && g.multiCapable(ve) {
+					r2, _, err := g.emitMultiValues(ve)
+					if err != nil {
+						return err
+					}
+					g.line("for (int __ri = 0; __ri < %s.n; __ri++) { if (%s.n >= RT_MAX_RET) rt_die_msg(\"too many return values (limit 64)\"); %s.v[%s.n++] = %s.v[__ri]; }", r2, ret, ret, ret, r2)
+				} else {
+					v, t, err := g.emitExpr(ve)
+					if err != nil {
+						return err
+					}
+					g.line("if (%s.n >= RT_MAX_RET) rt_die_msg(\"too many return values (limit 64)\");", ret)
+					g.line("%s.v[%s.n++] = %s;", ret, ret, g.coerce(v, t, Type{K: KAny}))
+				}
+			}
+			g.emitRet(ret)
+			return nil
+		}
 		if len(s.Values) == 0 {
 			rt := g.curFn.ReturnType
 			if rt.K == KFloat {
 				g.line("rt_die_msg(\"function must return a number\"); return 0.0;")
 			} else if rt.K == KNil || rt.K == KAny || rt.K == KUnknown {
-				g.line("return rt_nil();")
+				g.emitRet("rt_nil()")
 			} else {
 				g.line("rt_die_msg(\"function must return a value\"); return %s;", cDefaultC(rt))
 			}
@@ -3828,7 +6634,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		if rt.K == KNil || rt.K == KUnknown {
 			rt = Type{K: KAny}
 		}
-		g.line("return %s;", g.coerce(v, t, rt))
+		g.emitRet(g.coerce(v, t, rt))
 		return nil
 	case *ast.BreakStmt:
 		lp, _ := g.loopCtxForBreak()
@@ -3997,7 +6803,11 @@ func (g *cgen) closureExpr(fi *FuncInfo) string {
 			env = fmt.Sprintf("(void*)%s", snap)
 		}
 	}
-	g.line("%s = rt_clo_new(wrap_%d, %s);", name, fi.ID, env)
+	if fi.Multi {
+		g.line("%s = rt_clo_new_full(wrap_%d, mwrap_%d, %s);", name, fi.ID, fi.ID, env)
+	} else {
+		g.line("%s = rt_clo_new(wrap_%d, %s);", name, fi.ID, env)
+	}
 	return name
 }
 
@@ -4222,20 +7032,37 @@ func (g *cgen) genAssign(s *ast.AssignStmt) error {
 		}
 		targets[i] = pt
 	}
-	vals := make([]string, len(s.Targets))
-	valTypes := make([]Type, len(s.Targets))
+	nT := len(s.Targets)
+	m := len(s.Values)
+	vals := make([]string, nT)
+	valTypes := make([]Type, nT)
+	expandIdx := -1
+	retVar := ""
 	for i, ve := range s.Values {
+		if i == m-1 && nT > m && g.multiCapable(ve) {
+			var err error
+			retVar, _, err = g.emitMultiValues(ve)
+			if err != nil {
+				return err
+			}
+			expandIdx = i
+			break
+		}
 		v, t, err := g.emitExpr(ve)
 		if err != nil {
 			return err
 		}
-		if i < len(s.Targets) {
+		if i < nT {
 			vals[i] = g.snap(v, t)
 			valTypes[i] = t
 		}
 	}
 	for i := range s.Targets {
-		if i >= len(s.Values) {
+		if expandIdx >= 0 && i >= expandIdx {
+			tv, _ := g.emitFromRet(retVar, i-expandIdx)
+			vals[i] = tv
+			valTypes[i] = Type{K: KAny}
+		} else if i >= m {
 			vals[i] = "rt_nil()"
 			valTypes[i] = Type{K: KNil}
 		}
@@ -4389,7 +7216,7 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 	info := g.r.forInfos[s]
 	loopT := info.Sym.Type
 	if loopT.K != KInt && loopT.K != KFloat {
-		return fmt.Errorf("type error: numeric for loop requires numeric bounds")
+		return g.genForNumDynamic(s, info)
 	}
 	// Evaluate start, limit and step once, left-to-right, into snapshots.
 	sv, st, err := g.emitExpr(s.Start)
@@ -4505,6 +7332,91 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 	g.line("%s = %s + %s;", iv, iv, dVar)
 	g.line("goto L%d;", condL)
 	g.line("L%d: ;", breakL)
+	return nil
+}
+
+// genForNumDynamic handles numeric for loops whose bounds are dynamically typed
+// (Any): the loop chooses integer semantics when all three values are integers
+// and float semantics otherwise, matching Lua.
+func (g *cgen) genForNumDynamic(s *ast.ForNumStmt, info *forInfo) error {
+	sv, st, err := g.emitExpr(s.Start)
+	if err != nil {
+		return err
+	}
+	sAny := g.snap(g.coerce(sv, st, Type{K: KAny}), Type{K: KAny})
+	lv, lt, err := g.emitExpr(s.Limit)
+	if err != nil {
+		return err
+	}
+	lAny := g.snap(g.coerce(lv, lt, Type{K: KAny}), Type{K: KAny})
+	dAny := "rt_box_int(1)"
+	if s.Step != nil {
+		dv, dt, err := g.emitExpr(s.Step)
+		if err != nil {
+			return err
+		}
+		dAny = g.snap(g.coerce(dv, dt, Type{K: KAny}), Type{K: KAny})
+	}
+	g.line("if (!((%s.tag == T_INT || %s.tag == T_FLOAT) && (%s.tag == T_INT || %s.tag == T_FLOAT) && (%s.tag == T_INT || %s.tag == T_FLOAT))) rt_die_msg(\"for loop bounds must be numbers\");", sAny, sAny, lAny, lAny, dAny, dAny)
+	allInt := g.newTemp("bool")
+	g.line("%s = (%s.tag == T_INT && %s.tag == T_INT && %s.tag == T_INT);", allInt, sAny, lAny, dAny)
+	g.line("if (%s) {", allInt)
+	g.indent++
+	iv := g.newTemp("int64_t")
+	lVar := g.newTemp("int64_t")
+	dVar := g.newTemp("int64_t")
+	g.line("%s = %s.u.i;", iv, sAny)
+	g.line("%s = %s.u.i;", lVar, lAny)
+	g.line("%s = %s.u.i;", dVar, dAny)
+	g.line("if (%s == 0) rt_die_msg(\"for step is zero\");", dVar)
+	condL := g.newLabel()
+	stepL := g.newLabel()
+	breakL := g.newLabel()
+	g.line("L%d: ;", condL)
+	g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", dVar, iv, lVar, iv, lVar, breakL)
+	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+	g.assignLoopVar(info.Sym, iv, Type{K: KInt})
+	for _, b := range s.Body {
+		if err := g.genStmt(b); err != nil {
+			return err
+		}
+	}
+	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.line("L%d: ;", stepL)
+	g.line("if (%s > 0) { if (%s > (int64_t)((uint64_t)INT64_MAX - (uint64_t)%s)) goto L%d; }", dVar, iv, dVar, breakL)
+	g.line("else { if (%s < (int64_t)((uint64_t)INT64_MIN - (uint64_t)%s)) goto L%d; }", iv, dVar, breakL)
+	g.line("%s = %s + %s;", iv, iv, dVar)
+	g.line("goto L%d;", condL)
+	g.line("L%d: ;", breakL)
+	g.indent--
+	g.line("} else {")
+	g.indent++
+	fv := g.newTemp("double")
+	fl := g.newTemp("double")
+	fd := g.newTemp("double")
+	g.line("%s = rt_num_d(%s);", fv, sAny)
+	g.line("%s = rt_num_d(%s);", fl, lAny)
+	g.line("%s = rt_num_d(%s);", fd, dAny)
+	g.line("if (%s == 0.0) rt_die_msg(\"for step is zero\");", fd)
+	fcondL := g.newLabel()
+	fstepL := g.newLabel()
+	fbreakL := g.newLabel()
+	g.line("L%d: ;", fcondL)
+	g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", fd, fv, fl, fv, fl, fbreakL)
+	g.loopStack = append(g.loopStack, cLoop{breakL: fbreakL, contL: fstepL})
+	g.assignLoopVar(info.Sym, fv, Type{K: KFloat})
+	for _, b := range s.Body {
+		if err := g.genStmt(b); err != nil {
+			return err
+		}
+	}
+	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.line("L%d: ;", fstepL)
+	g.line("%s = %s + %s;", fv, fv, fd)
+	g.line("goto L%d;", fcondL)
+	g.line("L%d: ;", fbreakL)
+	g.indent--
+	g.line("}")
 	return nil
 }
 

@@ -28,6 +28,8 @@ func main() {
 		buildCmd(os.Args[2:])
 	case "runbytecode":
 		runBytecodeCmd(os.Args[2:])
+	case "debug":
+		debugCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -42,10 +44,17 @@ func usage() {
 Usage:
   lucc run <file.lu> [-target linux|windows]
   lucc compile <file.lu> [-target linux|windows] [-o output]
-  lucc build <file.lu> [-o output.lubc]
+  lucc build <file.lu|folder> [-o output] [-debug]
   lucc runbytecode <file.lubc> [-target linux|windows]
+  lucc debug <file.lu|folder> [-break file:line]...
 
 Notes:
+  - <file.lu> may also be a project folder containing main.lu and modules;
+    require("name") resolves modules relative to the requiring file.
+  - build on a project with modules writes one shared library (.dll/.so) per
+    module plus the main executable into the output directory.
+  - run -debug emits line info and stack traces; run -trace prints lines;
+    debug starts an interactive line debugger.
   - Default target is the host (windows on Windows, linux otherwise).
   - Native compilation uses the host C compiler (gcc/cc/clang) as the
     optimizing backend, so the target must match the host platform.
@@ -106,8 +115,10 @@ func reorderFlags(args []string) []string {
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	target := fs.String("target", "", "target: linux or windows (default: host)")
+	debug := fs.Bool("debug", false, "emit debug line information and runtime stack traces")
+	trace := fs.Bool("trace", false, "trace executed source lines")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc run <file.lu> [-target linux|windows]")
+		fmt.Fprintln(os.Stderr, "usage: lucc run <file.lu|folder> [-target linux|windows] [-debug] [-trace]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(reorderFlags(args))
@@ -127,11 +138,73 @@ func runCmd(args []string) {
 		fatal(fmt.Errorf("run target %q does not match host %q", t, hostTarget()))
 	}
 
-	prog, err := compileToIR(srcPath)
+	proj, err := codegen.LoadProject(srcPath)
 	if err != nil {
 		fatal(err)
 	}
-	if err := runProgram(prog, t); err != nil {
+	proj.Debug = *debug || *trace
+	proj.Trace = *trace
+	csrc, err := codegen.CompileProjectToC(proj)
+	if err != nil {
+		fatal(err)
+	}
+	if err := runCSource(csrc, t); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(exitCodeFromExitError(ee))
+		}
+		fatal(err)
+	}
+}
+
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func debugCmd(args []string) {
+	fs := flag.NewFlagSet("debug", flag.ExitOnError)
+	var breaks stringList
+	fs.Var(&breaks, "break", "breakpoint as file:line (repeatable), e.g. -break main.lu:12")
+	trace := fs.Bool("trace", false, "also print executed lines")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lucc debug <file.lu|folder> [-break file:line]... [-trace]")
+		fmt.Fprintln(os.Stderr, "debugger commands at a breakpoint: c(continue) n(next) s(step) b(backtrace) q(quit)")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(reorderFlags(args))
+	if fs.NArg() != 1 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	srcPath := fs.Arg(0)
+	t := hostTarget()
+	proj, err := codegen.LoadProject(srcPath)
+	if err != nil {
+		fatal(err)
+	}
+	proj.Debug = true
+	proj.Interactive = true
+	proj.Trace = *trace
+	for _, b := range breaks {
+		i := strings.LastIndex(b, ":")
+		if i <= 0 {
+			fatal(fmt.Errorf("invalid breakpoint %q (expected file:line)", b))
+		}
+		file := b[:i]
+		line := 0
+		if _, err := fmt.Sscanf(b[i+1:], "%d", &line); err != nil || line <= 0 {
+			fatal(fmt.Errorf("invalid breakpoint line in %q", b))
+		}
+		proj.Breakpoints = append(proj.Breakpoints, codegen.DebugBreakpoint{File: file, Line: line})
+	}
+	csrc, err := codegen.CompileProjectToC(proj)
+	if err != nil {
+		fatal(err)
+	}
+	if err := runCSource(csrc, t); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			os.Exit(exitCodeFromExitError(ee))
 		}
@@ -143,8 +216,9 @@ func compileCmd(args []string) {
 	fs := flag.NewFlagSet("compile", flag.ExitOnError)
 	target := fs.String("target", "", "target: linux or windows (default: host)")
 	out := fs.String("o", "", "output executable")
+	debug := fs.Bool("debug", false, "emit debug line information")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu> [-target linux|windows] [-o output]")
+		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu|folder> [-target linux|windows] [-o output] [-debug]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(reorderFlags(args))
@@ -159,17 +233,32 @@ func compileCmd(args []string) {
 	if t == "" {
 		t = hostTarget()
 	}
+	if t != hostTarget() {
+		fatal(fmt.Errorf("cross-target %q is not available on host %q (use a native compiler on the target platform)", t, hostTarget()))
+	}
 
 	if *out == "" {
 		*out = defaultExeName(srcPath, t)
 	}
+	if st, err := os.Stat(srcPath); err == nil && st.IsDir() {
+		base := filepath.Base(filepath.Clean(srcPath))
+		name := base + ".exe"
+		if t != "windows" {
+			name = base + ".out"
+		}
+		*out = name
+	}
 
-	prog, err := compileToIR(srcPath)
+	proj, err := codegen.LoadProject(srcPath)
 	if err != nil {
 		fatal(err)
 	}
-
-	if err := buildNative(prog, t, *out); err != nil {
+	proj.Debug = *debug
+	csrc, err := codegen.CompileProjectToC(proj)
+	if err != nil {
+		fatal(err)
+	}
+	if err := compileC(csrc, *out, false); err != nil {
 		fatal(err)
 	}
 	fmt.Println("wrote", *out)
@@ -177,9 +266,10 @@ func compileCmd(args []string) {
 
 func buildCmd(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
-	out := fs.String("o", "", "output .lubc bytecode file")
+	out := fs.String("o", "", "output directory for module .dlls/exe in project mode, or .lubc for single files")
+	debug := fs.Bool("debug", false, "emit debug line information")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu> [-o output.lubc]")
+		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu|folder> [-o output] [-debug]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(reorderFlags(args))
@@ -189,6 +279,70 @@ func buildCmd(args []string) {
 		os.Exit(2)
 	}
 	srcPath := fs.Arg(0)
+
+	entry, err := codegen.ResolveEntryPath(srcPath)
+	if err != nil {
+		fatal(err)
+	}
+	st, _ := os.Stat(srcPath)
+	isDir := st != nil && st.IsDir()
+	proj, err := codegen.LoadProject(entry)
+	if err != nil {
+		fatal(err)
+	}
+	proj.Debug = *debug
+
+	if len(proj.Modules) > 0 || isDir {
+		outDir := *out
+		if outDir == "" {
+			base := filepath.Base(filepath.Clean(srcPath))
+			if !isDir {
+				ext := filepath.Ext(base)
+				base = base[:len(base)-len(ext)]
+			}
+			outDir = base + "_build"
+		}
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			fatal(err)
+		}
+		refs := make([]codegen.ModuleDLLRef, 0, len(proj.Modules))
+		for _, mod := range proj.Modules {
+			dllName := codegen.ModuleDLLName(mod.ID, runtime.GOOS)
+			csrc, err := codegen.CompileModuleToC(mod, codegen.CompileOptions{Debug: proj.Debug})
+			if err != nil {
+				fatal(err)
+			}
+			dllPath := filepath.Join(outDir, dllName)
+			if err := compileC(csrc, dllPath, true); err != nil {
+				fatal(fmt.Errorf("module %s: %w", mod.ID, err))
+			}
+			refs = append(refs, codegen.ModuleDLLRef{ID: mod.ID, File: dllName})
+			fmt.Println("wrote", dllPath)
+		}
+		var mainC string
+		if len(proj.Modules) > 0 {
+			mainC, err = codegen.CompileProjectMainDLLToC(proj, refs)
+		} else {
+			mainC, err = codegen.CompileProjectToC(proj)
+		}
+		if err != nil {
+			fatal(err)
+		}
+		exeName := filepath.Base(proj.MainFile)
+		ext := filepath.Ext(exeName)
+		exeName = exeName[:len(exeName)-len(ext)]
+		if runtime.GOOS == "windows" {
+			exeName += ".exe"
+		} else {
+			exeName += ".out"
+		}
+		exePath := filepath.Join(outDir, exeName)
+		if err := compileC(mainC, exePath, false); err != nil {
+			fatal(err)
+		}
+		fmt.Println("wrote", exePath)
+		return
+	}
 
 	if *out == "" {
 		*out = defaultBCName(srcPath)
@@ -256,6 +410,12 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 	if err != nil {
 		return err
 	}
+	return compileC(csrc, outPath, false)
+}
+
+// compileC compiles generated C to an executable or shared library using the
+// host C compiler (gcc/clang/cc). Shared libraries are used for module DLLs.
+func compileC(csrc, outPath string, shared bool) error {
 	dir, err := os.MkdirTemp("", "lucc-*")
 	if err != nil {
 		return err
@@ -266,6 +426,10 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		return err
 	}
 	pluginArgs, explicitPlugin := luPluginFlags()
+	if shared {
+		pluginArgs = nil
+		explicitPlugin = false
+	}
 	var ccs []string
 	if cc := os.Getenv("CC"); cc != "" {
 		ccs = append(ccs, cc)
@@ -273,7 +437,7 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 	if len(pluginArgs) > 0 && runtime.GOOS == "windows" && os.Getenv("CC") == "" {
 		// When the Lu plugin is available, make it the default by preferring a
 		// plugin-capable GCC over a PATH gcc that cannot load plugins (e.g.
-		// WinLibs) .
+		// WinLibs).
 		ccs = append(ccs, pluginCapableGCCs()...)
 	}
 	ccs = append(ccs, "gcc", "cc", "clang")
@@ -285,30 +449,37 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		}
 		ccPluginArgs := pluginArgs
 		if len(ccPluginArgs) > 0 && !explicitPlugin && runtime.GOOS == "windows" {
-			// MinGW builds without plugin support (e.g. WinLibs) lack the
-			// cc1.exe import library and exported cc1 symbols. Skip the
-			// auto-detected plugin instead of paying for a failed attempt.
 			if !compilerHasPluginImportLib(cc) {
 				ccPluginArgs = nil
 			}
 		}
 		withFile := func(prefix, extra []string) []string {
 			a := append([]string{}, prefix...)
+			if shared {
+				a = append(a, "-shared")
+				if runtime.GOOS != "windows" {
+					a = append(a, "-fPIC")
+				}
+			}
 			a = append(a, extra...)
 			a = append(a, cpath, "-o", outPath, "-lm")
+			if runtime.GOOS != "windows" {
+				a = append(a, "-ldl", "-pthread")
+			}
 			return a
 		}
 		o3 := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s"}
 		o2 := []string{"-O2", "-fwrapv", "-std=gnu11"}
+		if shared {
+			o3 = []string{"-O3", "-fwrapv", "-std=gnu11", "-fno-ident", "-s"}
+			o2 = []string{"-O2", "-fwrapv", "-std=gnu11"}
+		}
 		var attempts [][]string
 		if len(ccPluginArgs) > 0 {
 			attempts = append(attempts, withFile(o3, ccPluginArgs))
 			if explicitPlugin {
-				// An explicitly requested plugin must not be silently skipped.
 				attempts = append(attempts, withFile(o2, ccPluginArgs))
 			} else {
-				// Auto-detected plugin may be incompatible with the host cc1
-				// (e.g. MinGW without exported cc1 symbols): fall back cleanly.
 				attempts = append(attempts, withFile(o3, nil), withFile(o2, nil))
 			}
 		} else {
@@ -328,6 +499,29 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		continue
 	}
 	return fmt.Errorf("all C compilers failed: %v", lastErr)
+}
+
+// runCSource compiles generated C into a temporary executable and runs it.
+func runCSource(csrc, target string) error {
+	f, err := os.CreateTemp("", "lucc-run-*")
+	if err != nil {
+		return err
+	}
+	path := f.Name()
+	_ = f.Close()
+	_ = os.Remove(path)
+	if target == "windows" {
+		path += ".exe"
+	}
+	defer os.Remove(path)
+	if err := compileC(csrc, path, false); err != nil {
+		return err
+	}
+	cmd := exec.Command(path)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
 }
 
 // compilerEnv returns the current environment with the compiler's own

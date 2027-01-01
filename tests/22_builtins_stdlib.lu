@@ -1,0 +1,108 @@
+﻿-- builtin vector / matrix APIs
+local a = vec3.new(1, 2, 3)
+local b = vec3.new(4, 5, 6)
+local c = a:add(b)
+local d = vec3.add(a, b)
+print(c.x, c.y, c.z, d:dot(a), a:len())
+local cr = a:cross(b)
+print(cr.x, cr.y, cr.z)
+print(vec3.normalize(vec3.new(3, 4, 0)).x)
+local v2 = vec2.new(3, 4)
+print(v2:len(), vec2.dot(v2, vec2.new(1, 2)), vec2.mul(v2, 2):unpack())
+local v4 = vec4.new(1, 2, 3, 4)
+local u4, w4 = vec4.add(v4, vec4.one()):unpack()
+print(u4, w4)
+local m = mat4.translate(10, 20, 30)
+local p = m:transform_point(vec3.new(1, 2, 3))
+print(p.x, p.y, p.z)
+local s = mat4.scale(2, 3, 4)
+local ms = mat4.mul(m, s)
+local p2 = ms:transform_point(vec3.new(1, 1, 1))
+print(p2.x, p2.y, p2.z)
+local tr = mat4.transpose(mat4.translate(7, 8, 9))
+print(tr[13] == 7 and tr[14] == 8 and tr[15] == 9)
+-- byte buffers
+local buf = buffer.new(16)
+buffer.set_i32(buf, 0, 123456)
+buffer.set_f32(buf, 4, 1.5)
+buffer.set_u8(buf, 8, 255)
+print(buffer.len(buf), buffer.get_i32(buf, 0), buffer.get_f32(buf, 4), buffer.get_u8(buf, 8), #buf)
+buf[9] = 7
+print(buf[9])
+local bs = buffer.to_string(buf, 8, 2)
+print(string.byte(bs, 1), string.byte(bs, 2))
+local b2 = buffer.from_string("hello world")
+print(buffer.to_string(b2, 6, 5), string.upper(buffer.to_string(b2)))
+buffer.fill(b2, 46, 5, 1)
+print(buffer.to_string(b2))
+local b3 = buffer.slice(b2, 0, 5)
+print(buffer.to_string(b3))
+buffer.copy(b2, 0, b3, 0, 5)
+print(buffer.to_string(b2))
+buffer.set_u16(buf, 10, 65535)
+print(buffer.get_u16(buf, 10), buffer.get_i16(buf, 10))
+buffer.set_f64(buf, 0, 2.5)
+print(buffer.get_f64(buf, 0))
+-- extended stdlib
+print(string.split("a,b,c", ",")[2], string.trim("  hi  "), string.starts_with("hello", "he"), string.ends_with("hello", "lo"), string.contains("hello", "ell"))
+print(string.replace("a-b-c", "-", "+"), string.pad_left("7", 3, "0"), string.pad_right("7", 3, "."))
+print(string.hex("AB"), string.unhex("4142"))
+print(("a:b:c"):split(":")[3], "  x  ":trim(), "abc":starts_with("a"))
+local t = { 3, 1, 2 }
+print(table.contains(t, 2), table.index_of(t, 1), table.keys(t)[1], table.values(t)[2])
+table.reverse(t)
+print(t[1], t[3])
+print(table.concat(table.map(t, function(v) return v * 10 end), ","))
+print(table.concat(table.filter(t, function(v) return v > 1 end), ","))
+print(table.reduce(t, function(acc, v) return acc + v end, 0))
+local tc = table.clone(t)
+tc[1] = 99
+print(t[1], tc[1], table.concat(table.slice(t, 2), ","))
+print(math.atan2(1, 1), math.clamp(15, 0, 10), math.lerp(0, 10, 0.25), math.isnan(0 / 0), math.isinf(1 / 0))
+print(math.hypot(3, 4), math.cbrt(27), math.log2(8), math.log10(100))
+-- raw access and gc API
+print(rawget(a, "x"), rawget(a, "nope"))
+local st = gc.stats()
+print(type(st), gc.count() > 0, st.collections >= 0)
+gc.collect()
+gc.pause()
+print(gc.is_paused())
+gc.resume()
+print(gc.is_paused())
+local old = gc.threshold(8 * 1024 * 1024)
+print(gc.threshold() == 8 * 1024 * 1024, old >= 4096)
+
+-- EXPECT: 5.000000	7.000000	9.000000	46.000000	3.000000
+-- EXPECT: -3.000000	6.000000	-3.000000
+-- EXPECT: 0.600000
+-- EXPECT: 2.000000	11.000000	6.000000	8.000000
+-- EXPECT: 2.000000	3.000000
+-- EXPECT: 11.000000	22.000000	33.000000
+-- EXPECT: 12.000000	23.000000	34.000000
+-- EXPECT: true
+-- EXPECT: 16.000000	123456.000000	1.500000	255.000000	16.000000
+-- EXPECT: 7.000000
+-- EXPECT: 255.000000	7.000000
+-- EXPECT: world	HELLO WORLD
+-- EXPECT: hello.world
+-- EXPECT: hello
+-- EXPECT: hello.world
+-- EXPECT: 65535.000000	-1.000000
+-- EXPECT: 2.500000
+-- EXPECT: b	hi	true	true	true
+-- EXPECT: a+b+c	007	7..
+-- EXPECT: 4142	AB
+-- EXPECT: c	x	true
+-- EXPECT: true	2.000000	1.000000	1.000000
+-- EXPECT: 2.000000	3.000000
+-- EXPECT: 20.000000,10.000000,30.000000
+-- EXPECT: 2.000000,3.000000
+-- EXPECT: 6.000000
+-- EXPECT: 2.000000	99.000000	1.000000,3.000000
+-- EXPECT: 0.785398	10.000000	2.500000	true	true
+-- EXPECT: 5.000000	3.000000	3.000000	2.000000
+-- EXPECT: 1.000000	nil
+-- EXPECT: table	true	true
+-- EXPECT: true
+-- EXPECT: false
+-- EXPECT: true	true

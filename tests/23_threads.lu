@@ -1,0 +1,95 @@
+﻿-- worker returns a value
+local t1 = thread.spawn(function(x) return x * 2 end, 21)
+print(thread.join(t1))
+-- multiple return values across threads
+local t2 = thread.spawn(function(a, b)
+  return a + b, a * b, a .. ":" .. tostring(b)
+end, 6, 7)
+local s, p, txt = thread.join(t2)
+print(s, p, txt)
+-- several workers with shared mutex
+local mu = thread.mutex()
+local counter = 0
+local workers = {}
+local function work(n)
+  local localSum = 0
+  for i = 1, n do
+    thread.lock(mu)
+    counter = counter + 1
+    thread.unlock(mu)
+    localSum = localSum + i
+  end
+  return localSum
+end
+for i = 1, 4 do
+  workers[i] = thread.spawn(work, 250)
+end
+local total = 0
+for i = 1, 4 do
+  total = total + thread.join(workers[i])
+end
+print("counter", counter, "total", total)
+-- thread.with helper
+local guarded = 0
+local tw = thread.with(mu, function(v) guarded = guarded + v return guarded end, 5)
+print("with", guarded, tw)
+-- channels
+local ch = thread.channel()
+local producer = thread.spawn(function()
+  for i = 1, 5 do
+    thread.send(ch, i * i)
+  end
+  thread.close(ch)
+end)
+local sum = 0
+for i = 1, 5 do
+  sum = sum + thread.recv(ch)
+end
+thread.join(producer)
+print("channel", sum, thread.is_closed(ch))
+local emptyCh = thread.channel()
+print("try", thread.try_recv(emptyCh))
+thread.send(emptyCh, "one")
+print("try", thread.try_recv(emptyCh))
+-- worker doing lots of GC allocations while others run
+local allocWorker = thread.spawn(function()
+  local acc = 0
+  for i = 1, 2000 do
+    local s = "item-" .. tostring(i)
+    local t = { i, s, k = i * 2 }
+    acc = acc + t.k + #s
+  end
+  return acc
+end)
+local doneBefore = false
+local spin = thread.spawn(function()
+  for i = 1, 200 do
+    thread.yield()
+  end
+  return true
+end)
+local allocSum = thread.join(allocWorker)
+local spinOk = thread.join(spin)
+print("alloc", allocSum > 0, spinOk)
+-- detach and polling
+local flag = thread.channel()
+local dt = thread.spawn(function()
+  thread.sleep(5)
+  thread.send(flag, "finished")
+end)
+thread.detach(dt)
+print("signal", thread.recv(flag))
+print("main", thread.id() > 0)
+thread.sleep(1)
+print("done")
+-- EXPECT: 42.000000
+-- EXPECT: 13.000000	42.000000	6.000000:7.000000
+-- EXPECT: counter	1000.000000	total	125500.000000
+-- EXPECT: with	5.000000	5.000000
+-- EXPECT: channel	55.000000	true
+-- EXPECT: try	nil
+-- EXPECT: try	one
+-- EXPECT: alloc	true	true
+-- EXPECT: signal	finished
+-- EXPECT: main	true
+-- EXPECT: done

@@ -1,0 +1,40 @@
+﻿-- improved FFI: generic signatures, pointer access, allocated memory
+local libname = "libc.so.6"
+if os.platform() == "windows" then libname = "msvcrt.dll"
+elseif os.platform() == "macos" then libname = "libSystem.B.dylib" end
+local lib = ffi.load(libname)
+assert(lib ~= nil, "libc not found")
+local strlen = ffi.sym(lib, "strlen")
+local iabs = ffi.sym(lib, "abs")
+local atof = ffi.sym(lib, "atof")
+assert(strlen ~= nil and iabs ~= nil and atof ~= nil)
+print(ffi.call_i(strlen, "hello"))
+print(ffi.call(iabs, "ii", -7))
+print(ffi.call(atof, "dp", "2.5"))
+print(ffi.call(strlen, "ip", "hello"))
+print(ffi.call(atof, "dp", "4.25"))
+print(ffi.call_i(iabs, -42))
+local mem = ffi.alloc(32)
+ffi.write_i32(mem, 123456, 0)
+ffi.write_f64(mem, 3.25, 8)
+print(ffi.read_i32(mem, 0), ffi.read_f64(mem, 8))
+local p2 = ffi.ptr_add(mem, 8)
+print(ffi.ptr_diff(p2, mem), ffi.read_f64(p2))
+ffi.free(mem)
+print(ffi.string("hello", 3), ffi.string("hello"))
+print(type(ffi.errno() >= 0))
+local missing = ffi.sym(lib, "definitely_not_a_real_symbol_xyz")
+print(missing == nil)
+ffi.close(lib)
+
+-- EXPECT: 5.000000
+-- EXPECT: 7.000000
+-- EXPECT: 2.500000
+-- EXPECT: 5.000000
+-- EXPECT: 4.250000
+-- EXPECT: 42.000000
+-- EXPECT: 123456.000000	3.250000
+-- EXPECT: 8.000000	3.250000
+-- EXPECT: hel	hello
+-- EXPECT: boolean
+-- EXPECT: true

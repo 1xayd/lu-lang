@@ -90,6 +90,7 @@ var kw = map[string]TokenType{
 	"in":       KW_IN,
 	"repeat":   KW_REPEAT,
 	"until":    KW_UNTIL,
+	"struct":   KW_STRUCT,
 }
 
 func (l *Lexer) NextToken() Token {

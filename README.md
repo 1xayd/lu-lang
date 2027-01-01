@@ -24,7 +24,7 @@ commercial or non-commercial, with no attribution or other conditions.
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — numbered catalog of the
-  compiler, runtime, table, GC and GCC-plugin optimizations (114 items).
+  compiler, runtime, table, GC and GCC-plugin optimizations (125 items).
 - [plugin/README.md](plugin/README.md) — Lu-specific GCC plugin
   (`lu_optimize` attribute + GIMPLE loop-hint pass), build/usage/status notes.
 
@@ -54,7 +54,22 @@ regression_test.go      bug-report, security/safety and CLI regression tests
 - **Tables**: array + hash hybrid with `O(1)` array access, `t[k]`, `t.field`,
   `{1, 2, x = 3, ["k"] = v}`, `#t`.
 - **Functions**: first-class closures with mutable upvalues, recursion,
-  varargs (the first extra argument is accessible as `...`).
+  varargs, and multiple return values (`return a, b, c`, `local a, b = f()`,
+  `select`, `table.unpack`/`table.pack`, `{ last = f() }` and `return ...`).
+- **Structs**: `struct Point { x = 0, y = 0 }` creates a table-like constructor
+  (`Point.new(x, y)`) whose instances are ordinary tables with a hidden
+  prototype pointing at `Point`; methods (`function Point:sum() ... end`),
+  defaults, mutation, `pairs`, `rawget`/`rawset` and identity equality all work
+  like Lua tables.
+- **Builtins**: byte buffers (`buffer.new`, typed `get_*`/`set_*`, `fill`,
+  `copy`, `slice`, `from_string`, `to_string`, indexing `buf[i]`, `#buf`),
+  vectors (`vec2`, `vec3`, `vec4`), 4x4 matrices (`mat4`), threads/synchronization
+  (`thread.spawn/join/channel/mutex/...`), and GC control (`gc.stats/collect/
+  threshold/pause/resume`). JSON is intentionally not built in.
+- **Modules**: `require("name")` loads sibling/dependent `.lu` modules relative
+  to the requiring file or the entry folder. A project is a folder with
+  `main.lu` plus module files. Modules execute once and are cached; circular
+  requires are reported cleanly.
 - **Nil**: `nil`.
 
 Types of locals, parameters and return values are inferred automatically:
@@ -100,26 +115,55 @@ method sugar (`self` is inserted as the first parameter).
 - `print(...)` (tab-separated arguments, newline), `type`, `tostring`,
   `tonumber`, `assert`, `error`.
 - `math`: `abs floor ceil sqrt sin cos tan asin acos atan exp log min max pow
-  fmod sign round deg rad tointeger type ult`, constants `math.pi`,
-  `math.huge`, `math.maxinteger`, `math.mininteger`.
-- `string`: `len sub upper lower rep reverse byte char find format` (callable
-  as `string.f(s, ...)` or method `s:f(...)`; `string.char` accepts multiple
-  byte arguments and `string.format` supports bounded C-style formatting).
-- `table`: `insert remove concat clear sort` (also as methods; `sort` is an
-  in-place heapsort with optional comparator closure).
+  fmod sign round deg rad tointeger type ult` plus `atan2 hypot clamp lerp
+  isnan isinf log2 log10 cbrt`, constants `math.pi`, `math.huge`,
+  `math.maxinteger`, `math.mininteger`.
+- `string`: `len sub upper lower rep reverse byte char find format` plus
+  `split trim starts_with ends_with contains replace pad_left pad_right hex
+  unhex` (callable as `string.f(s, ...)` or method `s:f(...)`;
+  `string.char` accepts multiple byte arguments and `string.format` supports
+  bounded C-style formatting).
+- `table`: `insert remove concat unpack pack clear sort clone contains
+  index_of reverse slice keys values map filter reduce` (also as methods;
+  `sort` is an in-place heapsort with optional comparator closure).
 - `io`: `open(path, mode)` (returns a file handle), `read(f, fmt)` (`"l"` line,
   `"a"` all, or a byte count), `write(f, ...)`, `flush(f)`, `close(f)`, plus
-  convenience `readfile(path)` / `writefile(path, data)`.
-- `os`: `time()`, `clock()`, `exit(code)`, `getenv(name)`, `execute(cmd)`,
-  `remove(path)`, `rename(a, b)`, `sleep(seconds)`, `getcwd()`, `platform()`,
-  `args()` (command-line arguments table).
+  convenience `readfile(path)`, `writefile(path, data)`, `appendfile`,
+  `exists(path)`, `size(path)`.
+- `os`: `time()`, `clock()`, `timestamp()` (epoch milliseconds), `exit(code)`,
+  `getenv(name)`, `execute(cmd)`, `remove(path)`, `rename(a, b)`, `mkdir(path)`,
+  `listdir(path)`, `sleep(seconds)`, `getcwd()`, `platform()`, `args()`.
+- `buffer`: `new(size[, fill])`, `from_string`, `to_string`, `len`, `slice`,
+  `copy`, `fill`, typed `get_u8/i8/u16/i16/u32/i32/i64/u64/f32/f64` and
+  `set_*`, plus `buf[i]` byte indexing and `#buf`.
+- `vec2` / `vec3` / `vec4`: `new`, `zero`, `one`, `from`, `add`, `sub`, `mul`,
+  `div`, `scale`, `neg`, `dot`, (`vec3.cross`), `len`, `normalize`, `lerp`,
+  `dist`, `unpack`, `tostring`; components are available as `v.x`/`v[1]` etc.
+  `mat4`: `identity`, `new`, `translate`, `scale`, `rotate_x/y/z`, `mul`/
+  `multiply`, `transpose`, `transform_point`, `transform_dir`, `perspective`,
+  `look_at`, `tostring`. Namespace functions also work as methods
+  (`v:add(w)`, `v:dot(w)`, `m:transform_point(p)`).
+- `thread`: `spawn(fn, ...)`, `join` (returns the worker's return values),
+  `detach`, `is_done`, `yield`, `sleep(ms)`, `id`, `count`, `mutex`, `lock`,
+  `unlock`, `with(mutex, fn, ...)`, `channel`, `send`, `recv`, `try_recv`,
+  `close`, `is_closed`.
+- `gc`: `collect`, `step`, `count`, `stats`, `pause`, `resume`, `is_paused`,
+  `threshold([bytes])`.
+- `debug`: `traceback()`, `getinfo(level)`; runtime errors print a stack
+  traceback with `file:line` when compiled with `-debug`.
+- `rawget(t, k)` / `rawset(t, k, v)` bypass prototype lookup (useful with
+  structs).
 - `ffi`: dynamic library / DLL loading and calls:
   `local lib = ffi.load("kernel32.dll")`, `local fn = ffi.sym(lib, "GetTickCount64")`,
-  `local t = ffi.call_i(fn)`, `ffi.call_i(fn, a, b, c)` for up to six
-  integer/pointer arguments (strings are passed as C `char*`),
-  `ffi.call_d(fn, x, y)` for up to four `double` arguments, and `ffi.close(lib)`.
-  Uses `LoadLibraryA`/`GetProcAddress` on Windows and `dlopen`/`dlsym` on Unix.
-  Example: `local u = ffi.load("user32.dll"); local mb = ffi.sym(u, "MessageBoxA"); ffi.call_i(mb, 0, "hello", "Lu", 0)`.
+  `ffi.call_i(fn, ...)` (up to 8 integer/pointer arguments), `ffi.call_d(fn, ...)`
+  (up to 6 doubles), `ffi.call(fn, signature, ...)` with mixed signatures
+  (`"i"`/`"p"`/`"s"`/`"u"` integer/pointer, `"d"` double; return type
+  `i/p/s/d/u/v`; up to 4 mixed args, or 8 integer / 6 double), `ffi.ptr_add`,
+  `ffi.ptr_diff`, `ffi.alloc`/`ffi.free`, `ffi.errno()`, `ffi.string(ptr[, len])`,
+  typed `ffi.read_*`/`ffi.write_*` (`u8/i8/u16/i16/u32/i32/i64/f32/f64`), and
+  `ffi.close(lib)`. Uses `LoadLibraryA`/`GetProcAddress` on Windows and
+  `dlopen`/`dlsym` on Unix.
+  Example: `local u = ffi.load("user32.dll"); local mb = ffi.sym(u, "MessageBoxA"); ffi.call(mb, "ipssi", 0, "hello", "Lu", 0)`.
 - `pairs` / `ipairs` in generic `for` loops.
 
 Numbers are printed with six decimal places (`30.000000`) for compatibility
@@ -131,13 +175,22 @@ native compilation.
 
 ```bash
 go build -o lucc.exe .
-lucc run <file.lu>                    # compile + run
-lucc compile <file.lu> [-o out.exe]   # produce a native executable
-lucc build <file.lu> [-o out.lubc]    # produce portable bytecode
+lucc run <file.lu|folder>             # compile + run (debug: -debug, -trace)
+lucc compile <file.lu|folder> [-o out.exe] [-debug]  # native executable
+lucc build <file.lu|folder> [-o dir]  # project: module .dll/.so + exe; single file: .lubc
 lucc runbytecode <out.lubc>           # run bytecode
+lucc debug <file.lu|folder> [-break file:line]...   # interactive line debugger
 ```
 Flags are accepted before or after the file argument. Native compilation is
-host-only (the target platform must match the host).
+host-only (the target platform must match the host). A folder entry is a
+project with `main.lu`; `require("name")` resolves `name.lu` relative to the
+requiring file or the entry directory (dotted names map to nested paths, and
+`folder/init.lu` is also accepted). `run`/`compile` embed modules into one
+executable, while `build` on a project with modules emits one shared library
+(`.dll` on Windows, `.so` on Linux, `.dylib` on macOS) per module plus the main
+executable; place them together (or run from the output directory). Module
+shared libraries use a self-contained copy of the runtime and disable automatic
+GC for cross-library safety while still supporting the full language.
 
 ### Code generation and binary size
 - Whole-program type inference gives unboxed `int64`/`double` math, direct
@@ -164,10 +217,12 @@ go test ./...
 ```
 Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 10M-loop performance smoke test on `tests/perf/loop10m.lu`
-(`LU_MAX_LOOP10M_MS` can enforce a bound). `regression_test.go`,
-`lexer/lexer_test.go` and `ir/codec_test.go` cover the audit bug report,
-malformed-input/codec safety, RCE-hardening and CLI regressions. See
-`tests/README.md` and `examples/README.md`.
+(`LU_MAX_LOOP10M_MS` can enforce a bound). `modules_test.go` covers project
+folders, embedded modules, DLL module builds, circular/missing modules, and the
+debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`
+and `ir/codec_test.go` cover the audit bug report, malformed-input/codec
+safety, RCE-hardening and CLI regressions. See `tests/README.md` and
+`examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on

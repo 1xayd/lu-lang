@@ -41,8 +41,8 @@ func TestBugReportCompileErrors(t *testing.T) {
 		{"M8 NUL source", "print(1)\x00print(2)", "NUL"},
 		{"M9 paren target", "local x = 1\n(x) = 2", "invalid assignment"},
 		{"M9 expr stmt", "1 + 2", "not a statement"},
-		{"L5 table.unpack unimplemented", "print(table.unpack({1, 2}))", "not implemented"},
-		{"L5 select unimplemented", "print(select(1, 2))", "not implemented"},
+		{"table.unpack bad index", `print(table.unpack({1, 2}, "x"))`, "integer"},
+		{"select bad format", `print(select("x", 2))`, "format"},
 		{"unterminated string", `print("abc)`, "unterminated string"},
 		{"bad escape", `print("\q")`, "bad escape"},
 	}

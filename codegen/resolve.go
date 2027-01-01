@@ -111,10 +111,16 @@ type FuncInfo struct {
 	Body     []ast.Stmt // for main
 	IsMain   bool
 
-	Params     []*Symbol
-	VarargSym  *Symbol
-	Locals     []*Symbol
-	ReturnType Type // first return value
+	Params      []*Symbol
+	VarargSym   *Symbol
+	Locals      []*Symbol
+	ReturnType  Type   // first return value
+	ReturnTypes []Type // inferred type per return position
+	ReturnCount int    // static max number of returned values (>=1 for normal functions)
+	Multi       bool   // true when the function uses the Ret multi-value ABI
+
+	// filled by the resolver during return-shape analysis
+	shapeInit bool
 
 	OwnCaptured []*Symbol // symbols owned by this function that live in its env
 	EnvSlots    int
@@ -181,7 +187,9 @@ var builtinNames = map[string]bool{
 	"print": true, "type": true, "tostring": true, "tonumber": true,
 	"assert": true, "error": true, "pairs": true, "ipairs": true,
 	"math": true, "string": true, "table": true, "select": true, "rawlen": true,
-	"io": true, "os": true, "ffi": true,
+	"rawget": true, "rawset": true,
+	"io": true, "os": true, "ffi": true, "require": true, "__setproto": true,
+	"thread": true, "gc": true, "buffer": true, "debug": true,
 }
 
 func isBuiltinMethod(ns, name string) bool {
@@ -190,38 +198,79 @@ func isBuiltinMethod(ns, name string) bool {
 		switch name {
 		case "abs", "floor", "ceil", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan",
 			"exp", "log", "min", "max", "pow", "fmod", "deg", "rad", "sign", "round",
-			"tointeger", "type", "ult":
+			"tointeger", "type", "ult", "atan2", "hypot", "clamp", "lerp", "isnan", "isinf",
+			"log2", "log10", "cbrt":
 			return true
 		}
 		return false
 	case "string":
 		switch name {
-		case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "char", "find", "format":
+		case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "char", "find", "format",
+			"split", "trim", "starts_with", "ends_with", "contains", "replace",
+			"pad_left", "pad_right", "hex", "unhex":
 			return true
 		}
 		return false
 	case "table":
 		switch name {
-		case "insert", "remove", "concat", "unpack", "clear", "sort":
+		case "insert", "remove", "concat", "unpack", "pack", "clear", "sort",
+			"clone", "contains", "index_of", "reverse", "slice", "keys", "values",
+			"map", "filter", "reduce":
 			return true
 		}
 		return false
 	case "os":
 		switch name {
 		case "time", "clock", "exit", "getenv", "execute", "remove", "rename",
-			"sleep", "getcwd", "platform", "args":
+			"sleep", "getcwd", "platform", "args", "mkdir", "listdir", "timestamp":
 			return true
 		}
 		return false
 	case "io":
 		switch name {
-		case "open", "close", "read", "write", "flush", "readfile", "writefile":
+		case "open", "close", "read", "write", "flush", "readfile", "writefile",
+			"exists", "size", "appendfile":
 			return true
 		}
 		return false
 	case "ffi":
 		switch name {
-		case "load", "sym", "close", "call_i", "call_d":
+		case "load", "sym", "close", "call_i", "call_d", "call", "ptr_add", "ptr_diff",
+			"alloc", "free", "errno", "string",
+			"read_u8", "read_i8", "read_u16", "read_i16", "read_u32", "read_i32",
+			"read_i64", "read_f32", "read_f64",
+			"write_u8", "write_i8", "write_u16", "write_i16", "write_u32", "write_i32",
+			"write_i64", "write_f32", "write_f64":
+			return true
+		}
+		return false
+	case "thread":
+		switch name {
+		case "spawn", "join", "detach", "is_done", "yield", "sleep", "id", "count",
+			"mutex", "lock", "unlock", "with", "channel", "send", "recv", "try_recv",
+			"close", "is_closed":
+			return true
+		}
+		return false
+	case "gc":
+		switch name {
+		case "collect", "step", "count", "stats", "pause", "resume", "is_paused", "threshold":
+			return true
+		}
+		return false
+	case "buffer":
+		switch name {
+		case "new", "from_string", "to_string", "len",
+			"get_u8", "get_i8", "get_u16", "get_i16", "get_u32", "get_i32", "get_i64", "get_u64",
+			"get_f32", "get_f64",
+			"set_u8", "set_i8", "set_u16", "set_i16", "set_u32", "set_i32", "set_i64", "set_u64",
+			"set_f32", "set_f64", "fill", "copy", "slice":
+			return true
+		}
+		return false
+	case "debug":
+		switch name {
+		case "traceback", "getinfo":
 			return true
 		}
 		return false
@@ -231,7 +280,9 @@ func isBuiltinMethod(ns, name string) bool {
 
 func isStringMethod(name string) bool {
 	switch name {
-	case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "find", "format":
+	case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "find", "format",
+		"split", "trim", "starts_with", "ends_with", "contains", "replace",
+		"pad_left", "pad_right", "hex", "unhex":
 		return true
 	}
 	return false
@@ -239,7 +290,8 @@ func isStringMethod(name string) bool {
 
 func isTableMethod(name string) bool {
 	switch name {
-	case "insert", "remove", "concat", "clear", "sort":
+	case "insert", "remove", "concat", "clear", "sort", "pack", "clone", "contains",
+		"index_of", "reverse", "slice", "keys", "values", "map", "filter", "reduce":
 		return true
 	}
 	return false
@@ -319,6 +371,16 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 			break
 		}
 	}
+	// Return-shape fixpoint: discovers how many values each function returns
+	// (including propagation through `return f()` and `...`).
+	for iter := 0; iter < 60; iter++ {
+		r.changed = false
+		r.computeReturnShapes()
+		r.inferAll()
+		if !r.changed {
+			break
+		}
+	}
 
 	// finalize unknown types
 	for _, g := range r.globalList {
@@ -341,7 +403,9 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 		}
 	}
 	// one more inference pass with finalized types so callInfos are stable
+	r.computeReturnShapes()
 	r.inferAll()
+	r.computeReturnShapes()
 	r.finalize()
 	if r.err != nil {
 		return nil, r.err
@@ -491,7 +555,7 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 		fn.Params = append(fn.Params, s)
 	}
 	if lit.Vararg {
-		v := &Symbol{ID: r.nextSymID, Name: "...", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1, Param: true, Vararg: true}
+		v := &Symbol{ID: r.nextSymID, Name: "...", Owner: fn, Type: Type{K: KTable}, EnvSlot: -1, Param: true, Vararg: true}
 		r.nextSymID++
 		fn.Locals = append(fn.Locals, v)
 		fn.VarargSym = v
@@ -557,6 +621,10 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 		for _, v := range s.Values {
 			r.resolveExpr(v)
+		}
+	case *ast.GroupStmt:
+		for _, b := range s.Stmts {
+			r.resolveStmt(fn, b)
 		}
 	case *ast.ExprStmt:
 		r.resolveExpr(s.X)
@@ -781,11 +849,253 @@ func (r *resolver) inferAll() {
 	}
 }
 
+const maxReturnValues = 64
+
+// inferLastValueTypes returns the static types produced when expr is the last
+// expression of an assignment/return (where Lua expands multiple values).
+// unbounded means the runtime count is unknown (up to maxReturnValues).
+func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return []Type{r.inferExpr(fn, x)}, false
+	case *ast.Vararg:
+		if fn.VarargSym != nil {
+			return nil, true
+		}
+		return []Type{{K: KAny}}, false
+	case *ast.CallExpr:
+		if name := r.builtinCallName(fn, x); name != "" {
+			switch name {
+			case "table.unpack", "thread.join":
+				return nil, true
+			case "select":
+				if len(x.Args) > 0 {
+					if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
+						return []Type{{K: KInt}}, false
+					}
+				}
+				return nil, true
+			}
+			return []Type{r.inferCall(fn, x)}, false
+		}
+		ct := r.exprType(fn, x.Callee)
+		if ct.K == KFunc && ct.Fn != nil {
+			f2 := ct.Fn
+			if f2.Multi {
+				out := make([]Type, f2.ReturnCount)
+				for i := range out {
+					if i < len(f2.ReturnTypes) {
+						out[i] = f2.ReturnTypes[i]
+					} else {
+						out[i] = Type{K: KAny}
+					}
+					if out[i].K == KUnknown {
+						out[i] = Type{K: KAny}
+					}
+				}
+				return out, false
+			}
+			return []Type{f2.ReturnType}, false
+		}
+		if ct.K != KFunc || ct.Fn == nil {
+			return nil, true
+		}
+		return []Type{{K: KAny}}, false
+	case *ast.MethodCallExpr:
+		if name := r.builtinCallName(fn, x); name != "" {
+			return []Type{r.inferMethodCall(fn, x)}, false
+		}
+		return nil, true
+	}
+	return []Type{r.inferExpr(fn, e)}, false
+}
+
+// returnValueShape expands one return expression list into per-position types
+// (unbounded when the last expression can yield an unknown number of values).
+func (r *resolver) returnValueShape(fn *FuncInfo, vals []ast.Expr) ([]Type, bool) {
+	if len(vals) == 0 {
+		return []Type{{K: KNil}}, false
+	}
+	var out []Type
+	for i := 0; i < len(vals)-1; i++ {
+		t := r.exprType(fn, vals[i])
+		if t.K == KUnknown {
+			t = Type{K: KAny}
+		}
+		out = append(out, t)
+	}
+	last := vals[len(vals)-1]
+	ts, unbounded := r.inferLastValueTypes(fn, last)
+	if unbounded {
+		return nil, true
+	}
+	for _, t := range ts {
+		if t.K == KUnknown {
+			t = Type{K: KAny}
+		}
+		out = append(out, t)
+	}
+	if len(out) == 0 {
+		out = append(out, Type{K: KNil})
+	}
+	return out, false
+}
+
+// computeReturnShapes infers ReturnTypes, ReturnCount and Multi for every
+// function by walking its own return statements (not nested functions).
+func (r *resolver) computeReturnShapes() {
+	for _, fn := range r.funcs {
+		if fn.IsMain {
+			continue
+		}
+		body := fn.Body
+		if fn.Lit != nil {
+			body = fn.Lit.Body
+		}
+		type retInfo struct {
+			types []Type
+			n     int
+		}
+		var rets []retInfo
+		var walkStmt func(st ast.Stmt)
+		var walkList func(stmts []ast.Stmt)
+		walkList = func(stmts []ast.Stmt) {
+			for _, st := range stmts {
+				walkStmt(st)
+			}
+		}
+		walkStmt = func(st ast.Stmt) {
+			switch s := st.(type) {
+			case *ast.ReturnStmt:
+				ts, unbounded := r.returnValueShape(fn, s.Values)
+				if unbounded {
+					rets = append(rets, retInfo{n: maxReturnValues})
+				} else {
+					n := len(ts)
+					if n > maxReturnValues {
+						n = maxReturnValues
+					}
+					if n > len(ts) {
+						ts = ts[:n]
+					}
+					rets = append(rets, retInfo{types: ts, n: n})
+				}
+			case *ast.GroupStmt:
+				walkList(s.Stmts)
+			case *ast.DoStmt:
+				walkList(s.Body)
+			case *ast.WhileStmt:
+				walkList(s.Body)
+			case *ast.RepeatStmt:
+				walkList(s.Body)
+			case *ast.ForNumStmt:
+				walkList(s.Body)
+			case *ast.ForInStmt:
+				walkList(s.Body)
+			case *ast.IfStmt:
+				for _, c := range s.Clauses {
+					walkList(c.Body)
+				}
+				walkList(s.Else)
+			}
+		}
+		walkList(body)
+		falls := blockFallsThrough(body)
+		if falls {
+			rets = append(rets, retInfo{types: []Type{{K: KNil}}, n: 1})
+		}
+		maxN := 1
+		multi := false
+		for _, ri := range rets {
+			if ri.n > maxN {
+				maxN = ri.n
+			}
+			if ri.n > 1 {
+				multi = true
+			}
+		}
+		types := make([]Type, maxN)
+		used := make([]bool, maxN)
+		for _, ri := range rets {
+			for i := 0; i < maxN; i++ {
+				var t Type
+				if ri.types == nil {
+					// unbounded: every position is dynamic
+					t = Type{K: KAny}
+				} else if i < ri.n {
+					t = ri.types[i]
+					if t.K == KUnknown {
+						t = Type{K: KAny}
+					}
+				} else {
+					t = Type{K: KNil}
+				}
+				if !used[i] {
+					types[i] = t
+					used[i] = true
+				} else {
+					types[i] = r.joinType(types[i], t)
+				}
+				if types[i].K == KUnknown {
+					types[i] = Type{K: KAny}
+				}
+			}
+		}
+		if !fn.shapeInit {
+			fn.shapeInit = true
+			fn.ReturnTypes = types
+			fn.ReturnCount = maxN
+			fn.Multi = multi
+			fn.ReturnType = types[0]
+			r.changed = true
+			continue
+		}
+		if fn.ReturnCount != maxN || fn.Multi != multi || len(fn.ReturnTypes) != len(types) {
+			fn.ReturnTypes = types
+			fn.ReturnCount = maxN
+			fn.Multi = multi
+			fn.ReturnType = types[0]
+			r.changed = true
+			continue
+		}
+		diff := fn.ReturnType != types[0]
+		for i := range types {
+			if fn.ReturnTypes[i] != types[i] {
+				diff = true
+				break
+			}
+		}
+		if diff {
+			fn.ReturnTypes = types
+			fn.ReturnType = types[0]
+			r.changed = true
+		}
+	}
+}
+
 func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 	switch s := st.(type) {
 	case *ast.LocalStmt:
 		syms := r.localSyms[s]
 		for i, v := range s.Values {
+			if i == len(s.Values)-1 && len(syms) > len(s.Values) {
+				// Last initializer expands to fill remaining locals.
+				ts, unbounded := r.inferLastValueTypes(fn, v)
+				for j := i; j < len(syms); j++ {
+					if !syms[j].HasInit {
+						continue
+					}
+					k := j - i
+					if unbounded {
+						r.joinSym(syms[j], Type{K: KAny})
+					} else if k < len(ts) {
+						r.joinSym(syms[j], ts[k])
+					} else {
+						r.joinSym(syms[j], Type{K: KNil})
+					}
+				}
+				continue
+			}
 			t := r.inferExpr(fn, v)
 			if i < len(syms) {
 				r.joinSym(syms[i], t)
@@ -807,6 +1117,28 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 	case *ast.AssignStmt:
 		for i, v := range s.Values {
+			if i == len(s.Values)-1 && len(s.Targets) > len(s.Values) {
+				ts, unbounded := r.inferLastValueTypes(fn, v)
+				for j := i; j < len(s.Targets); j++ {
+					k := j - i
+					var t Type
+					if unbounded {
+						t = Type{K: KAny}
+					} else if k < len(ts) {
+						t = ts[k]
+					} else {
+						t = Type{K: KNil}
+					}
+					if tv, ok := s.Targets[j].(*ast.Var); ok {
+						if sym := r.varSym[tv]; sym != nil {
+							r.joinSym(sym, t)
+						}
+					} else {
+						r.inferExpr(fn, s.Targets[j])
+					}
+				}
+				continue
+			}
 			t := r.inferExpr(fn, v)
 			if i < len(s.Targets) {
 				op := ""
@@ -835,6 +1167,10 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 			} else {
 				r.inferExpr(fn, s.Targets[i])
 			}
+		}
+	case *ast.GroupStmt:
+		for _, b := range s.Stmts {
+			r.inferStmt(fn, b)
 		}
 	case *ast.ExprStmt:
 		r.inferExpr(fn, s.X)
@@ -964,6 +1300,8 @@ func stmtFallsThrough(st ast.Stmt) bool {
 		return false
 	case *ast.DoStmt:
 		return blockFallsThrough(s.Body)
+	case *ast.GroupStmt:
+		return blockFallsThrough(s.Stmts)
 	case *ast.IfStmt:
 		for _, c := range s.Clauses {
 			if blockFallsThrough(c.Body) {
@@ -1026,9 +1364,6 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 	case *ast.ParenExpr:
 		return r.inferExpr(fn, x.X)
 	case *ast.Vararg:
-		if fn.VarargSym != nil {
-			return fn.VarargSym.Type
-		}
 		return Type{K: KAny}
 	case *ast.FuncLit:
 		if fi := r.funcsByLit[x]; fi != nil {
@@ -1178,7 +1513,7 @@ func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 			}
 		case *ast.IndexExpr:
 			if v, ok := cal.X.(*ast.Var); ok {
-				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi") {
+				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi" || ns == "thread" || ns == "gc" || ns == "buffer" || ns == "debug") {
 					if sl, ok := cal.Index.(*ast.StringLit); ok && isBuiltinMethod(ns, sl.Value) {
 						return ns + "." + sl.Value
 					}
@@ -1208,15 +1543,55 @@ func builtinReturn(name string, ts []Type) Type {
 		first = ts[0]
 	}
 	switch name {
-	case "print", "error":
+	case "print", "error", "__setproto", "rawset":
 		return Type{K: KNil}
+	case "require":
+		return Type{K: KAny}
 	case "assert":
 		return first
-	case "type", "tostring":
+	case "type", "tostring", "debug.traceback", "buffer.to_string",
+		"string.trim", "string.replace", "string.pad_left", "string.pad_right", "string.hex":
 		return Type{K: KString}
-	case "tonumber", "pairs", "ipairs", "select", "table.remove", "table.unpack":
+	case "tonumber", "pairs", "ipairs", "select", "table.remove", "table.unpack",
+		"rawget", "ffi.sym", "ffi.call_i", "ffi.call_d", "ffi.call", "ffi.ptr_add",
+		"ffi.alloc", "ffi.string", "thread.spawn", "thread.join", "thread.mutex",
+		"thread.channel", "thread.recv", "thread.try_recv", "thread.with",
+		"buffer.new", "buffer.from_string", "buffer.slice",
+		"string.unhex", "table.index_of", "table.reduce", "io.read", "io.readfile", "io.size", "os.getenv", "ffi.load":
 		return Type{K: KAny}
-	case "rawlen", "string.len", "string.byte", "string.find", "os.time", "os.execute":
+	case "rawlen", "string.len", "string.byte", "string.find", "os.time", "os.execute",
+		"os.timestamp", "ffi.ptr_diff", "ffi.errno", "thread.id", "thread.count",
+		"gc.count", "gc.threshold", "buffer.len",
+		"buffer.get_u8", "buffer.get_i8", "buffer.get_u16", "buffer.get_i16",
+		"buffer.get_u32", "buffer.get_i32", "buffer.get_i64", "buffer.get_u64":
+		return Type{K: KInt}
+	case "math.isnan", "math.isinf", "string.starts_with", "string.ends_with", "string.contains",
+		"table.contains", "os.mkdir", "io.exists", "io.appendfile",
+		"thread.is_done", "thread.is_closed", "gc.collect", "gc.step", "gc.is_paused":
+		return Type{K: KBool}
+	case "buffer.set_u8", "buffer.set_i8", "buffer.set_u16", "buffer.set_i16",
+		"buffer.set_u32", "buffer.set_i32", "buffer.set_i64", "buffer.set_u64",
+		"buffer.set_f32", "buffer.set_f64", "buffer.fill", "buffer.copy",
+		"ffi.free", "ffi.write_u8", "ffi.write_i8", "ffi.write_u16", "ffi.write_i16",
+		"ffi.write_u32", "ffi.write_i32", "ffi.write_i64", "ffi.write_f32", "ffi.write_f64",
+		"thread.detach", "thread.yield", "thread.sleep", "thread.lock", "thread.unlock",
+		"thread.send", "thread.close", "gc.pause", "gc.resume", "table.reverse":
+		return Type{K: KNil}
+	case "buffer.get_f32", "buffer.get_f64", "math.atan2", "math.hypot", "math.lerp",
+		"math.log2", "math.log10", "math.cbrt", "ffi.read_f32", "ffi.read_f64":
+		return Type{K: KFloat}
+	case "string.split", "table.clone", "table.slice", "table.keys", "table.values",
+		"table.map", "table.filter", "gc.stats":
+		return Type{K: KTable}
+	case "os.listdir", "debug.getinfo":
+		return Type{K: KAny}
+	case "math.clamp":
+		if first.K == KFloat {
+			return Type{K: KFloat}
+		}
+		if first.K == KAny || first.K == KUnknown {
+			return Type{K: KAny}
+		}
 		return Type{K: KInt}
 	case "math.abs":
 		if first.K == KFloat {
@@ -1235,6 +1610,8 @@ func builtinReturn(name string, ts []Type) Type {
 	case "math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan",
 		"math.exp", "math.log", "math.deg", "math.rad", "math.pow", "math.fmod", "os.clock":
 		return Type{K: KFloat}
+	case "ffi.read_u8", "ffi.read_i8", "ffi.read_u16", "ffi.read_i16", "ffi.read_u32", "ffi.read_i32", "ffi.read_i64":
+		return Type{K: KInt}
 	case "math.min", "math.max":
 		res := Type{K: KInt}
 		for _, t := range ts {
@@ -1248,14 +1625,14 @@ func builtinReturn(name string, ts []Type) Type {
 		return res
 	case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format", "table.concat", "os.getcwd", "os.platform":
 		return Type{K: KString}
+	case "table.pack":
+		return Type{K: KTable}
 	case "table.insert", "table.clear", "table.sort", "os.exit", "os.sleep", "ffi.close":
 		return Type{K: KNil}
 	case "os.remove", "os.rename", "io.close", "io.flush", "io.write", "io.writefile":
 		return Type{K: KBool}
 	case "os.args":
 		return Type{K: KTable}
-	case "io.open", "io.read", "io.readfile", "os.getenv", "ffi.load", "ffi.sym", "ffi.call_i", "ffi.call_d":
-		return Type{K: KAny}
 	}
 	return Type{K: KAny}
 }
@@ -1296,19 +1673,12 @@ func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 				if at.K != KUnknown {
 					r.joinSym(f2.Params[i], at)
 				}
-			} else if f2.VarargSym != nil {
-				if at.K != KUnknown {
-					r.joinSym(f2.VarargSym, at)
-				}
 			}
 		}
 		// Missing arguments are nil; widen omitted parameters to Any so the
 		// wrapper/callee observes nil instead of a zero/NULL default.
 		for i := len(argTypes); i < len(f2.Params); i++ {
 			r.joinSym(f2.Params[i], Type{K: KAny})
-		}
-		if f2.VarargSym != nil && len(argTypes) <= len(f2.Params) {
-			r.joinSym(f2.VarargSym, Type{K: KAny})
 		}
 		return f2.ReturnType
 	}
@@ -1361,9 +1731,6 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 	case *ast.ParenExpr:
 		return r.exprType(fn, x.X)
 	case *ast.Vararg:
-		if fn.VarargSym != nil {
-			return fn.VarargSym.Type
-		}
 		return Type{K: KAny}
 	case *ast.FuncLit:
 		if fi := r.funcsByLit[x]; fi != nil {
@@ -1540,6 +1907,12 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 				}
 			}
 		}
+	case *ast.GroupStmt:
+		for _, b := range s.Stmts {
+			if err := r.validateStmt(fn, b); err != nil {
+				return err
+			}
+		}
 	case *ast.ExprStmt:
 		return r.validateExpr(fn, s.X)
 	case *ast.ReturnStmt:
@@ -1680,9 +2053,6 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		}
 		return nil
 	}
-	notImpl := func() error {
-		return fmt.Errorf("semantic error: builtin %q is not implemented in this backend", name)
-	}
 	num := func(i int) error {
 		if !kindAllowed(ts[i], KInt, KFloat) {
 			return fmt.Errorf("type error: %s argument %d must be a number, got %s", name, i+1, ts[i])
@@ -1718,6 +2088,16 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 	switch name {
 	case "print":
 		return nil
+	case "require":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "__setproto":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(tbl(0), tbl(1))
 	case "type", "tostring", "error":
 		return arity(1, 1)
 	case "tonumber", "rawlen":
@@ -1733,7 +2113,13 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 	case "assert":
 		return arity(1, 2)
 	case "select":
-		return notImpl()
+		if err := arity(1, -1); err != nil {
+			return err
+		}
+		if sl, ok := args[0].(*ast.StringLit); ok && sl.Value != "#" {
+			return fmt.Errorf("type error: select format must be \"#\"")
+		}
+		return nil
 	case "pairs", "ipairs":
 		return fmt.Errorf("type error: %s() can only be used in a generic for loop", name)
 	case "math.abs", "math.floor", "math.ceil", "math.sign", "math.round",
@@ -1805,7 +2191,21 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		}
 		return nil
 	case "table.unpack":
-		return notImpl()
+		if err := arity(1, 3); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n > 1 {
+			return integer(1)
+		}
+		if n > 2 {
+			return integer(2)
+		}
+		return nil
+	case "table.pack":
+		return nil
 	case "string.format":
 		if err := arity(1, -1); err != nil {
 			return err
@@ -1915,6 +2315,299 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		return arity(1, 1)
 	case "ffi.call_i", "ffi.call_d":
 		return arity(1, -1)
+	case "rawget":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "rawset":
+		if err := arity(3, 3); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "string.split":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), str(1))
+	case "string.trim":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := str(0); err != nil {
+			return err
+		}
+		if n > 1 {
+			return str(1)
+		}
+		return nil
+	case "string.starts_with", "string.ends_with", "string.contains":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), str(1))
+	case "string.replace":
+		if err := arity(3, 3); err != nil {
+			return err
+		}
+		return check(str(0), str(1), str(2))
+	case "string.pad_left", "string.pad_right":
+		if err := arity(2, 3); err != nil {
+			return err
+		}
+		if err := check(str(0), integer(1)); err != nil {
+			return err
+		}
+		if n > 2 {
+			return str(2)
+		}
+		return nil
+	case "string.hex", "string.unhex":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "math.atan2", "math.hypot":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(num(0), num(1))
+	case "math.lerp":
+		if err := arity(3, 3); err != nil {
+			return err
+		}
+		return check(num(0), num(1), num(2))
+	case "math.clamp":
+		if err := arity(3, 3); err != nil {
+			return err
+		}
+		return check(num(0), num(1), num(2))
+	case "math.log2", "math.log10", "math.cbrt", "math.isnan", "math.isinf":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return num(0)
+	case "table.clone", "table.keys", "table.values", "table.reverse":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "table.contains", "table.index_of":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "table.slice":
+		if err := arity(1, 3); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n > 1 {
+			if err := integer(1); err != nil {
+				return err
+			}
+		}
+		if n > 2 {
+			return integer(2)
+		}
+		return nil
+	case "table.map", "table.filter":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "table.reduce":
+		if err := arity(2, 3); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "os.mkdir", "os.listdir":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "os.timestamp":
+		return arity(0, 0)
+	case "io.exists", "io.size":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "io.appendfile":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return str(0)
+	case "gc.collect", "gc.step", "gc.count", "gc.stats", "gc.pause", "gc.resume", "gc.is_paused":
+		return arity(0, 0)
+	case "gc.threshold":
+		if err := arity(0, 1); err != nil {
+			return err
+		}
+		if n == 1 {
+			return integer(0)
+		}
+		return nil
+	case "buffer.new":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := integer(0); err != nil {
+			return err
+		}
+		if n > 1 {
+			return integer(1)
+		}
+		return nil
+	case "buffer.from_string":
+		return arity(1, 1)
+	case "buffer.to_string":
+		if err := arity(1, 3); err != nil {
+			return err
+		}
+		if n > 1 {
+			if err := integer(1); err != nil {
+				return err
+			}
+		}
+		if n > 2 {
+			return integer(2)
+		}
+		return nil
+	case "buffer.len":
+		return arity(1, 1)
+	case "buffer.slice":
+		if err := arity(1, 3); err != nil {
+			return err
+		}
+		if n > 1 {
+			if err := integer(1); err != nil {
+				return err
+			}
+		}
+		if n > 2 {
+			return integer(2)
+		}
+		return nil
+	case "buffer.fill":
+		if err := arity(2, 4); err != nil {
+			return err
+		}
+		if err := integer(1); err != nil {
+			return err
+		}
+		if n > 2 {
+			if err := integer(2); err != nil {
+				return err
+			}
+		}
+		if n > 3 {
+			return integer(3)
+		}
+		return nil
+	case "buffer.copy":
+		if err := arity(5, 5); err != nil {
+			return err
+		}
+		return check(integer(1), integer(3), integer(4))
+	case "thread.spawn", "thread.join", "thread.detach", "thread.is_done",
+		"thread.lock", "thread.unlock", "thread.recv", "thread.try_recv",
+		"thread.close", "thread.is_closed", "thread.free":
+		if name == "thread.spawn" {
+			return arity(1, -1)
+		}
+		return arity(1, 1)
+	case "thread.yield", "thread.id", "thread.count", "thread.mutex":
+		return arity(0, 0)
+	case "thread.sleep":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return num(0)
+	case "thread.channel":
+		if err := arity(0, 1); err != nil {
+			return err
+		}
+		if n == 1 {
+			return num(0)
+		}
+		return nil
+	case "thread.send":
+		return arity(2, 2)
+	case "thread.with":
+		return arity(2, -1)
+	case "debug.traceback":
+		return arity(0, 0)
+	case "debug.getinfo":
+		if err := arity(0, 1); err != nil {
+			return err
+		}
+		if n == 1 {
+			return num(0)
+		}
+		return nil
+	case "ffi.call":
+		if err := arity(2, -1); err != nil {
+			return err
+		}
+		return nil
+	case "ffi.ptr_add", "ffi.ptr_diff":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		if name == "ffi.ptr_add" {
+			return num(1)
+		}
+		return nil
+	case "ffi.alloc":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return integer(0)
+	case "ffi.free":
+		return arity(1, 1)
+	case "ffi.errno":
+		return arity(0, 0)
+	case "ffi.string":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if n > 1 {
+			return integer(1)
+		}
+		return nil
+	case "ffi.read_u8", "ffi.read_i8", "ffi.read_u16", "ffi.read_i16", "ffi.read_u32", "ffi.read_i32", "ffi.read_i64", "ffi.read_f32", "ffi.read_f64":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if n > 1 {
+			return integer(1)
+		}
+		return nil
+	case "ffi.write_u8", "ffi.write_i8", "ffi.write_u16", "ffi.write_i16", "ffi.write_u32", "ffi.write_i32", "ffi.write_i64", "ffi.write_f32", "ffi.write_f64":
+		if err := arity(2, 3); err != nil {
+			return err
+		}
+		if n > 2 {
+			return integer(2)
+		}
+		return nil
+	default:
+		if strings.HasPrefix(name, "buffer.get_") || strings.HasPrefix(name, "buffer.set_") {
+			isSet := strings.HasPrefix(name, "buffer.set_")
+			if isSet {
+				if err := arity(3, 3); err != nil {
+					return err
+				}
+				return integer(1)
+			}
+			if err := arity(2, 2); err != nil {
+				return err
+			}
+			return integer(1)
+		}
 	}
 	return nil
 }
@@ -1942,6 +2635,14 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 			for _, a := range x.Args {
 				if err := r.validateExpr(fn, a); err != nil {
 					return err
+				}
+			}
+			if name == "require" {
+				if len(x.Args) != 1 {
+					return fmt.Errorf("type error: require expects 1 argument")
+				}
+				if _, ok := x.Args[0].(*ast.StringLit); !ok {
+					return fmt.Errorf("type error: require expects a string literal module name")
 				}
 			}
 			return r.validateBuiltinArgs(fn, name, x.Args, false)

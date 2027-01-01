@@ -35,16 +35,34 @@ Flags may appear before or after the source file.
 
 ```powershell
 .\lucc.exe run file.lu
-.\lucc.exe compile file.lu -o app.exe
-.\lucc.exe build file.lu -o app.lubc
+.\lucc.exe run project_folder -debug          # line info + stack traces
+.\lucc.exe run file.lu -trace                 # print executed file:line
+.\lucc.exe compile project_folder -o app.exe -debug
+.\lucc.exe build project_folder -o build_out  # module .dll/.so files + main exe
+.\lucc.exe build file.lu -o app.lubc          # single-file bytecode (no modules)
 .\lucc.exe runbytecode app.lubc
+.\lucc.exe debug file.lu -break file.lu:12    # interactive c/n/s/b/q debugger
 ```
 
+- `<file.lu>` may be a file or a folder containing `main.lu` and any module
+  `.lu` files. `require("name")` loads modules relative to the requiring file
+  or the project root (see `LANGUAGE.md`).
 - `run` compiles to a temporary executable, runs it with inherited stdio,
-  then deletes it.
-- `compile` writes the native executable and prints `wrote <path>`.
-- `build` writes a portable `.lubc` containing the source.
+  then deletes it. Modules are embedded in the temporary executable.
+- `compile` writes one native executable with all modules embedded and prints
+  `wrote <path>`. `-debug` enables line tracking and stack traces.
+- `build` on a project folder or a file with `require`d modules compiles each
+  module into a shared library (`<sanitized-id>.dll` on Windows,
+  `.so` on Linux, `.dylib` on macOS) and the main chunk into the main
+  executable inside the output directory (default `<entry>_build`); running the
+  executable loads libraries from its own directory first, then the current
+  directory. Keep the generated executable and libraries together.
+- `build` on a single file with no modules keeps writing portable `.lubc`
+  bytecode.
 - `runbytecode` decodes `.lubc` and compiles for the host.
+- `debug` starts the line debugger at the supplied `file:line` breakpoints
+  (interactive commands are read from stdin: `c` continue, `n`/`s` step,
+  `b` backtrace, `q` quit).
 - Native compilation is **host-only**: `-target linux` on Windows returns an
   error because the driver invokes the host C compiler.
 - `lucc run` accepts exactly one positional argument; passing extra program
@@ -53,14 +71,21 @@ Flags may appear before or after the source file.
 
 ## Generated C backend
 
-`codegen.CompileToC(src)` returns a single C file containing:
-- runtime (`cRuntime`): GC, strings, tables, dynamic helpers, I/O, OS, FFI
+`codegen.CompileToC(src)` and the project APIs (`CompileProjectToC`,
+`CompileModuleToC`, `CompileProjectMainDLLToC`) return C files containing:
+- runtime (`cRuntime` + generated `ffi.call` dispatcher): GC, strings, tables,
+  prototypes, buffers, threads/mutexes/channels, dynamic helpers, I/O, OS, FFI,
+  gc/debug APIs, dynamic loader/module registry
 - environment structs
 - function prototypes and globals
-- Lu function bodies
-- boxed-call wrappers for all non-main functions
-- `main(argc, argv)` that initializes GC, registers roots, initializes
-  literals, and calls the transformed main body
+- Lu function bodies (multi-return functions use `Ret`, single-return
+  functions keep typed native returns)
+- boxed-call wrappers (`wrap_N`, plus `mwrap_N` for multi-return functions)
+- either `main(argc, argv)` (exe: initializes GC, modules/DLL registry,
+  roots/literals and runs the main body) or `lu_module_init()` /
+  `lu_module_sethost()` exports (module shared library: runs the module chunk
+  as an IIFE, disables GC for cross-library pointer safety, and forwards
+  `require` to the host callback)
 
 The C is compiled with:
 ```
@@ -90,6 +115,12 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
 - `regression_test.go`, `lexer/lexer_test.go` and `ir/codec_test.go` add
   compile-error, runtime-error, lexer/parser, bytecode-codec and
   safety/RCE-hardening regressions covering the audit findings.
+- `modules_test.go` tests project folders, embedded modules, per-module shared
+  library builds/loading, missing/circular module errors, debugger
+  breakpoints/trace, and stack-trace line reporting.
+- `tests/21_multi_struct.lu`, `22_builtins_stdlib.lu`, `23_threads.lu` and
+  `24_ffi.lu` cover multiple returns, structs, buffers/vectors/matrices,
+  extended stdlib, threads/GC API and generic FFI calls.
 - The project is public domain under the Unlicense (`LICENSE`).
 - Note: `go test` removes `lucc.exe` afterwards via `defer os.Remove`; rebuild
   it after testing if you want to use the CLI.
@@ -151,6 +182,7 @@ See `bench/README.md` for the complete command list.
 .
 ├── LICENSE                      Unlicense (public domain)
 ├── main.go, main_test.go        CLI driver and Go tests
+├── modules_test.go              modules/DLL build/debugger integration tests
 ├── regression_test.go           bug-report/security/safety regression tests
 ├── lexer/, parser/, ast/        front-end
 ├── ir/                          bytecode source container (LUBC)

@@ -15,17 +15,38 @@
    - captured variables live in heap cells referenced by env slots; creating a
      closure snapshots the current env struct by value, sharing cells for outer
      variables while giving loop-local declarations fresh cells per iteration
+   - return-shape analysis computes per-position return types, `ReturnCount`
+     and whether a function needs the multi-value `Ret` ABI (explicit multiple
+     returns, `return f()`, `return ...`, `table.unpack`/`select` propagation)
+   - project loading resolves `require("literal")` graphs relative to each
+     requiring file and the entry folder, producing one combined AST for
+     embedded builds or one C unit per module for shared-library builds
+   - `vec2`/`vec3`/`vec4`/`mat4` are provided by a small Lu prelude injected
+     only when those names appear in the program
 4. `lu/codegen/cgen.go` emits a self-contained C translation unit:
-   - statically typed locals/params/returns become native C types
+   - statically typed locals/params/returns become native C types; single-return
+     functions keep the fast direct-call path, multi-return functions return a
+     `Ret { n, v[64] }` struct through both direct calls and closures
    - dynamic values use a 16-byte tagged `Val` (`tag` + union)
-   - each closure evaluation allocates a fresh `{ wrapper_fn, env }` struct
-     (distinct closure identity); wrappers unbox boxed arguments for dynamic
-     calls and reject missing statically-typed arguments cleanly
-   - tables use `Tbl` with array + open-addressing hash storage
-   - `io`, `os`, and `ffi` are emitted as calls to runtime helpers
+   - each closure evaluation allocates a fresh `{ wrapper_fn, mwrapper_fn, env }`
+     struct (distinct closure identity); wrappers unbox boxed arguments for
+     dynamic calls, build vararg tables, and reject missing statically-typed
+     arguments cleanly
+   - tables use `Tbl` with array + open-addressing hash storage and an optional
+     prototype pointer (`__setproto`, structs, vector methods)
+   - buffers are inline GC objects (`Buf { len; data[] }`), threads/mutexes/
+     channels wrap OS primitives, and `io`/`os`/`ffi`/`gc`/`debug` are emitted as
+     calls to runtime helpers
+   - when `-debug` is enabled, functions push/pop stack frames and statements
+     update the current `file:line`; optional trace/breakpoint hooks use the
+     same line updates
+   - shared-library module builds emit `lu_module_init()` and
+     `lu_module_sethost()` exports; the main executable registers module IDs
+     and loads `.dll`/`.so` files through `LoadLibraryA`/`dlopen`
 5. The `lucc` driver runs the host C compiler:
    `gcc -O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11 -fno-ident -s ... -lm`
-   with fallback to `-O2 -fwrapv`.
+   with fallback to `-O2 -fwrapv`; module shared libraries use `-shared`
+   (`-fPIC -ldl` on Unix) with `-O3 -fwrapv`.
 
 The bytecode container (`lucc build` / `runbytecode`) stores the source text
 in a versioned `LUBC` blob; `runbytecode` recompiles it for the host target.
@@ -58,15 +79,42 @@ Implemented in the generated C runtime (`gc_*` functions):
 - Freed objects remain at their addresses until reused; pointers are never
   moved or rewritten.
 
-All Lu strings, tables, table arrays/hashes, closures, and environments are
-GC-managed. Temp buffers inside `io`/`os` helpers use short-lived libc
-`malloc`/`free` and are not GC objects.
+### GC API and threading
+
+- `gc.stats()` reports live bytes (`allocated`), cumulative reclaimed bytes
+  (`freed`), collection count, current threshold, pause state and active thread
+  count. `gc.count()` returns live bytes. `gc.threshold(n)` gets/sets the
+  automatic trigger (minimum 4096 bytes). `gc.pause()`/`gc.resume()` control
+  automatic threshold-triggered collection (manual `gc.collect()` still works).
+- `gc_collect` tracks reclaimed bytes and `gc_ncollections`.
+- **Thread safety:** allocation paths take a global allocation lock once the
+  first worker is spawned (`gc_threads_started`); single-threaded programs keep
+  the lock-free fast path. While any worker is active (`gc_active_threads > 0`)
+  automatic and manual collection is skipped, because conservative stack
+  scanning of a running peer thread is not safe without stop-the-world. Once
+  all workers finish/join the counter returns to zero and normal collection
+  resumes; thread objects keep args, results, and channel queues reachable
+  through GC-scanned fields.
+- **Shared-library modules:** each module DLL/so has its own runtime copy. To
+  keep pointers crossing library boundaries valid without cross-heap tracing,
+  main and module runtimes disable automatic GC in DLL mode (`rt_gc_disable`);
+  embedded (`run`/`compile`) builds keep the normal collector enabled.
+
+All Lu strings, tables, arrays/hashes, closures, environments, buffers, and
+thread/mutex/channel objects are GC-managed. Temp buffers inside `io`/`os`
+helpers and the FFI call dispatcher use short-lived libc `malloc`/`free` and
+are not GC objects. Channel queues and thread arguments/results are stored in
+GC-scanned objects.
 
 ### GC limitations
 
 - Conservative scanning can retain unreachable objects if a stale word looks
   like a valid object pointer.
-- Single-threaded only; no finalizers; no weak references.
+- No finalizers or weak references; thread/mutex/channel OS resources are
+  released by the OS at process exit (mutexes/channels are not destroyed on
+  collection, and detached thread handles are closed on detach).
+- Automatic collection is paused while worker threads are active and disabled
+  entirely in DLL module mode (documented trade-off for ABI simplicity).
 - File handles are tagged GC values but their `FILE*` is not closed
   automatically on collection. Handles are stored in GC cells and `io.close` /
   `ffi.close` clear the cell in place, so closed handles are invalidated
@@ -144,7 +192,7 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 - Flags: `-O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11
   -fno-ident -s` (fallback `-O2 -fwrapv`).
 - See `docs/OPTIMIZATIONS.md` for the full catalog of compiler, runtime,
-  compact-table, GC, safety and plugin optimizations (114 numbered techniques).
+  compact-table, GC, safety, modules, threads and plugin optimizations (125 numbered techniques).
 - The Lu-specific GCC plugin lives in `plugin/` (`lu_opt_plugin.cc`):
   it registers the `lu_optimize` attribute emitted on Lu-generated functions
   and `main` when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after

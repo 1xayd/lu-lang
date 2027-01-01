@@ -1,0 +1,124 @@
+﻿-- multiple return values
+local function two() return "a", "b" end
+local function one() return 1 end
+local function forward() return two() end
+local function withvar(...) return ... end
+local function count(...) return select("#", ...) end
+local function tail(...) return 0, ... end
+local function opt(flag)
+  if flag then return 1, 2 end
+  return 9
+end
+local function rec(n)
+  if n <= 0 then return 0, 0 end
+  local a, b = rec(n - 1)
+  return b, a + n
+end
+print(two())
+print(one())
+print(forward())
+local a, b, c = forward()
+print(a, b, c)
+print(withvar(1, 2, 3))
+print(count(1, 2, 3, nil))
+print(tail("x", "y"))
+local p, q, r = opt(true)
+print(p, q, r)
+local p2, q2 = opt(false)
+print(p2, q2)
+local t = { 10, 20, 30 }
+print(table.unpack(t))
+local function unpacker(tt) return table.unpack(tt, 2) end
+print(unpacker(t))
+local packed = table.pack("p", "q")
+print(packed.n, packed[1], packed[2])
+print(select(2, "a", "b", "c"))
+print(select("#", "a", "b", "c"))
+local function apply(fn, ...) return fn(...) end
+local function add3(x, y, z) return x + y + (z or 0) end
+print(apply(add3, 1, 2, 3))
+print(rec(5))
+local arr = { 1, two() }
+print(#arr, arr[1], arr[2], arr[3])
+print(string.format("%s-%s", two()))
+local obj = { f = function(self, x) return x, x * 2 end }
+print(obj:f(5))
+local dyn = obj.f
+local m1, m2 = dyn(obj, 7)
+print(m1, m2)
+-- multi with closures and loop
+local fns = {}
+for i = 1, 3 do
+  fns[i] = function() return i, i * i end
+end
+for i = 1, 3 do
+  local u, w = fns[i]()
+  print(u, w)
+end
+-- structs behave like tables with prototype methods
+struct Vec { x = 0, y = 0 }
+function Vec:sum() return self.x + self.y end
+function Vec:parts() return self.x, self.y end
+function Vec:move(dx, dy)
+  self.x = self.x + dx
+  self.y = self.y + dy
+  return self
+end
+function Vec:scale(k)
+  self.x = self.x * k
+  self.y = self.y * k
+  return self
+end
+local v = Vec.new(3, 4)
+print(v.x, v.y, v:sum(), v:parts())
+local x, y = v:parts()
+print(x, y)
+v:move(1, 2):scale(2)
+print(v.x, v.y, v:sum())
+local v2 = Vec.new()
+print(v2.x, v2.y)
+local names = {}
+for k, val in pairs(v) do table.insert(names, k) end
+table.sort(names)
+print(table.concat(names, ","))
+print(rawget(v, "x"), rawget(v, "nope"), rawget(v, "sum"))
+rawset(v, "z", 99)
+print(v.z, v:sum())
+print(v == v, v == Vec.new(1, 1), v:sum() == 7)
+local origin = { x = 0, y = 0 }
+struct Rect { origin = origin, w = 1, h = 1 }
+function Rect:area() return self.w * self.h end
+local rr = Rect.new(nil, 5, 6)
+print(rr.origin.x, rr.w, rr.h, rr:area())
+-- EXPECT: a	b
+-- EXPECT: 1.000000
+-- EXPECT: a	b
+-- EXPECT: a	b	nil
+-- EXPECT: 1.000000	2.000000	3.000000
+-- EXPECT: 3.000000
+-- EXPECT: 0.000000	x	y
+-- EXPECT: 1.000000	2.000000	nil
+-- EXPECT: 9.000000	nil
+-- EXPECT: 10.000000	20.000000	30.000000
+-- EXPECT: 20.000000	30.000000
+-- EXPECT: 2.000000	p	q
+-- EXPECT: b	c
+-- EXPECT: 3.000000
+-- EXPECT: 6.000000
+-- EXPECT: 6.000000	9.000000
+-- EXPECT: 3.000000	1.000000	a	b
+-- EXPECT: a-b
+-- EXPECT: 5.000000	10.000000
+-- EXPECT: 7.000000	14.000000
+-- EXPECT: 1.000000	1.000000
+-- EXPECT: 2.000000	4.000000
+-- EXPECT: 3.000000	9.000000
+-- EXPECT: 3.000000	4.000000	7.000000	3.000000	4.000000
+-- EXPECT: 3.000000	4.000000
+-- EXPECT: 8.000000	12.000000	20.000000
+-- EXPECT: 0.000000	0.000000
+-- EXPECT: x,y
+-- EXPECT: 8.000000	nil	nil
+-- EXPECT: 99.000000	20.000000
+-- EXPECT: true	false	false
+-- EXPECT: 0.000000	5.000000	6.000000	30.000000

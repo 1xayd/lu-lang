@@ -14,6 +14,18 @@
     and per-iteration loop captures.
   - `20_loops_tables.lu` covers numeric-for safety, table bounds/positions,
     delete/clear behavior, C9 evaluation order, newline syntax and GC stress.
+  - `21_multi_struct.lu` covers multiple return values, varargs, select,
+    table.unpack/pack, closures/recursion with multi-returns, and structs
+    (defaults, methods, prototypes, mutation, pairs, rawget/rawset).
+  - `22_builtins_stdlib.lu` covers builtin vec2/vec3/vec4/mat4, byte buffers,
+    extended string/table/math/io APIs, raw access and the gc API.
+  - `23_threads.lu` covers thread spawn/join/detach, multi-return joins,
+    mutexes, thread.with, channels, GC allocation stress and thread ids.
+  - `24_ffi.lu` covers generic ffi.call signatures, call_i/call_d, allocated
+    memory, pointer arithmetic and typed ffi read/write.
+- `modules_test.go` covers project folders with `require`, embedded module
+  runs, per-module shared-library builds (`.dll`/`.so`), missing/circular
+  module errors, `-debug` stack traces, `-trace`, and the interactive debugger.
 - `regression_test.go`, `lexer/lexer_test.go`, `ir/codec_test.go` add
   compile-error, runtime-error, malformed-source, bytecode-codec, CLI and
   safety/RCE-hardening regression tests.

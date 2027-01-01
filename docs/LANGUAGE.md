@@ -14,7 +14,10 @@ and there is no metatable system.
 | boolean | `bool` | `true`, `false` |
 | string | `Str*` | immutable byte string; `#s`, `s[i]` (1-based) |
 | table | `Tbl*` | array part (`1..n`) + hash part; mixed keys allowed |
-| function | `Clo*` | closures with mutable upvalues and recursion |
+| function | `Clo*` | closures with mutable upvalues, recursion, varargs, multiple returns |
+| struct | `Tbl*` | Lua-table-like instance with hidden prototype (see Structs) |
+| buffer | `Buf*` | GC-managed byte buffer with typed accessors |
+| thread/mutex/channel | runtime objects | OS threads with mutexes and channels |
 | nil | tagged `Val` | absence of value; falsy along with `false` |
 | dynamic | `Val` | used for table elements, `Any`-typed locals, FFI handles, etc. |
 
@@ -63,7 +66,7 @@ Precedence (low to high): `or`, `and`, comparisons, `|`, `~`, `&`, `<< >>`,
 | `..` | string concatenation (numbers/booleans/nil convert to strings) |
 | `and or` | short-circuit, return operand values (Lua semantics) |
 | `not` | boolean negation of truthiness |
-| `#` | string length or table array length |
+| `#` | string length, table array length, or buffer byte length |
 | unary `-` | numeric negation |
 | unary `~` | bitwise NOT |
 | `+= -= *= /= //= %= ^= ..=` | compound assignment (`/=` and `^=` widen the target to float, `..=` to string) |
@@ -152,14 +155,118 @@ print(t:method(5))
 - Assignment/return without a value returns `nil` implicitly. If any path can
   fall through, the function's return type is widened to include `nil`
   (boxed `Val`) and the implicit return yields `nil`.
-- **Multiple return values are not implemented.** Only the first expression
-  in `return a, b` and `local a, b = f()` is used.
-- **Varargs:** `...` expands to the first extra argument (typed/boxed as
-  inferred); additional extra arguments are evaluated but ignored:
+- **Multiple return values** follow Lua rules:
   ```lua
-  local function f(a, ...) return a + ... end
-  print(f(10, 5)) -- 15.000000
+  local function minmax(a, b)
+      if a < b then return a, b end
+      return b, a
+  end
+  local lo, hi = minmax(7, 3)     -- 3, 7
+  print(minmax(9, 2))             -- expands both values
+  local t = {1, minmax(9, 2)}     -- {1, 2, 9}
+  local function forward(...) return ... end
+  print(forward("a", "b"))        -- a, b
+  print(select("#", 1, 2, 3))     -- 3
+  print(select(2, "a", "b", "c")) -- b, c
+  print(table.unpack({10, 20}))   -- 10, 20
   ```
+  - In a return list, assignment/local list, call argument list or table
+    constructor, only the **last** expression expands; other expressions yield
+    one value. Parentheses suppress expansion: `(f())` yields only the first
+    value.
+  - `return f()` and `return ...` propagate all values (up to 64 values per
+    call; exceeding that raises a clean runtime error). `local a, b = f()`
+    fills missing values with `nil`.
+  - `table.pack(...)` stores values in `1..n` plus the count field `n`;
+    `table.unpack(t[, i[, j]])` expands `t[i..j]`.
+  - Functions that use multiple returns use a dedicated `Ret` calling
+    convention; single-return functions keep the existing fast path.
+- **Varargs:** `...` is a list of extra arguments. In single-value positions
+  it yields the first extra argument (or `nil`); as the last expression in a
+  return/assignment/argument/table list it expands all extra values.
+  `select("#", ...)` returns the count and `select(n, ...)` returns the values
+  from index `n` (negative `n` counts from the end):
+  ```lua
+  local function f(a, ...) return a, select("#", ...), ... end
+  print(f(10, 5, 6)) -- 10, 2, 5, 6
+  ```
+
+### Structs
+
+```lua
+struct Point { x = 0, y = 0 }
+
+function Point:sum() return self.x + self.y end
+function Point:move(dx, dy)
+    self.x = self.x + dx
+    self.y = self.y + dy
+    return self
+end
+
+local p = Point.new(3, 4)   -- omitted fields use defaults (or nil without a default)
+print(p.x, p.y, p:sum())    -- 3, 4, 7
+p:move(1, 2)                -- mutation, method chaining
+```
+
+- A `struct` declaration desugars into a table constructor `Point` with a
+  `Point.new(...)` constructor. Instances are ordinary Lu tables with a hidden
+  prototype pointing at the struct table.
+- Fields are stored on the instance; reading a missing field falls back to the
+  prototype, so methods and shared constants defined on the struct are visible
+  on every instance. Writing a field always writes to the instance.
+- `pairs(instance)` iterates only the instance's own fields. `rawget(t, k)`
+  and `rawset(t, k, v)` bypass prototype lookup. Identity equality (`==`)
+  compares table identity.
+- Constructor parameters are positional in field declaration order. Field
+  defaults are evaluated at construction time when the corresponding argument
+  is `nil` (no default means the field is `nil`).
+- Struct names follow normal scoping (`local`/module file/global). Inside a
+  module, return the struct table explicitly if other modules need it.
+
+## Modules and `require`
+
+```lua
+-- project/main.lu
+local mathx = require("lib/mathx")     -- project/lib/mathx.lu
+print(mathx.add(2, 3))
+```
+
+- A project is a folder containing `main.lu` and any module `.lu` files.
+  `lucc run project`, `lucc compile project` and `lucc build project` all
+  accept the folder or a path to `main.lu`.
+- `require("name")` takes a string literal. Resolution order, relative to the
+  requiring file's directory and then the project root:
+  1. `name.lu` (or the exact `.lu` name),
+  2. dotted names as nested paths (`"a.b"` → `a/b.lu`),
+  3. `name/init.lu` for folder modules.
+- Each module is a chunk: its top-level code runs once on first `require`,
+  its return value is cached, and later `require` calls return the same value
+  (a module that returns `nil` caches `true`). Circular requires raise
+  `runtime error: circular require`.
+- Modules can `require` other modules with paths relative to themselves or the
+  project root; missing modules are compile-time errors when building/running.
+- `lucc run` and `lucc compile` embed all modules into one executable.
+  `lucc build` on a project with modules compiles each module into its own
+  shared library (`.dll`/`.so`/`.dylib`) plus the main executable; `require`
+  then loads and caches those libraries at runtime (they must sit next to the
+  executable or in the current working directory).
+
+## Debugging and line reporting
+
+- `lucc run -debug file.lu` / `lucc compile -debug file.lu` emit line
+  tracking. Runtime errors then print a `stack traceback:` with
+  `at function (file:line)` frames, and `debug.traceback()` /
+  `debug.getinfo(level)` work.
+- `lucc run -trace file.lu` prints `[trace] file:line` for each executed
+  statement line (implies debug info).
+- `lucc debug file.lu -break file:line` starts an interactive line debugger:
+  breakpoints pause execution before the statement on that line and accept
+  `c` (continue), `n`/`s` (step to the next line), `b` (backtrace), `q`
+  (quit). `debug` uses the current line-tracking runtime; modules embedded via
+  `run` share the same trace/breakpoint state, while separately built module
+  shared libraries keep their own runtime state.
+- Generated code carries line updates only when debug info is enabled; normal
+  builds keep their previous performance.
 
 ## Tables
 
@@ -214,17 +321,25 @@ d[string.lower("K")] = 1
 
 ## Known limitations
 
-- No multiple returns / multiple assignment from calls (see above).
-- No user-defined metatables or operator overloading.
-- No modules/`require`/`import`; a program is a single source file.
-- Standard library omissions: `table.unpack`, `select`, `string.gsub`,
-  pattern matching, `pcall`/`xpcall`, coroutines, `goto`.
+- No user-defined metatables or operator overloading beyond the struct
+  prototype mechanism.
+- `require` accepts string literal module names only (no dynamic path builder).
+- Standard library omissions: `string.gsub`/Lua patterns, JSON, `pcall`/`xpcall`,
+  coroutines, `goto`, and FFI callbacks.
+- At most 64 return values / expanded arguments per call; exceeding this raises
+  a clean runtime error.
 - Runtime type errors inside dynamic operations terminate the process with
-  `runtime error: ...`; there is no exception handling.
+  `runtime error: ...` (plus a stack traceback with `-debug`); there is no
+  exception handling.
 - Native compilation is host-only and requires a host C compiler
   (`gcc`, `cc`, or `clang`).
+- Threads share GC-managed objects: automatic GC is paused while worker threads
+  are active and resumes after joins; use mutexes/channels to synchronize shared
+  mutable data. Modules built as separate shared libraries run with automatic
+  GC disabled to keep cross-library pointers valid.
 - Memory safety is hardened for language operations (bounds/overflow checked
-  string/table/IO/FFI handles, checked size arithmetic, no NULL dereferences
-  on nil values), but unsafe host operations (`ffi.*`, `os.execute`,
-  `os.remove`, `os.rename`) intentionally expose native functionality and
-  must only be used with trusted input. See `GC_AND_RUNTIME.md`.
+  string/table/buffer/IO/FFI handles, checked size arithmetic, no NULL
+  dereferences on nil values), but unsafe host operations (`ffi.*`,
+  `os.execute`, `os.remove`, `os.rename`) intentionally expose native
+  functionality and must only be used with trusted input. See
+  `GC_AND_RUNTIME.md`.

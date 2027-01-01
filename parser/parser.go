@@ -10,9 +10,10 @@ import (
 )
 
 type Parser struct {
-	l    *lexer.Lexer
-	cur  lexer.Token
-	peek lexer.Token
+	l         *lexer.Lexer
+	cur       lexer.Token
+	peek      lexer.Token
+	structSeq int
 }
 
 func New(l *lexer.Lexer) *Parser {
@@ -90,6 +91,8 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 		return p.parseRepeat()
 	case lexer.KW_FOR:
 		return p.parseFor()
+	case lexer.KW_STRUCT:
+		return p.parseStructDecl()
 	case lexer.KW_RETURN:
 		return p.parseReturn()
 	case lexer.KW_BREAK:
@@ -183,9 +186,200 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 	}
 	switch x.(type) {
 	case *ast.CallExpr, *ast.MethodCallExpr:
-		return &ast.ExprStmt{X: x}, nil
+		return &ast.ExprStmt{Line: line, X: x}, nil
 	}
 	return nil, p.errf(p.cur, "expression is not a statement (only function calls are allowed)")
+}
+
+// parseStructDecl desugars:
+//
+//	struct Point { x = 0, y = 0 }
+//
+// into a Lua-table-like constructor table `Point` with a `.new` function whose
+// instances are plain tables with a hidden prototype pointing at `Point`
+// (so methods assigned to Point are visible on instances without appearing in
+// pairs()).
+func (p *Parser) parseStructDecl() (ast.Stmt, error) {
+	line := p.cur.Line
+	p.next() // struct
+	nameTok, err := p.expect(lexer.IDENT)
+	if err != nil {
+		return nil, err
+	}
+	type fieldDef struct {
+		name string
+		def  ast.Expr
+	}
+	var fields []fieldDef
+	addField := func(name string, def ast.Expr) error {
+		for _, f := range fields {
+			if f.name == name {
+				return fmt.Errorf("parse error at %d:%d: duplicate struct field %q", nameTok.Line, nameTok.Col, name)
+			}
+		}
+		fields = append(fields, fieldDef{name: name, def: def})
+		return nil
+	}
+	switch p.cur.Type {
+	case lexer.LBRACE:
+		p.next()
+		p.skipSeps()
+		for p.cur.Type != lexer.RBRACE && p.cur.Type != lexer.EOF {
+			id, err := p.expect(lexer.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			var def ast.Expr
+			if p.cur.Type == lexer.ASSIGN {
+				p.next()
+				p.skipSeps()
+				def, err = p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := addField(id.Lit, def); err != nil {
+				return nil, err
+			}
+			if p.cur.Type == lexer.COMMA || p.cur.Type == lexer.SEMI {
+				p.next()
+				p.skipSeps()
+				continue
+			}
+			break
+		}
+		p.skipSeps()
+		if _, err := p.expect(lexer.RBRACE); err != nil {
+			return nil, err
+		}
+	case lexer.KW_DO:
+		p.next()
+		p.skipSeps()
+		for p.cur.Type != lexer.KW_END && p.cur.Type != lexer.EOF {
+			id, err := p.expect(lexer.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			var def ast.Expr
+			if p.cur.Type == lexer.ASSIGN {
+				p.next()
+				p.skipSeps()
+				def, err = p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := addField(id.Lit, def); err != nil {
+				return nil, err
+			}
+			p.skipSeps()
+			if p.cur.Type == lexer.COMMA || p.cur.Type == lexer.SEMI {
+				p.next()
+				p.skipSeps()
+			}
+		}
+		if _, err := p.expect(lexer.KW_END); err != nil {
+			return nil, err
+		}
+	case lexer.LPAREN:
+		p.next()
+		p.skipSeps()
+		for p.cur.Type != lexer.RPAREN && p.cur.Type != lexer.EOF {
+			id, err := p.expect(lexer.IDENT)
+			if err != nil {
+				return nil, err
+			}
+			var def ast.Expr
+			if p.cur.Type == lexer.ASSIGN {
+				p.next()
+				p.skipSeps()
+				def, err = p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := addField(id.Lit, def); err != nil {
+				return nil, err
+			}
+			if p.cur.Type == lexer.COMMA {
+				p.next()
+				p.skipSeps()
+				continue
+			}
+			break
+		}
+		p.skipSeps()
+		if _, err := p.expect(lexer.RPAREN); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, p.errf(p.cur, "expected '{', 'do' or '(' after struct name")
+	}
+
+	p.structSeq++
+	suffix := fmt.Sprintf("_%d_%d", line, p.structSeq)
+	ctorName := "_struct_ctor" + suffix
+	objName := "_struct_obj" + suffix
+	lineVar := func(name string) ast.Expr { return &ast.Var{Line: line, Name: name} }
+	var stmts []ast.Stmt
+	// local Point = {}
+	stmts = append(stmts, &ast.LocalStmt{
+		Line:   line,
+		Names:  []string{nameTok.Lit},
+		Values: []ast.Expr{&ast.TableLit{Line: line}},
+	})
+	// Point.new = function(a0, a1, ...) ... end
+	params := make([]string, len(fields))
+	locals := make([]string, len(fields))
+	var body []ast.Stmt
+	for i, f := range fields {
+		pn := fmt.Sprintf("_a%d%s", i, suffix)
+		ln := fmt.Sprintf("_f%d%s", i, suffix)
+		params[i] = pn
+		locals[i] = ln
+		// Copy the parameter into a local first: this keeps omitted arguments
+		// as nil (instead of failing the typed-parameter check) and applies
+		// the field default when the local is nil.
+		body = append(body, &ast.LocalStmt{Line: line, Names: []string{ln}, Values: []ast.Expr{lineVar(pn)}})
+		if f.def != nil {
+			cond := &ast.BinaryExpr{Line: line, Op: "==", Left: lineVar(ln), Right: &ast.NilLit{Line: line}}
+			assign := &ast.AssignStmt{Line: line, Targets: []ast.Expr{lineVar(ln)}, Values: []ast.Expr{f.def}, Ops: []string{""}}
+			body = append(body, &ast.IfStmt{
+				Line:    line,
+				Clauses: []ast.IfClause{{Line: line, Cond: cond, Body: []ast.Stmt{assign}}},
+			})
+		}
+	}
+	var tblFields []ast.TableField
+	for i, f := range fields {
+		tblFields = append(tblFields, ast.TableField{
+			Key:   &ast.StringLit{Line: line, Value: f.name},
+			Value: lineVar(locals[i]),
+		})
+	}
+	body = append(body, &ast.LocalStmt{
+		Line:   line,
+		Names:  []string{objName},
+		Values: []ast.Expr{&ast.TableLit{Line: line, Fields: tblFields}},
+	})
+	body = append(body, &ast.ExprStmt{
+		Line: line,
+		X: &ast.CallExpr{
+			Line:   line,
+			Callee: lineVar("__setproto"),
+			Args:   []ast.Expr{lineVar(objName), lineVar(nameTok.Lit)},
+		},
+	})
+	body = append(body, &ast.ReturnStmt{Line: line, Values: []ast.Expr{lineVar(objName)}})
+	ctor := &ast.FuncLit{Line: line, Params: params, Body: body}
+	stmts = append(stmts, &ast.AssignStmt{
+		Line:    line,
+		Targets: []ast.Expr{&ast.IndexExpr{X: lineVar(nameTok.Lit), Index: &ast.StringLit{Line: line, Value: "new"}}},
+		Values:  []ast.Expr{ctor},
+		Ops:     []string{""},
+	})
+	_ = ctorName
+	return &ast.GroupStmt{Stmts: stmts}, nil
 }
 
 func isAssignable(e ast.Expr) bool {
@@ -430,6 +624,7 @@ func (p *Parser) parseReturn() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseDo() (ast.Stmt, error) {
+	line := p.cur.Line
 	_, err := p.expect(lexer.KW_DO)
 	if err != nil {
 		return nil, err
@@ -443,10 +638,11 @@ func (p *Parser) parseDo() (ast.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ast.DoStmt{Body: body}, nil
+	return &ast.DoStmt{Line: line, Body: body}, nil
 }
 
 func (p *Parser) parseWhile() (ast.Stmt, error) {
+	line := p.cur.Line
 	_, err := p.expect(lexer.KW_WHILE)
 	if err != nil {
 		return nil, err
@@ -469,10 +665,11 @@ func (p *Parser) parseWhile() (ast.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ast.WhileStmt{Cond: cond, Body: body}, nil
+	return &ast.WhileStmt{Line: line, Cond: cond, Body: body}, nil
 }
 
 func (p *Parser) parseRepeat() (ast.Stmt, error) {
+	line := p.cur.Line
 	_, err := p.expect(lexer.KW_REPEAT)
 	if err != nil {
 		return nil, err
@@ -491,7 +688,7 @@ func (p *Parser) parseRepeat() (ast.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ast.RepeatStmt{Body: body, Cond: cond}, nil
+	return &ast.RepeatStmt{Line: line, Body: body, Cond: cond}, nil
 }
 
 func (p *Parser) parseFor() (ast.Stmt, error) {
@@ -601,6 +798,7 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseIf() (ast.Stmt, error) {
+	line := p.cur.Line
 	_, err := p.expect(lexer.KW_IF)
 	if err != nil {
 		return nil, err
@@ -622,9 +820,10 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 		return nil, err
 	}
 
-	clauses := []ast.IfClause{{Cond: cond, Body: body}}
+	clauses := []ast.IfClause{{Line: line, Cond: cond, Body: body}}
 
 	for p.cur.Type == lexer.KW_ELSEIF {
+		cl := p.cur.Line
 		p.next()
 		c2, err := p.parseExpr()
 		if err != nil {
@@ -640,11 +839,13 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		clauses = append(clauses, ast.IfClause{Cond: c2, Body: b2})
+		clauses = append(clauses, ast.IfClause{Line: cl, Cond: c2, Body: b2})
 	}
 
 	var elseBody []ast.Stmt
+	elseLine := line
 	if p.cur.Type == lexer.KW_ELSE {
+		elseLine = p.cur.Line
 		p.next()
 		p.skipSeps()
 		elseBody, err = p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
@@ -657,7 +858,8 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &ast.IfStmt{Clauses: clauses, Else: elseBody}, nil
+	_ = elseLine
+	return &ast.IfStmt{Line: line, Clauses: clauses, Else: elseBody}, nil
 }
 
 func (p *Parser) parseBlock(stop map[lexer.TokenType]bool) ([]ast.Stmt, error) {
@@ -1083,6 +1285,8 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 			return nil, err
 		}
 		return &ast.ParenExpr{Line: line, X: e}, nil
+	case lexer.ILLEGAL:
+		return nil, p.errf(p.cur, "unexpected token")
 	case lexer.LBRACE:
 		return p.parseTableLit()
 	default:

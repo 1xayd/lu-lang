@@ -254,3 +254,42 @@ that every item is a separate standalone compiler pass.
      current function passes `parent_env` directly instead of reloading the
      captured closure cell; calls to pure (env-free) functions skip closure
      loads entirely. Cuts `fib(40)` from 143 ms to ~124 ms.
+
+## Modules, multiple returns, threads and debugging (115-125)
+115. **Single-return fast path preserved** - the multi-value `Ret { n, v[64] }`
+     ABI is only used by functions whose return-shape analysis marks them
+     `Multi`; ordinary functions keep direct typed returns and the closed-call
+     optimizations above.
+116. **Static multi-return expansion** - `local a, b = f()` and `return f()`
+     resolve callee return counts/types at compile time; last-position
+     multi-returns are expanded at the call site and compile to direct `Ret`
+     reads instead of dynamic array packing.
+117. **Varargs as GC tables** - `...` extra arguments are packed into one GC
+     table per call (no linked argument lists); `select("#", ...)` and
+     `return ...` read it directly, and direct calls build the table inline.
+118. **Struct prototype lookup** - structs are plain tables with one hidden
+     `proto` pointer; method lookup walks the prototype chain only after own
+     entries miss, while writes/`pairs`/`rawget` stay on the instance.
+119. **Prelude injection only when used** - vector/matrix builtins are written
+     in Lu and parsed into the program only if `vec2`/`vec3`/`vec4`/`mat4` is
+     referenced, so other programs pay no compile-time or startup cost.
+120. **Typed byte-buffer accessors** - inline GC buffers with direct
+     little-endian reads/writes (`rt_buf_get_*`/`rt_buf_set_*`) and O(1)
+     `#buf`/`buf[i]` indexing, no per-access allocation.
+121. **Inline call dispatcher for FFI** - `ffi.call` switches on a bitmask of
+     argument kinds/arities to invoke exact C function pointer prototypes for
+     31 mixed integer/double layouts (plus 8-integer/6-double fast paths),
+     avoiding libffi and wrapper overhead.
+122. **Thread-aware lock elision** - single-threaded programs never touch the
+     GC allocation lock; once a worker is spawned, allocation paths take a
+     global lock and automatic collection pauses while workers are active.
+123. **Zero-cost debug metadata** - line ticks, frame push/pop and stack traces
+     are emitted only with `-debug`/`-trace`/`lucc debug`; release builds keep
+     the original tight loops.
+124. **Separate module shared libraries** - `lucc build <project>` compiles each
+     module once to a `.dll`/`.so` with a self-contained runtime and loads it
+     lazily through `LoadLibraryA`/`dlopen`; `run`/`compile` still embed all
+     modules into one optimized translation unit.
+125. **Compile-time module graph** - `require("literal")` resolution walks the
+     full AST of each file during project loading; dependency IDs are rewritten
+     to canonical root-relative IDs so runtime lookup is a single table hit.
