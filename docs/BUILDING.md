@@ -65,10 +65,16 @@ Flags may appear before or after the source file.
   directory. Keep the generated executable and libraries together.
 - `build` on a single file with no modules keeps writing portable `.lubc`
   bytecode.
-- `runbytecode` decodes `.lubc` and compiles for the host.
+- `runbytecode` decodes `.lubc` and compiles for the host; it accepts
+  `-debug`/`-trace` to compile the stored source with debug info/line tracing
+  (single-file bytecode does not persist debug metadata itself, so
+  `build <file.lu> -debug` only warns; semantic validation runs at bytecode
+  build time).
 - `debug` starts the line debugger at the supplied `file:line` breakpoints
   (interactive commands are read from stdin: `c` continue, `n`/`s` step,
-  `b` backtrace, `q` quit).
+  `b` backtrace, `q` quit). Breakpoint paths are normalized (full/relative,
+  `/` or `\`, entry base name, module IDs); line numbers must be plain digits,
+  and unresolved breakpoints print a warning.
 - Native compilation is **host-only**: `-target linux` on Windows returns an
   error because the driver invokes the host C compiler.
 - `lucc run` accepts exactly one positional argument; passing extra program

@@ -47,8 +47,21 @@ x = 20
 - Blocks (`do ... end`, `if`, loops) create lexical scopes.
 - Assignment to an undeclared name creates a global. Globals are statically
   typed when their type can be inferred, otherwise dynamic.
-- Reading an unknown global yields `nil`.
-- Declaring a duplicate local in the same block is a semantic error.
+- Reading an unknown global yields `nil`. Builtin namespace names (`math`,
+  `string`, `table`, `os`, `io`, `ffi`, `thread`, `gc`, `buffer`, `debug`,
+  `require`, etc.) are not reserved: a local or user global with the same name
+  shadows the builtin namespace for reads and calls.
+- Declaring a duplicate local in the same block is a semantic error. Compile
+  diagnostics from the resolver include the source file and line
+  (`<file>:<line>: type/semantic error: ...`), including the failing module in
+  project builds.
+- Keywords: `and break do else elseif end false for function goto if in local
+  nil not or repeat return then true until while` are reserved. `struct` is a
+  contextual declaration keyword: at statement start followed by an identifier
+  and `{`/`do`/`(`, it declares a struct; elsewhere it remains usable as an
+  identifier (e.g. `local struct = 1`, `function struct()`, parameters).
+  Keyword tokens are accepted as field/method names after `.`/`:` and as
+  table-constructor keys (`t.end`, `{ struct = 1 }`).
 
 ## Operators
 
@@ -237,6 +250,9 @@ p:move(1, 2)                -- mutation, method chaining
 - Constructor parameters are positional in field declaration order. Field
   defaults are evaluated at construction time when the corresponding argument
   is `nil` (no default means the field is `nil`).
+- Brace/paren struct field lists accept newline-separated fields without
+  commas or semicolons (separators are optional); `do ... end` keeps normal
+  statement separators. Duplicate field errors point at the duplicate field.
 - Struct names follow normal scoping (`local`/module file/global). Inside a
   module, return the struct table explicitly if other modules need it.
 
@@ -251,11 +267,15 @@ print(mathx.add(2, 3))
 - A project is a folder containing `main.lu` and any module `.lu` files.
   `lucc run project`, `lucc compile project` and `lucc build project` all
   accept the folder or a path to `main.lu`.
-- `require("name")` takes a string literal. Resolution order, relative to the
-  requiring file's directory and then the project root:
+- `require("name")` takes a string literal (parentheses around the literal,
+  e.g. `require(("name"))` or `(require)("name")`, are accepted). Within the
+  requiring file's directory, resolution tries:
   1. `name.lu` (or the exact `.lu` name),
   2. dotted names as nested paths (`"a.b"` → `a/b.lu`),
-  3. `name/init.lu` for folder modules.
+  3. `name/init.lu` for folder modules;
+  then repeats the same three steps in the project root. On case-insensitive
+  filesystems (Windows/macOS) module identity is case-insensitive, so
+  `require("X")` and `require("x")` resolve to and cache the same module.
 - Each module is a chunk: its top-level code runs once on first `require`,
   its return value is cached, and later `require` calls return the same value
   (a module that returns `nil` caches `true`). Circular requires raise
@@ -266,14 +286,19 @@ print(mathx.add(2, 3))
   `lucc build` on a project with modules compiles each module into its own
   shared library (`.dll`/`.so`/`.dylib`) plus the main executable; `require`
   then loads and caches those libraries at runtime (they must sit next to the
-  executable or in the current working directory).
+  executable or in the current working directory). Module library names that
+  sanitize to the same file (e.g. `a/b`, `a_b`, `a.b`, or case-only differences)
+  get a deterministic hash suffix so colliding modules remain distinct.
 
 ## Debugging and line reporting
 
 - `lucc run -debug file.lu` / `lucc compile -debug file.lu` emit line
   tracking. Runtime errors then print a `stack traceback:` with
   `at function (file:line)` frames, and `debug.traceback()` /
-  `debug.getinfo(level)` work.
+  `debug.getinfo(level)` work. Table/struct methods display qualified names
+  such as `M.f` / `Point.sum`, embedded module chunks display `module <id>`,
+  and debug frames are per-thread so worker threads can run `-debug`/`-trace`
+  builds safely.
 - `lucc run -trace file.lu` prints `[trace] file:line` for each executed
   statement line (implies debug info).
 - `lucc debug file.lu -break file:line` starts an interactive line debugger:

@@ -55,7 +55,9 @@ regression_test.go      bug-report, security/safety and CLI regression tests
   `{1, 2, x = 3, ["k"] = v}`, `#t`.
 - **Functions**: first-class closures with mutable upvalues, recursion,
   varargs, and multiple return values (`return a, b, c`, `local a, b = f()`,
-  `select`, `table.unpack`/`table.pack`, `{ last = f() }` and `return ...`).
+  `select`, `table.unpack`/`table.pack`, `{ 1, f() }` and `return ...`).
+  Only the last positional expression in a call/table constructor expands;
+  keyed table fields such as `{ last = f() }` take only the first value.
 - **Structs**: `struct Point { x = 0, y = 0 }` creates a table-like constructor
   (`Point.new(x, y)`) whose instances are ordinary tables with a hidden
   prototype pointing at `Point`; methods (`function Point:sum() ... end`),

@@ -61,7 +61,7 @@ end for `sub`.
 | `string.find(haystack, needle)` | 1-based plain substring index, `-1` if absent, `1` for empty needle |
 | `string.format(fmt, ...)` | safe C-style formatting: `%d %i %u %o %x %X %f %F %e %E %g %G %c %s %q %%` with flags `-+ #0` and bounded width/precision; integer conversions require integral values (`number has no integer representation` for fractional floats), `%c` requires `0..255` (`value out of range`), and invalid/unsupported conversions (including length modifiers) raise a runtime error. `%q` emits valid Lu literals: quoted strings with `\a \b \f \v \t \r \n \0` (or `\xHH` when needed) escapes, and bare `nil`/`true`/`false`/number forms for non-strings |
 | `string.split(s, sep)` / `s:split(sep)` | split `s` on literal `sep`; returns an array table (an empty `sep` splits into single bytes; trailing empty pieces are kept) |
-| `string.trim(s [, chars])` / `s:trim(...)` | trim leading/trailing whitespace, or any bytes in `chars`, from both ends |
+| `string.trim(s [, chars])` / `s:trim(...)` | trim leading/trailing whitespace when `chars` is omitted or `nil`; otherwise trim bytes in `chars` from both ends (an explicit empty `""` trims nothing) |
 | `string.starts_with(s, p)` / `ends_with(s, p)` / `contains(s, p)` | boolean prefix/suffix/substring tests (also as methods) |
 | `string.replace(s, old, new)` / `s:replace(...)` | replace all non-overlapping occurrences of literal `old` (empty `old` returns `s`) |
 | `string.pad_left(s, width [, pad])` / `pad_right` | pad to `width` bytes with the first byte of `pad` (default space) |
@@ -73,7 +73,7 @@ Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
 
 | Function / method | Result |
 |---|---|
-| `table.insert(t, v)` / `t:insert(v)` | append `v` at `#t + 1` |
+| `table.insert(t, v)` / `t:insert(v)` | append `v` at `#t + 1` (appending `nil` still extends the array length, like the positional form) |
 | `table.insert(t, pos, v)` | insert at `pos` (`1..#t+1`; runtime error out of bounds), shifting elements right |
 | `table.remove(t)` / `t:remove()` | remove and return last array element (`nil` if empty) |
 | `table.remove(t, pos)` | remove and return element at `pos` (`1..#t+1`; `#t+1` returns `nil`; out of bounds is a runtime error) |
@@ -82,7 +82,7 @@ Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
 | `table.sort(t [, comp])` | in-place heapsort of the array part; default numeric/string order, optional comparator function `comp(a, b)` returning truthy when `a` should come before `b` |
 | `table.unpack(t [, i [, j]])` | returns values `t[i..j]` as multiple return values (defaults `i=1`, `j=#t`, at most 64 values) |
 | `table.pack(...)` | returns a new array table of all arguments with field `n` set to the argument count |
-| `table.clone(t)` / `t:clone()` | shallow copy of own array/hash entries; the prototype is preserved |
+| `table.clone(t)` / `t:clone()` | shallow copy of own array/hash entries preserving array length, trailing/interior `nil` holes and compact bool arrays; the prototype is preserved |
 | `table.contains(t, v)` | boolean, true when any own array/hash value equals `v` |
 | `table.index_of(t, v)` | first 1-based array index whose value equals `v`, or `nil` |
 | `table.reverse(t)` | reverses the array part in place; returns `nil` |
@@ -93,7 +93,9 @@ Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
 
 `select(index, ...)` returns all arguments from `index` onward as multiple
 values (`select("#", ...)` returns the count; negative indices count from the
-end).
+end). Index `0` or a negative index outside the argument range raises
+`runtime error: select index out of range`; a positive index beyond the end
+returns zero values.
 
 ## `io`
 
@@ -130,7 +132,7 @@ without one. Use `print` for stdout.
 | `os.execute(cmd)` | runs shell command via C `system`, returns integer status |
 | `os.remove(path)` | boolean success |
 | `os.rename(old, new)` | boolean success |
-| `os.sleep(seconds)` | sleeps (float seconds allowed) |
+| `os.sleep(seconds)` | sleeps (float seconds allowed; non-finite values raise an error and huge finite values are safely clamped) |
 | `os.getcwd()` | current working directory string, or `nil` on failure (statically typed dynamic `Any`) |
 | `os.platform()` | `"windows"`, `"linux"`, `"macos"`, `"freebsd"`, or `"unix"` |
 | `os.args()` | new table with `argv[1..#]` (index 1 is `argv[0]`, the executable path). Arguments only reach the program when running the compiled executable directly; `lucc run` does not forward extra arguments |
@@ -149,7 +151,7 @@ runtime error.
 | Function | Notes |
 |---|---|
 | `buffer.new(size [, fill])` | new zeroed buffer (or filled with `fill & 0xff`) |
-| `buffer.from_string(s)` | copy string bytes into a new buffer |
+| `buffer.from_string(s)` | copy string bytes into a new buffer (`s` must be a string; static type error / runtime `expected string` otherwise) |
 | `buffer.to_string(buf [, off [, len]])` | copy a byte range into a string |
 | `buffer.len(buf)` | byte length |
 | `buffer.slice(buf [, off [, len]])` | new buffer copy of a range |
@@ -165,7 +167,11 @@ runtime error.
 These builtins are implemented by a small Lu prelude injected only into
 programs that mention them. Vectors are tables with fields `x`,`y`,`z`,`w` and
 numeric aliases `[1]..[4]`; matrices store 16 numbers in row-major order at
-indices `1..16`.
+indices `1..16`. Because Lu has no user metatables, the named fields and
+numeric aliases are independent copies initialized together: mutating `v.x`
+does not update `v[1]` (or vice versa), and all vector methods (`length`,
+`dot`, `unpack`, `tostring`, etc.) read the named fields. `vecN.from(v)` reads
+named fields with array-index fallback.
 
 - Vectors: `vecN.new(...)`, `zero()`, `one()`, `from(v)`, `add(a,b)`,
   `sub(a,b)`, `mul(a,b)`, `div(a,b)` (component-wise when `b` is a table,
@@ -178,7 +184,13 @@ indices `1..16`.
   `perspective(fov, aspect, near, far)`, `look_at(eye, target, up)`,
   `tostring(m)`.
 - Every namespace function also works as a method: `v:add(w)`, `v:dot(w)`,
-  `v:len()`, `m:transform_point(p)` (the receiver becomes the first argument).
+  `v:len()`, `v:sub(w)`, `m:transform_point(p)` (the receiver becomes the first
+  argument). Prototype methods take precedence over builtin method names, so
+  `v:len()` returns the Euclidean length (e.g. `vec3.new(1,2,3):len()` is
+  `sqrt(14)`), not table array length.
+- Rotation matrices use the standard right-handed column-vector convention
+  consistent with `transform_point`, `look_at` and `perspective`
+  (`rotate_x/y/z(angle)` rotate by the specified angle).
 
 ## `thread` — OS threads, mutexes, channels
 
@@ -187,18 +199,20 @@ indices `1..16`.
 | `thread.spawn(fn, ...)` | starts `fn` with the given arguments in a new OS thread; returns a thread handle |
 | `thread.join(t)` | waits for completion and returns all values returned by `fn` as multiple returns |
 | `thread.detach(t)`, `thread.is_done(t)` | detach (fire-and-forget) / poll completion |
-| `thread.yield()`, `thread.sleep(ms)`, `thread.id()`, `thread.count()` | scheduler hints, current thread id, active worker count |
-| `thread.mutex()` | create a mutex object |
-| `thread.lock(m)`, `thread.unlock(m)` | lock/unlock (non-reentrant; not tied to ownership) |
-| `thread.with(m, fn, ...)` | run `fn(...)` while holding `m`, unlock even on success, return its result |
-| `thread.channel()` | create an unbounded FIFO channel |
-| `thread.send(ch, v)`, `thread.recv(ch)`, `thread.try_recv(ch)` | enqueue, blocking dequeue (returns `nil` after close+drain), non-blocking dequeue (`nil` if empty) |
+| `thread.yield()`, `thread.sleep(ms)`, `thread.id()`, `thread.count()` | scheduler hints, current thread id, active worker count (non-finite sleeps rejected, huge finite values clamped) |
+| `thread.mutex()` | create a non-reentrant mutex object |
+| `thread.lock(m)`, `thread.unlock(m)` | lock/unlock; locking the same mutex again from the same thread raises `runtime error: ... mutex is not reentrant` |
+| `thread.with(m, fn, ...)` | run `fn(...)` while holding `m`, unlock even on success, return all values returned by `fn` |
+| `thread.channel()` | create an unbounded FIFO channel; optional capacity arguments are rejected (compile/runtime error) |
+| `thread.send(ch, v)`, `thread.recv(ch)`, `thread.try_recv(ch)` | enqueue, blocking dequeue (returns `nil` after close+drain), non-blocking dequeue (`nil` if empty); queued `nil` values are delivered in FIFO order and consumed slots are released for GC |
 | `thread.close(ch)`, `thread.is_closed(ch)` | close (wakes waiters) / query closed state |
 
-All runtime allocations are mutex-protected. Automatic GC collection is paused
-while any worker thread is active (`gc_active_threads > 0`) and resumes after
-all threads finish and are joined/detached; shared mutable tables still need
-user-level synchronization via mutexes/channels.
+All runtime allocations are mutex-protected (including module/DLL runtime
+copies when foreign threads call module functions). Automatic GC collection is
+paused while any worker thread is active (`gc_active_threads > 0`) and resumes
+after all threads finish and are joined/detached; shared mutable tables still
+need user-level synchronization via mutexes/channels. Debug line frames are
+per-thread, so `-debug`/`-trace` builds can run worker threads safely.
 
 ## `gc`
 

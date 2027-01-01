@@ -94,7 +94,12 @@ Implemented in the generated C runtime (`gc_*` functions):
 - `gc_collect` tracks reclaimed bytes and `gc_ncollections`.
 - **Thread safety:** allocation paths take a global allocation lock once the
   first worker is spawned (`gc_threads_started`); single-threaded programs keep
-  the lock-free fast path. While any worker is active (`gc_active_threads > 0`)
+  the lock-free fast path. Module/DLL runtimes enable an always-taken
+  allocation lock (`gc_lock_always`) because host-spawned worker threads may
+  call module functions even though the module's own runtime never sees
+  `thread.spawn`. Debug frame chains (`rt_dbg_top`/`rt_dbg_step`) are
+  thread-local so `-debug`/`-trace` builds are safe with threads. While any
+  worker is active (`gc_active_threads > 0`)
   automatic and manual collection is skipped, because conservative stack
   scanning of a running peer thread is not safe without stop-the-world. Once
   all workers finish/join the counter returns to zero and normal collection
@@ -131,7 +136,10 @@ GC-scanned objects.
   rebuilding per delete, so bulk deletion is O(n). `pairs` snapshots live hash
   entries at loop start, so deletion/reinsertion during traversal cannot skip
   or reorder surviving entries in the active traversal.
-  `table.remove`/`table.clear` drop/clear removed slots.
+  `table.remove`/`table.clear` drop/clear removed slots. Channel queues use a
+  dedicated ring buffer (`Val` array with head/count) that carries `nil`
+  values faithfully and clears consumed slots so received values become
+  collectible immediately; the buffer grows only to the peak pending count.
 - Language-level string/table/IO/FFI operations use checked size arithmetic and
   bounds checks; host-native escape hatches (`ffi.*`, `os.execute`, ...) remain
   intentionally unsafe for untrusted input. See `LANGUAGE.md` limitations.
