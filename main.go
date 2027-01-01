@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"lu/codegen"
@@ -45,7 +46,7 @@ Usage:
   lucc run <file.lu> [-target linux|windows]
   lucc compile <file.lu> [-target linux|windows] [-o output]
   lucc build <file.lu|folder> [-o output] [-debug]
-  lucc runbytecode <file.lubc> [-target linux|windows]
+  lucc runbytecode <file.lubc> [-target linux|windows] [-debug] [-trace]
   lucc debug <file.lu|folder> [-break file:line]...
 
 Notes:
@@ -62,6 +63,8 @@ Notes:
       Windows: <input-base>.exe
       Linux:   <input-base>.out
   - Default bytecode output: <input-base>.lubc
+  - Bytecode stores only source text; pass -debug/-trace to runbytecode when
+    running a .lubc to emit stack traces or line traces.
   - run/runbytecode execute via a temporary file and delete it afterwards.
 `)
 }
@@ -73,33 +76,78 @@ func hostTarget() string {
 	return "linux"
 }
 
-func defaultExeName(inputPath, target string) string {
-	base := filepath.Base(inputPath)
-	ext := filepath.Ext(base)
-	name := base[:len(base)-len(ext)]
-
+func exeExt(target string) string {
 	if target == "windows" {
-		return name + ".exe"
+		return ".exe"
 	}
-	return name + ".out"
+	return ".out"
+}
+
+// derivedBaseName returns the file or directory name of inputPath, resolving
+// "." and ".." to the real directory name first so dot inputs never produce
+// names like "..exe" or "._build". Roots and unresolvable names fall back to
+// "main".
+func derivedBaseName(inputPath string, stripExt bool) string {
+	abs, err := filepath.Abs(inputPath)
+	if err != nil {
+		abs = inputPath
+	}
+	base := filepath.Base(filepath.Clean(abs))
+	if stripExt {
+		ext := filepath.Ext(base)
+		base = base[:len(base)-len(ext)]
+	}
+	if base == "" || base == "." || base == ".." ||
+		base == string(filepath.Separator) || strings.ContainsAny(base, `/\:`) {
+		return "main"
+	}
+	return base
+}
+
+func defaultExeName(inputPath, target string) string {
+	return derivedBaseName(inputPath, true) + exeExt(target)
+}
+
+func defaultDirExeName(dirPath, target string) string {
+	return derivedBaseName(dirPath, false) + exeExt(target)
 }
 
 func defaultBCName(inputPath string) string {
-	base := filepath.Base(inputPath)
-	ext := filepath.Ext(base)
-	name := base[:len(base)-len(ext)]
-	return name + ".lubc"
+	return derivedBaseName(inputPath, true) + ".lubc"
+}
+
+// isBoolFlag reports whether the named flag in fs is a boolean flag (such
+// flags never consume the following positional argument).
+func isBoolFlag(fs *flag.FlagSet, name string) bool {
+	if fs == nil {
+		return false
+	}
+	f := fs.Lookup(name)
+	if f == nil {
+		return false
+	}
+	bf, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && bf.IsBoolFlag()
 }
 
 // reorderFlags makes flags accepted both before and after positional
 // arguments (Go's flag package stops at the first non-flag by default).
-func reorderFlags(args []string) []string {
+// Boolean flags are recognised via the flag set so they do not swallow the
+// following positional argument.
+func reorderFlags(fs *flag.FlagSet, args []string) []string {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if len(a) > 1 && a[0] == '-' {
 			flags = append(flags, a)
-			if !strings.Contains(a, "=") && i+1 < len(args) && (len(args[i+1]) == 0 || args[i+1][0] != '-') {
+			if strings.Contains(a, "=") || a == "--" {
+				continue
+			}
+			name := strings.TrimLeft(a, "-")
+			if isBoolFlag(fs, name) {
+				continue
+			}
+			if i+1 < len(args) && (len(args[i+1]) == 0 || args[i+1][0] != '-') {
 				flags = append(flags, args[i+1])
 				i++
 			}
@@ -121,7 +169,7 @@ func runCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: lucc run <file.lu|folder> [-target linux|windows] [-debug] [-trace]")
 		fs.PrintDefaults()
 	}
-	_ = fs.Parse(reorderFlags(args))
+	_ = fs.Parse(reorderFlags(fs, args))
 
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -174,7 +222,7 @@ func debugCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "debugger commands at a breakpoint: c(continue) n(next) s(step) b(backtrace) q(quit)")
 		fs.PrintDefaults()
 	}
-	_ = fs.Parse(reorderFlags(args))
+	_ = fs.Parse(reorderFlags(fs, args))
 	if fs.NArg() != 1 {
 		fs.Usage()
 		os.Exit(2)
@@ -194,11 +242,23 @@ func debugCmd(args []string) {
 			fatal(fmt.Errorf("invalid breakpoint %q (expected file:line)", b))
 		}
 		file := b[:i]
-		line := 0
-		if _, err := fmt.Sscanf(b[i+1:], "%d", &line); err != nil || line <= 0 {
+		lineStr := b[i+1:]
+		valid := lineStr != ""
+		for k := 0; k < len(lineStr) && valid; k++ {
+			if lineStr[k] < '0' || lineStr[k] > '9' {
+				valid = false
+			}
+		}
+		line, aerr := strconv.Atoi(lineStr)
+		if !valid || aerr != nil || line <= 0 {
 			fatal(fmt.Errorf("invalid breakpoint line in %q", b))
 		}
-		proj.Breakpoints = append(proj.Breakpoints, codegen.DebugBreakpoint{File: file, Line: line})
+		resolved, ok := proj.ResolveBreakpointFile(file)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "warning: breakpoint %q does not match any loaded source file; it will never trigger\n", b)
+			resolved = file
+		}
+		proj.Breakpoints = append(proj.Breakpoints, codegen.DebugBreakpoint{File: resolved, Line: line})
 	}
 	csrc, err := codegen.CompileProjectToC(proj)
 	if err != nil {
@@ -221,7 +281,7 @@ func compileCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu|folder> [-target linux|windows] [-o output] [-debug]")
 		fs.PrintDefaults()
 	}
-	_ = fs.Parse(reorderFlags(args))
+	_ = fs.Parse(reorderFlags(fs, args))
 
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -238,15 +298,11 @@ func compileCmd(args []string) {
 	}
 
 	if *out == "" {
-		*out = defaultExeName(srcPath, t)
-	}
-	if st, err := os.Stat(srcPath); err == nil && st.IsDir() {
-		base := filepath.Base(filepath.Clean(srcPath))
-		name := base + ".exe"
-		if t != "windows" {
-			name = base + ".out"
+		if st, err := os.Stat(srcPath); err == nil && st.IsDir() {
+			*out = defaultDirExeName(srcPath, t)
+		} else {
+			*out = defaultExeName(srcPath, t)
 		}
-		*out = name
 	}
 
 	proj, err := codegen.LoadProject(srcPath)
@@ -272,7 +328,7 @@ func buildCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu|folder> [-o output] [-debug]")
 		fs.PrintDefaults()
 	}
-	_ = fs.Parse(reorderFlags(args))
+	_ = fs.Parse(reorderFlags(fs, args))
 
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -295,22 +351,18 @@ func buildCmd(args []string) {
 	if len(proj.Modules) > 0 || isDir {
 		outDir := *out
 		if outDir == "" {
-			base := filepath.Base(filepath.Clean(srcPath))
-			if !isDir {
-				ext := filepath.Ext(base)
-				base = base[:len(base)-len(ext)]
-			}
-			outDir = base + "_build"
+			outDir = derivedBaseName(srcPath, !isDir) + "_build"
 		}
 		if err := os.MkdirAll(outDir, 0o755); err != nil {
 			fatal(err)
 		}
+		dllNames := codegen.ModuleDLLFileNames(proj.Modules, runtime.GOOS)
 		refs := make([]codegen.ModuleDLLRef, 0, len(proj.Modules))
-		for _, mod := range proj.Modules {
-			dllName := codegen.ModuleDLLName(mod.ID, runtime.GOOS)
+		for i, mod := range proj.Modules {
+			dllName := dllNames[i]
 			csrc, err := codegen.CompileModuleToC(mod, codegen.CompileOptions{Debug: proj.Debug})
 			if err != nil {
-				fatal(err)
+				fatal(fmt.Errorf("module %s: %w", mod.ID, err))
 			}
 			dllPath := filepath.Join(outDir, dllName)
 			if err := compileC(csrc, dllPath, true); err != nil {
@@ -347,6 +399,14 @@ func buildCmd(args []string) {
 	if *out == "" {
 		*out = defaultBCName(srcPath)
 	}
+	if *debug {
+		fmt.Fprintln(os.Stderr, "warning: bytecode does not store debug info; pass -debug to `lucc runbytecode` to emit tracebacks")
+	}
+	// Bytecode stores source text, so run the same semantic validation used by
+	// native builds now rather than deferring type errors to runbytecode.
+	if err := codegen.CheckProject(proj); err != nil {
+		fatal(err)
+	}
 
 	prog, err := compileToIR(srcPath)
 	if err != nil {
@@ -361,11 +421,13 @@ func buildCmd(args []string) {
 func runBytecodeCmd(args []string) {
 	fs := flag.NewFlagSet("runbytecode", flag.ExitOnError)
 	target := fs.String("target", "", "target: linux or windows (default: host)")
+	debug := fs.Bool("debug", false, "emit debug line information and runtime stack traces")
+	trace := fs.Bool("trace", false, "trace executed source lines")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc runbytecode <file.lubc> [-target linux|windows]")
+		fmt.Fprintln(os.Stderr, "usage: lucc runbytecode <file.lubc> [-target linux|windows] [-debug] [-trace]")
 		fs.PrintDefaults()
 	}
-	_ = fs.Parse(reorderFlags(args))
+	_ = fs.Parse(reorderFlags(fs, args))
 
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -386,7 +448,7 @@ func runBytecodeCmd(args []string) {
 		fatal(err)
 	}
 
-	if err := runProgram(prog, t); err != nil {
+	if err := runProgram(prog, t, *debug || *trace, *trace); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
 			os.Exit(exitCodeFromExitError(ee))
 		}
@@ -399,14 +461,18 @@ func runBytecodeCmd(args []string) {
 // buildNative lowers Lu to C and compiles it with the host C compiler
 // (gcc/clang/zig cc) at -O2. The generated C is single-assignment and
 // type-specialized, so the C optimizer produces tight native code.
-func buildNative(prog *ir.Program, target, outPath string) error {
+func buildNative(prog *ir.Program, target, outPath string, debug, trace bool) error {
 	if target == "" {
 		target = hostTarget()
 	}
 	if target != hostTarget() {
 		return fmt.Errorf("cross-target %q is not available on host %q (use a native compiler on the target platform)", target, hostTarget())
 	}
-	csrc, err := codegen.CompileToC(prog.Source)
+	parsed, err := codegen.ParseSource(prog.Source)
+	if err != nil {
+		return err
+	}
+	csrc, err := codegen.CompileASTToC(parsed, codegen.CompileOptions{Debug: debug, Trace: trace})
 	if err != nil {
 		return err
 	}
@@ -717,7 +783,7 @@ func luPluginFlags() ([]string, bool) {
 	return flags, explicit
 }
 
-func runProgram(prog *ir.Program, target string) error {
+func runProgram(prog *ir.Program, target string, debug, trace bool) error {
 	f, err := os.CreateTemp("", "lucc-run-*")
 	if err != nil {
 		return err
@@ -729,7 +795,7 @@ func runProgram(prog *ir.Program, target string) error {
 		path += ".exe"
 	}
 	defer os.Remove(path)
-	if err := buildNative(prog, target, path); err != nil {
+	if err := buildNative(prog, target, path, debug, trace); err != nil {
 		return err
 	}
 	cmd := exec.Command(path)

@@ -110,6 +110,65 @@ func (p *Parser) expect(t lexer.TokenType) (lexer.Token, error) {
 	return tok, nil
 }
 
+// isKeywordToken reports whether t is a reserved keyword token. The lexer
+// keeps "struct" as a keyword token, but the parser treats it as a contextual
+// keyword so existing programs using `struct` as a variable/parameter/field
+// name keep working; it only starts a declaration when followed by a name and
+// a body.
+func isKeywordToken(t lexer.TokenType) bool {
+	switch t {
+	case lexer.KW_LOCAL, lexer.KW_IF, lexer.KW_THEN, lexer.KW_ELSEIF, lexer.KW_ELSE,
+		lexer.KW_END, lexer.KW_TRUE, lexer.KW_FALSE, lexer.KW_NIL, lexer.KW_AND,
+		lexer.KW_OR, lexer.KW_NOT, lexer.KW_WHILE, lexer.KW_DO, lexer.KW_FUNCTION,
+		lexer.KW_RETURN, lexer.KW_BREAK, lexer.KW_CONTINUE, lexer.KW_FOR,
+		lexer.KW_IN, lexer.KW_REPEAT, lexer.KW_UNTIL, lexer.KW_STRUCT:
+		return true
+	}
+	return false
+}
+
+// expectIdentLike accepts an identifier, including the contextual keyword
+// `struct` (which is only a declaration keyword at statement start).
+func (p *Parser) expectIdentLike() (lexer.Token, error) {
+	tok := p.cur()
+	if tok.Type != lexer.IDENT && tok.Type != lexer.KW_STRUCT {
+		return lexer.Token{}, p.errf(tok, "expected IDENT")
+	}
+	p.next()
+	return tok, nil
+}
+
+// expectFieldName accepts identifiers and reserved keywords as field/method
+// names after `.`/`:` (e.g. t.struct, t.end), matching Lua's permissive field
+// access where keywords are unambiguous in that position.
+func (p *Parser) expectFieldName() (lexer.Token, error) {
+	tok := p.cur()
+	if tok.Type != lexer.IDENT && !isKeywordToken(tok.Type) {
+		return lexer.Token{}, p.errf(tok, "expected field name")
+	}
+	p.next()
+	return tok, nil
+}
+
+// structDeclAhead reports whether the current KW_STRUCT token starts a
+// `struct Name { ... }` / `struct Name do ... end` / `struct Name(...)`
+// declaration rather than an expression using a variable named `struct`.
+func (p *Parser) structDeclAhead() bool {
+	j := p.pos + 1
+	if j >= len(p.toks) || p.toks[j].Type != lexer.IDENT {
+		return false
+	}
+	j++
+	if j >= len(p.toks) {
+		return false
+	}
+	switch p.toks[j].Type {
+	case lexer.LBRACE, lexer.KW_DO, lexer.LPAREN:
+		return true
+	}
+	return false
+}
+
 // stmtBoundary reports whether t can legally follow a statement without an
 // explicit separator. Statements must be separated by a newline, a semicolon,
 // the end of a block, or EOF.
@@ -175,7 +234,10 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 	case lexer.KW_FOR:
 		return p.parseFor()
 	case lexer.KW_STRUCT:
-		return p.parseStructDecl()
+		if p.structDeclAhead() {
+			return p.parseStructDecl()
+		}
+		return p.parseExprStmt()
 	case lexer.KW_RETURN:
 		return p.parseReturn()
 	case lexer.KW_BREAK:
@@ -283,7 +345,7 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 	line := p.cur().Line
 	p.next() // struct
-	nameTok, err := p.expect(lexer.IDENT)
+	nameTok, err := p.expectIdentLike()
 	if err != nil {
 		return nil, err
 	}
@@ -292,13 +354,13 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		def  ast.Expr
 	}
 	var fields []fieldDef
-	addField := func(name string, def ast.Expr) error {
+	addField := func(tok lexer.Token, def ast.Expr) error {
 		for _, f := range fields {
-			if f.name == name {
-				return fmt.Errorf("parse error at %d:%d: duplicate struct field %q", nameTok.Line, nameTok.Col, name)
+			if f.name == tok.Lit {
+				return fmt.Errorf("parse error at %d:%d: duplicate struct field %q", tok.Line, tok.Col, tok.Lit)
 			}
 		}
-		fields = append(fields, fieldDef{name: name, def: def})
+		fields = append(fields, fieldDef{name: tok.Lit, def: def})
 		return nil
 	}
 	switch p.cur().Type {
@@ -309,7 +371,7 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 			p.next()
 		}
 		for p.cur().Type != lexer.RBRACE && p.cur().Type != lexer.EOF {
-			id, err := p.expect(lexer.IDENT)
+			id, err := p.expectIdentLike()
 			if err != nil {
 				p.nlSpace--
 				return nil, err
@@ -324,15 +386,15 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 					return nil, err
 				}
 			}
-			if err := addField(id.Lit, def); err != nil {
+			if err := addField(id, def); err != nil {
 				p.nlSpace--
 				return nil, err
 			}
+			// Commas/semicolons are optional separators in brace form:
+			// newlines (trivia inside braces) and even spaces separate fields.
 			if p.cur().Type == lexer.COMMA || p.cur().Type == lexer.SEMI {
 				p.next()
-				continue
 			}
-			break
 		}
 		if _, err := p.expect(lexer.RBRACE); err != nil {
 			p.nlSpace--
@@ -343,7 +405,7 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		p.next()
 		p.skipSeps()
 		for p.cur().Type != lexer.KW_END && p.cur().Type != lexer.EOF {
-			id, err := p.expect(lexer.IDENT)
+			id, err := p.expectIdentLike()
 			if err != nil {
 				return nil, err
 			}
@@ -356,7 +418,7 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 					return nil, err
 				}
 			}
-			if err := addField(id.Lit, def); err != nil {
+			if err := addField(id, def); err != nil {
 				return nil, err
 			}
 			t := p.cur()
@@ -378,7 +440,7 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		p.next()
 		p.nlSpace++
 		for p.cur().Type != lexer.RPAREN && p.cur().Type != lexer.EOF {
-			id, err := p.expect(lexer.IDENT)
+			id, err := p.expectIdentLike()
 			if err != nil {
 				p.nlSpace--
 				return nil, err
@@ -393,15 +455,13 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 					return nil, err
 				}
 			}
-			if err := addField(id.Lit, def); err != nil {
+			if err := addField(id, def); err != nil {
 				p.nlSpace--
 				return nil, err
 			}
-			if p.cur().Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA || p.cur().Type == lexer.SEMI {
 				p.next()
-				continue
 			}
-			break
 		}
 		if _, err := p.expect(lexer.RPAREN); err != nil {
 			p.nlSpace--
@@ -416,13 +476,16 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 	suffix := fmt.Sprintf("_%d_%d", line, p.structSeq)
 	ctorName := "_struct_ctor" + suffix
 	objName := "_struct_obj" + suffix
-	lineVar := func(name string) ast.Expr { return &ast.Var{Line: line, Name: name} }
+	// Synthetic desugaring nodes carry Line 0 so debug trace/breakpoints never
+	// fire for constructor internals; only the first statement (the real struct
+	// declaration) keeps the source line so the declaration ticks once.
+	lineVar := func(name string) ast.Expr { return &ast.Var{Line: 0, Name: name} }
 	var stmts []ast.Stmt
 	// local Point = {}
 	stmts = append(stmts, &ast.LocalStmt{
 		Line:   line,
 		Names:  []string{nameTok.Lit},
-		Values: []ast.Expr{&ast.TableLit{Line: line}},
+		Values: []ast.Expr{&ast.TableLit{Line: 0}},
 	})
 	// Point.new = function(a0, a1, ...) ... end
 	params := make([]string, len(fields))
@@ -436,41 +499,41 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		// Copy the parameter into a local first: this keeps omitted arguments
 		// as nil (instead of failing the typed-parameter check) and applies
 		// the field default when the local is nil.
-		body = append(body, &ast.LocalStmt{Line: line, Names: []string{ln}, Values: []ast.Expr{lineVar(pn)}})
+		body = append(body, &ast.LocalStmt{Line: 0, Names: []string{ln}, Values: []ast.Expr{lineVar(pn)}})
 		if f.def != nil {
-			cond := &ast.BinaryExpr{Line: line, Op: "==", Left: lineVar(ln), Right: &ast.NilLit{Line: line}}
-			assign := &ast.AssignStmt{Line: line, Targets: []ast.Expr{lineVar(ln)}, Values: []ast.Expr{f.def}, Ops: []string{""}}
+			cond := &ast.BinaryExpr{Line: 0, Op: "==", Left: lineVar(ln), Right: &ast.NilLit{Line: 0}}
+			assign := &ast.AssignStmt{Line: 0, Targets: []ast.Expr{lineVar(ln)}, Values: []ast.Expr{f.def}, Ops: []string{""}}
 			body = append(body, &ast.IfStmt{
-				Line:    line,
-				Clauses: []ast.IfClause{{Line: line, Cond: cond, Body: []ast.Stmt{assign}}},
+				Line:    0,
+				Clauses: []ast.IfClause{{Line: 0, Cond: cond, Body: []ast.Stmt{assign}}},
 			})
 		}
 	}
 	var tblFields []ast.TableField
 	for i, f := range fields {
 		tblFields = append(tblFields, ast.TableField{
-			Key:   &ast.StringLit{Line: line, Value: f.name},
+			Key:   &ast.StringLit{Line: 0, Value: f.name},
 			Value: lineVar(locals[i]),
 		})
 	}
 	body = append(body, &ast.LocalStmt{
-		Line:   line,
+		Line:   0,
 		Names:  []string{objName},
-		Values: []ast.Expr{&ast.TableLit{Line: line, Fields: tblFields}},
+		Values: []ast.Expr{&ast.TableLit{Line: 0, Fields: tblFields}},
 	})
 	body = append(body, &ast.ExprStmt{
-		Line: line,
+		Line: 0,
 		X: &ast.CallExpr{
-			Line:   line,
+			Line:   0,
 			Callee: lineVar("__setproto"),
 			Args:   []ast.Expr{lineVar(objName), lineVar(nameTok.Lit)},
 		},
 	})
-	body = append(body, &ast.ReturnStmt{Line: line, Values: []ast.Expr{lineVar(objName)}})
-	ctor := &ast.FuncLit{Line: line, Params: params, Body: body}
+	body = append(body, &ast.ReturnStmt{Line: 0, Values: []ast.Expr{lineVar(objName)}})
+	ctor := &ast.FuncLit{Line: 0, Params: params, Body: body}
 	stmts = append(stmts, &ast.AssignStmt{
-		Line:    line,
-		Targets: []ast.Expr{&ast.IndexExpr{X: lineVar(nameTok.Lit), Index: &ast.StringLit{Line: line, Value: "new"}}},
+		Line:    0,
+		Targets: []ast.Expr{&ast.IndexExpr{X: lineVar(nameTok.Lit), Index: &ast.StringLit{Line: 0, Value: "new"}}},
 		Values:  []ast.Expr{ctor},
 		Ops:     []string{""},
 	})
@@ -493,7 +556,7 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 	}
 	if p.cur().Type == lexer.KW_FUNCTION {
 		p.next()
-		nameTok, err := p.expect(lexer.IDENT)
+		nameTok, err := p.expectIdentLike()
 		if err != nil {
 			return nil, err
 		}
@@ -505,7 +568,7 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 	}
 	var names []string
 	for {
-		nameTok, err := p.expect(lexer.IDENT)
+		nameTok, err := p.expectIdentLike()
 		if err != nil {
 			return nil, err
 		}
@@ -543,7 +606,7 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 func (p *Parser) parseFuncDecl() (ast.Stmt, error) {
 	line := p.cur().Line
 	p.next() // function
-	nameTok, err := p.expect(lexer.IDENT)
+	nameTok, err := p.expectIdentLike()
 	if err != nil {
 		return nil, err
 	}
@@ -551,7 +614,7 @@ func (p *Parser) parseFuncDecl() (ast.Stmt, error) {
 	for p.cur().Type == lexer.DOT || p.cur().Type == lexer.COLON {
 		sep := p.cur().Type
 		p.next()
-		f, err := p.expect(lexer.IDENT)
+		f, err := p.expectFieldName()
 		if err != nil {
 			return nil, err
 		}
@@ -589,7 +652,7 @@ func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
 				p.next()
 				break
 			}
-			t, err := p.expect(lexer.IDENT)
+			t, err := p.expectIdentLike()
 			if err != nil {
 				p.nlSpace--
 				return nil, err
@@ -666,7 +729,7 @@ func (p *Parser) parseTableLit() (ast.Expr, error) {
 				p.nlSpace--
 				return nil, err
 			}
-		} else if p.cur().Type == lexer.IDENT && p.peek().Type == lexer.ASSIGN {
+		} else if (p.cur().Type == lexer.IDENT || isKeywordToken(p.cur().Type)) && p.peek().Type == lexer.ASSIGN {
 			idTok := p.cur()
 			p.next() // ident
 			p.next() // =
@@ -790,7 +853,7 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 	if _, err := p.expect(lexer.KW_FOR); err != nil {
 		return nil, err
 	}
-	nameTok, err := p.expect(lexer.IDENT)
+	nameTok, err := p.expectIdentLike()
 	if err != nil {
 		return nil, err
 	}
@@ -839,7 +902,7 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 	for p.cur().Type == lexer.COMMA {
 		p.next()
 		p.skipNL()
-		t, err := p.expect(lexer.IDENT)
+		t, err := p.expectIdentLike()
 		if err != nil {
 			return nil, err
 		}
@@ -1342,14 +1405,14 @@ func (p *Parser) parsePostfixTail(x ast.Expr) (ast.Expr, error) {
 			x = &ast.IndexExpr{X: x, Index: idx}
 		case cur.Type == lexer.DOT:
 			p.next()
-			idTok, err := p.expect(lexer.IDENT)
+			idTok, err := p.expectFieldName()
 			if err != nil {
 				return nil, err
 			}
 			x = &ast.IndexExpr{X: x, Index: &ast.StringLit{Line: idTok.Line, Value: idTok.Lit}}
 		case cur.Type == lexer.COLON:
 			p.next()
-			idTok, err := p.expect(lexer.IDENT)
+			idTok, err := p.expectFieldName()
 			if err != nil {
 				return nil, err
 			}
@@ -1398,6 +1461,11 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 	case lexer.IDENT:
 		p.next()
 		return &ast.Var{Line: tok.Line, Name: tok.Lit}, nil
+	case lexer.KW_STRUCT:
+		// Outside declaration position `struct` is an ordinary identifier
+		// (contextual keyword).
+		p.next()
+		return &ast.Var{Line: tok.Line, Name: "struct"}, nil
 	case lexer.ELLIPSIS:
 		p.next()
 		return &ast.Vararg{Line: tok.Line}, nil
