@@ -56,9 +56,14 @@ in a versioned `LUBC` blob; `runbytecode` recompiles it for the host target.
 Implemented in the generated C runtime (`gc_*` functions):
 
 - **Conservative mark-sweep**, non-moving.
-- Memory comes in 4 MB chunks (larger for single huge allocations).
+- Memory comes in 4 MB chunks (larger for single huge allocations). Chunk
+  allocations reserve extra alignment padding and compute `end` from the true
+  malloc range, so bump allocation cannot write past the allocation on hosts
+  where `malloc` returns blocks aligned below 16 bytes.
 - Every object has a 16-byte header: magic, size, state. User pointers are
-  16-byte aligned. Candidate pointer validation checks the header magic/state
+  16-byte aligned. Object sizes are capped below `UINT32_MAX` (larger requests
+  fail with `runtime error: allocation too large`) so the 32-bit header size
+  never truncates. Candidate pointer validation checks the header magic/state
   and payload alignment after locating the containing chunk; locating the chunk
   is a linear scan over the chunk list (O(number of chunks)), not O(1).
 - Allocation: bump pointer for fresh memory; segregated free lists for
@@ -118,9 +123,15 @@ GC-scanned objects.
 - File handles are tagged GC values but their `FILE*` is not closed
   automatically on collection. Handles are stored in GC cells and `io.close` /
   `ffi.close` clear the cell in place, so closed handles are invalidated
-  (`io.read` on a closed handle raises a clean error) and compare as `nil`.
-- Table hash deletion rebuilds the probe table so `pairs` never yields ghost
-  entries; `table.remove`/`table.clear` drop/clear removed slots.
+  (`io.read` on a closed handle raises a clean error) and behave as `nil`
+  everywhere: equality, truthiness (`if f`, `not f`, `and`/`or`), `type`,
+  `tostring`, table keys/indices. Aliases observe the same closed cell.
+- Table hash deletion marks an index-stable tombstone (reused by later
+  insertions and rebuilt/resized only on load or probe degradation) instead of
+  rebuilding per delete, so bulk deletion is O(n). `pairs` snapshots live hash
+  entries at loop start, so deletion/reinsertion during traversal cannot skip
+  or reorder surviving entries in the active traversal.
+  `table.remove`/`table.clear` drop/clear removed slots.
 - Language-level string/table/IO/FFI operations use checked size arithmetic and
   bounds checks; host-native escape hatches (`ffi.*`, `os.execute`, ...) remain
   intentionally unsafe for untrusted input. See `LANGUAGE.md` limitations.
@@ -170,8 +181,9 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 
 ### Runtime safety fast paths
 
-- `rt_tbl_set` rejects nil/NaN keys; hash deletion uses rebuild so `pairs`
-  never sees deleted keys.
+- `rt_tbl_set` rejects nil/NaN keys; hash deletion uses tombstones (skipped by
+  probe/lookup/`pairs` and reused on insert) so `pairs` never yields deleted
+  keys while surviving entries stay index-stable.
 - Ordering, arithmetic, call arguments, table constructors, assignment targets/
   RHS values and numeric-for bounds are snapshotted left-to-right so later
   side effects cannot change earlier operands.
@@ -198,9 +210,10 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
   and `main` when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after
   `loopinit` that sets unroll/vectorization hints on small innermost loops of
   marked functions. `lucc` auto-loads `plugin/lu_opt.so` (Unix) or
-  `plugin/lu_opt.dll` (MSYS2 Windows) or uses `LU_PLUGIN=`; extra plugin
-  arguments can be supplied with `LU_PLUGIN_ARGS` and `LU_NO_PLUGIN=1`
-  disables it.
+  `plugin/lu_opt.dll` (MSYS2 Windows) only from the directory next to the
+  executable, or uses explicit `LU_PLUGIN=`; it does not search the current
+  working directory. Extra plugin arguments can be supplied with
+  `LU_PLUGIN_ARGS` and `LU_NO_PLUGIN=1` disables it.
 - On Windows, MSYS2 UCRT64 GCC 16.2 with `mingw-w64-ucrt-x86_64-gcc-plugin`
   works (it ships `plugin/cc1.exe.a` with exported cc1 symbols); plain WinLibs
   GCC lacks that import library and is skipped automatically. See

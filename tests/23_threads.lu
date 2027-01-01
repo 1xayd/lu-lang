@@ -31,7 +31,7 @@ end
 print("counter", counter, "total", total)
 -- thread.with helper
 local guarded = 0
-local tw = thread.with(mu, function(v) guarded = guarded + v return guarded end, 5)
+local tw = thread.with(mu, function(v) guarded = guarded + v; return guarded end, 5)
 print("with", guarded, tw)
 -- channels
 local ch = thread.channel()

@@ -31,7 +31,7 @@ transcendental functions). `math.sqrt` etc. use libm.
 | `math.type(x)` | `"integer"`, `"float"`, or `nil` for non-numbers |
 | `math.ult(a, b)` | unsigned 64-bit comparison of integer arguments |
 | `math.sqrt(x)`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `exp`, `log` | float |
-| `math.min(...)`, `math.max(...)` | numeric winner; result type joins argument types (dynamic values compare with `rt_lt`) |
+| `math.min(...)`, `math.max(...)` | numeric winner; result type joins argument types; dynamic arguments must hold numbers (strings raise a runtime error) |
 | `math.pow(x, y)` | float |
 | `math.fmod(x, y)` | float |
 | `math.deg(x)`, `math.rad(x)` | float |
@@ -57,9 +57,9 @@ end for `sub`.
 | `string.rep(s, n)` | repeat string `n` times |
 | `string.reverse(s)` | reversed bytes |
 | `string.byte(s [, i])` | byte value at `i` (default 1), `-1` if out of range |
-| `string.char(n, ...)` | one-byte string per argument (each in `0..255`, runtime error otherwise), concatenated |
+| `string.char(n, ...)` | one-byte string per argument (each in `0..255`, runtime error otherwise; integral floats such as `65.0` accepted), concatenated |
 | `string.find(haystack, needle)` | 1-based plain substring index, `-1` if absent, `1` for empty needle |
-| `string.format(fmt, ...)` | safe C-style formatting: `%d %i %u %o %x %X %f %F %e %E %g %G %c %s %q %%` with flags `-+ #0` and bounded width/precision; invalid or unsupported conversions (including length modifiers) raise a runtime error |
+| `string.format(fmt, ...)` | safe C-style formatting: `%d %i %u %o %x %X %f %F %e %E %g %G %c %s %q %%` with flags `-+ #0` and bounded width/precision; integer conversions require integral values (`number has no integer representation` for fractional floats), `%c` requires `0..255` (`value out of range`), and invalid/unsupported conversions (including length modifiers) raise a runtime error. `%q` emits valid Lu literals: quoted strings with `\a \b \f \v \t \r \n \0` (or `\xHH` when needed) escapes, and bare `nil`/`true`/`false`/number forms for non-strings |
 | `string.split(s, sep)` / `s:split(sep)` | split `s` on literal `sep`; returns an array table (an empty `sep` splits into single bytes; trailing empty pieces are kept) |
 | `string.trim(s [, chars])` / `s:trim(...)` | trim leading/trailing whitespace, or any bytes in `chars`, from both ends |
 | `string.starts_with(s, p)` / `ends_with(s, p)` / `contains(s, p)` | boolean prefix/suffix/substring tests (also as methods) |
@@ -131,7 +131,7 @@ without one. Use `print` for stdout.
 | `os.remove(path)` | boolean success |
 | `os.rename(old, new)` | boolean success |
 | `os.sleep(seconds)` | sleeps (float seconds allowed) |
-| `os.getcwd()` | current working directory string, or `nil` |
+| `os.getcwd()` | current working directory string, or `nil` on failure (statically typed dynamic `Any`) |
 | `os.platform()` | `"windows"`, `"linux"`, `"macos"`, `"freebsd"`, or `"unix"` |
 | `os.args()` | new table with `argv[1..#]` (index 1 is `argv[0]`, the executable path). Arguments only reach the program when running the compiled executable directly; `lucc run` does not forward extra arguments |
 | `os.timestamp()` | Unix epoch time in milliseconds (integer) |

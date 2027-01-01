@@ -207,7 +207,9 @@ that every item is a separate standalone compiler pass.
 97. **Tunable plugin arguments** — `unroll`, `max_nodes`, `vectorize` and
     `verbose` via `-fplugin-arg-lu_opt-...` / `LU_PLUGIN_ARGS`.
 98. **Plugin auto-discovery** — `lucc` searches `plugin/lu_opt.so` / `.dll`
-    next to the executable or in the current directory.
+    only next to the executable (or uses explicit `LU_PLUGIN=`); the current
+    working directory is never searched, preventing native-code injection from
+    untrusted checkouts.
 99. **Plugin-capable compiler preference** — on Windows, `lucc` prefers an
     installed plugin-capable MSYS2 UCRT64/MINGW64 GCC when the plugin is present.
 100. **`cc1.exe.a` capability probe** — skips the plugin on WinLibs GCC builds
@@ -231,16 +233,24 @@ that every item is a separate standalone compiler pass.
 106. **Checked float-to-int casts** — `rt_floor_i`/`rt_ceil_i`/`rt_round_i`
      raise clean runtime errors for NaN/inf/out-of-range results.
 107. **Handle cells with invalidation** — file and FFI library handles are
-     stored in GC cells cleared in place on close; closed handles compare as
-     `nil` and reject later use cleanly.
-108. **Hash deletion rebuild** — assigning `nil` to a hash key removes it and
-     rebuilds the open-addressing probe table (no ghost keys in `pairs`).
+     stored in GC cells cleared in place on close; closed handles behave as
+     `nil` everywhere (comparison, truthiness, `type`/`tostring`, table keys,
+     indexing) and reject later use cleanly.
+108. **Index-stable tombstone deletion** — assigning `nil` to a hash key marks
+     a tombstone (reused on insertion) instead of rebuilding the whole probe
+     table; rebuild/grow happens only when load or probe degradation requires
+     it, making bulk deletion O(n). `pairs` iterates a snapshot of live hash
+     slots captured at loop start, so deletions/insertions during traversal
+     cannot skip or reorder entries in the active loop.
 109. **Compact-aware positional table mutations** — `table.remove(t, pos)` and
      `table.insert(t, pos, v)` shift through compact-aware array accessors with
      exact bounds checks; `table.clear` releases array/hash storage.
 110. **Bounded string builder for `string.format`** — formatting appends into a
      64 MB-capped growable buffer with bounded width/precision and manual
-     `%s`/`%q` byte handling (no format-string injection).
+     `%s`/`%q` byte handling (no format-string injection). `%q` emits
+     Lu-parseable quoted strings (short escapes or `\xHH`) and bare literal
+     forms for `nil`/booleans/numbers; integer conversions and `%c` reject
+     fractional/out-of-range values.
 111. **Iterative heapsort for `table.sort`** — O(n log n) worst-case in-place
      array sort (no recursion stack) with default numeric/string order or a Lu
      comparator closure.
@@ -250,10 +260,13 @@ that every item is a separate standalone compiler pass.
 113. **Immutable snapshot elision** — literal constants, interned string
      slots and single-assignment temporaries skip redundant copy temporaries
      while mutable variables/operands are still snapshotted for eval order.
-114. **Self-recursion environment reuse** — a direct recursive call to the
-     current function passes `parent_env` directly instead of reloading the
-     captured closure cell; calls to pure (env-free) functions skip closure
-     loads entirely. Cuts `fib(40)` from 143 ms to ~124 ms.
+114. **Self-recursion environment reuse** — a direct recursive call reuses
+     `parent_env` only when the callee is the function's own declaration
+     binding and that binding was never reassigned; any other closure of the
+     same function literal (parameter/alias with a different captured
+     environment) loads its actual closure and uses the callee's `env`. Calls
+     to pure (env-free) functions skip closure loads entirely. Cuts `fib(40)`
+     from 143 ms to ~124 ms.
 
 ## Modules, multiple returns, threads and debugging (115-125)
 115. **Single-return fast path preserved** - the multi-value `Ret { n, v[64] }`

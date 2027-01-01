@@ -23,13 +23,14 @@ Unix-like hosts.
    - leaves large loops alone to avoid code bloat.
 4. `lucc` automatically adds `-DLU_PLUGIN=1 -fplugin=<path>` when it finds
    `plugin/lu_opt.so` (Unix) or `plugin/lu_opt.dll` (Windows) next to the
-   executable or in the current directory, or when `LU_PLUGIN=/path/to/plugin`
-   is set. On Windows the auto-detected plugin is only used when the host GCC
-   provides `cc1.exe.a` (MSYS2 style); when the plugin is present, `lucc`
-   prefers an installed plugin-capable MSYS2 UCRT64/MINGW64 GCC over a PATH
-   GCC that cannot load plugins (e.g. plain WinLibs). Compilers without plugin
-   support fall back cleanly to compiling without the plugin.
-   `LU_NO_PLUGIN=1` disables plugin loading.
+   executable (`<exe-dir>/plugin/`), or when `LU_PLUGIN=/path/to/plugin`
+   is set. The current working directory is not searched, so an untrusted
+   directory cannot inject a plugin. On Windows the auto-detected plugin is
+   only used when the host GCC provides `cc1.exe.a` (MSYS2 style); when the
+   plugin is present, `lucc` prefers an installed plugin-capable MSYS2
+   UCRT64/MINGW64 GCC over a PATH GCC that cannot load plugins (e.g. plain
+   WinLibs). Compilers without plugin support fall back cleanly to compiling
+   without the plugin. `LU_NO_PLUGIN=1` disables plugin loading.
 
 Plugin arguments can be forwarded through `LU_PLUGIN_ARGS`:
 
@@ -55,7 +56,7 @@ Requires a GCC with plugin support (`gcc-plugin-dev` / `gcc-plugin-headers`):
 
 ```bash
 make -C plugin
-./lucc run examples/strings.lu       # auto-detects plugin/lu_opt.so
+./lucc run examples/strings.lu       # auto-detects <exe-dir>/plugin/lu_opt.so
 LU_PLUGIN="$PWD/plugin/lu_opt.so" ./lucc compile examples/tables.lu -o /tmp/t
 ```
 

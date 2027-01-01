@@ -125,7 +125,7 @@ typedef struct Val {
     union { int64_t i; double f; bool b; Str* s; Tbl* t; Clo* fn; void* p; } u;
 } Val;
 typedef struct Entry { Val key; Val val; } Entry;
-struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount; struct Tbl* proto; };
+struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount, hdel; struct Tbl* proto; };
 #define RT_MAX_RET 64
 typedef Val (*WrapFn)(void*, int, Val*);
 typedef struct Ret { int32_t n; Val v[RT_MAX_RET]; } Ret;
@@ -133,6 +133,7 @@ typedef Ret (*WrapFnRet)(void*, int, Val*);
 typedef Val (*LuHostRequireFn)(const char*, int64_t);
 struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
 enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
+#define T_DEAD 255 /* tombstone key tag in hash tables */
 typedef struct Buf { int64_t len; unsigned char data[]; } Buf;
 typedef struct RtMutex {
 #ifdef _WIN32
@@ -215,6 +216,10 @@ static void gc_add_root(void* addr, size_t size) {
 }
 static void gc_init(void* frame_addr) { gc_lock_init(); gc_stack_base = (unsigned char*)frame_addr; }
 static void* gc_alloc_raw(size_t data_size) {
+    if (data_size > (size_t)UINT32_MAX - 31) {
+        fprintf(stderr, "runtime error: allocation too large\n");
+        exit(1);
+    }
     if (gc_threads_started) gc_lock();
     size_t sz = (data_size + 15) & ~(size_t)15;
     if (!sz) sz = 16;
@@ -230,11 +235,14 @@ static void* gc_alloc_raw(size_t data_size) {
         if (!c) {
             size_t csz = GC_CHUNK;
             if (need + sizeof(GCChunk) + 64 > csz) csz = need + sizeof(GCChunk) + 64;
-            c = (GCChunk*)malloc(sizeof(GCChunk) + csz);
+            if (csz > SIZE_MAX - sizeof(GCChunk) - 32) gc_die();
+            size_t raw = sizeof(GCChunk) + csz + 16;
+            c = (GCChunk*)malloc(raw);
             if (!c) gc_die();
+            unsigned char* base = (unsigned char*)c;
             c->start = (unsigned char*)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15);
             c->bump = c->start;
-            c->end = c->start + csz;
+            c->end = base + raw;
             c->next = gc_chunks;
             gc_chunks = c;
         }
@@ -416,28 +424,37 @@ static Val rt_box_buf(Buf* x) { Val v = rt_nil(); v.tag = T_BUFFER; v.u.p = x; r
 static Val rt_box_thread(ThreadObj* x) { Val v = rt_nil(); v.tag = T_THREAD; v.u.p = x; return v; }
 static Val rt_box_mutex(RtMutex* x) { Val v = rt_nil(); v.tag = T_MUTEX; v.u.p = x; return v; }
 static Val rt_box_channel(ChannelObj* x) { Val v = rt_nil(); v.tag = T_CHANNEL; v.u.p = x; return v; }
+static bool rt_is_closed_handle(Val v) {
+    return (v.tag == T_FILE || v.tag == T_LIB) && (!v.u.p || !*(void**)v.u.p);
+}
 static Buf* rt_unbox_buf(Val v) { if (v.tag != T_BUFFER || !v.u.p) rt_die_msg("expected buffer"); return (Buf*)v.u.p; }
 static ThreadObj* rt_unbox_thread(Val v) { if (v.tag != T_THREAD || !v.u.p) rt_die_msg("expected thread"); return (ThreadObj*)v.u.p; }
 static RtMutex* rt_unbox_mutex(Val v) { if (v.tag != T_MUTEX || !v.u.p) rt_die_msg("expected mutex"); return (RtMutex*)v.u.p; }
 static ChannelObj* rt_unbox_channel(Val v) { if (v.tag != T_CHANNEL || !v.u.p) rt_die_msg("expected channel"); return (ChannelObj*)v.u.p; }
-static Str* rt_str_lit(const char* p, int64_t n) { if (n < 0 || (uint64_t)n > SIZE_MAX - sizeof(Str) - 1) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; if (n) memcpy(s->data, p, (size_t)n); s->data[n] = 0; return s; }
-static Str* rt_str_new(int64_t n) { if (n < 0 || (uint64_t)n > SIZE_MAX - sizeof(Str) - 1) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; s->data[n] = 0; return s; }
+static Str* rt_str_lit(const char* p, int64_t n) { if (n < 0 || (uint64_t)n > (uint64_t)UINT32_MAX - sizeof(Str) - 16) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; if (n) memcpy(s->data, p, (size_t)n); s->data[n] = 0; return s; }
+static Str* rt_str_new(int64_t n) { if (n < 0 || (uint64_t)n > (uint64_t)UINT32_MAX - sizeof(Str) - 16) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; s->data[n] = 0; return s; }
 static Clo* rt_clo_new_full(WrapFn f, WrapFnRet mfn, void* env) { Clo* c = (Clo*)gc_alloc(sizeof(Clo)); c->fn = f; c->mfn = mfn; c->env = env; return c; }
 static Clo* rt_clo_new(WrapFn f, void* env) { return rt_clo_new_full(f, NULL, env); }
 static void rt_link_closure(void* p, void* env) { (void)p; (void)env; }
 
+static int64_t rt_double_to_int_checked(double x, const char* what);
 static double rt_num_d(Val v) {
     if (v.tag == T_INT) return (double)v.u.i;
     if (v.tag == T_FLOAT) return v.u.f;
+    if (v.tag == T_STR) rt_die_msg("expected integer, expected number");
     rt_die_msg("expected number"); return 0;
 }
-static int64_t rt_unbox_i(Val v) { if (v.tag == T_INT) return v.u.i; rt_die_msg("expected integer"); return 0; }
+static int64_t rt_unbox_i(Val v) {
+    if (v.tag == T_INT) return v.u.i;
+    if (v.tag == T_FLOAT) return rt_double_to_int_checked(v.u.f, "number has no integer representation");
+    rt_die_msg("expected integer"); return 0;
+}
 static double rt_unbox_f(Val v) { if (v.tag == T_INT) return (double)v.u.i; if (v.tag == T_FLOAT) return v.u.f; rt_die_msg("expected number"); return 0; }
 static bool rt_unbox_b(Val v) { if (v.tag == T_BOOL) return v.u.b; rt_die_msg("expected boolean"); return false; }
 static Str* rt_unbox_s(Val v) { if (v.tag == T_STR && v.u.s) return v.u.s; rt_die_msg("expected string"); return 0; }
 static Tbl* rt_unbox_t(Val v) { if (v.tag == T_TABLE && v.u.t) return v.u.t; rt_die_msg("expected table"); return 0; }
 static Clo* rt_unbox_fn(Val v) { if (v.tag == T_FUNC && v.u.fn) return v.u.fn; rt_die_msg("expected function"); return 0; }
-static bool rt_truthy(Val v) { return !(v.tag == T_NIL || (v.tag == T_BOOL && !v.u.b)); }
+static bool rt_truthy(Val v) { if (rt_is_closed_handle(v)) return false; return !(v.tag == T_NIL || (v.tag == T_BOOL && !v.u.b)); }
 
 static Str* rt_tostr(Val v);
 static Str* rt_int_str(int64_t x) {
@@ -469,6 +486,7 @@ static Str* rt_float_str(double x) {
     return s;
 }
 static Str* rt_tostr(Val v) {
+    if (rt_is_closed_handle(v)) return rt_str_lit("nil", 3);
     switch (v.tag) {
     case T_NIL: return rt_str_lit("nil", 3);
     case T_INT: return rt_int_str(v.u.i);
@@ -492,6 +510,7 @@ static void rt_print_nl(void) { fputc('\n', stdout); }
 static void rt_error(Val msg) { Str* s = rt_tostr(msg); fprintf(stderr, "runtime error: "); fwrite(s->data, 1, (size_t)s->len, stderr); fputc('\n', stderr); rt_dbg_print_stack(); exit(1); }
 static Val rt_type(Val v) {
     const char* n = "nil"; int64_t l = 3;
+    if (rt_is_closed_handle(v)) v = rt_nil();
     switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; default: break; }
     Str* s = rt_str_new(l); memcpy(s->data, n, (size_t)l); return rt_box_str(s);
 }
@@ -670,29 +689,54 @@ static uint64_t rt_key_hash(Val k) {
     }
 }
 static Tbl* rt_tbl_new(void) { Tbl* t = (Tbl*)gc_calloc(1, sizeof(Tbl)); return t; }
+/* Snapshot live hash slots at pairs-loop start so deletions/reinserts during
+   traversal cannot skip or reorder entries in the active traversal. */
+static Tbl* rt_tbl_hash_snapshot(Tbl* t) {
+    Tbl* s = rt_tbl_new();
+    if (!t || !t->hcap || t->hcount <= 0) return s;
+    s->hash = (Entry*)gc_calloc((size_t)t->hcap, sizeof(Entry));
+    s->hcap = t->hcap;
+    for (int64_t i = 0; i < t->hcap; i++) {
+        Entry e = t->hash[i];
+        if (e.key.tag == T_NIL || e.key.tag == T_DEAD || e.val.tag == T_NIL) continue;
+        s->hash[i] = e;
+        s->hcount++;
+    }
+    return s;
+}
 static void rt_tbl_grow_hash(Tbl* t) {
     int64_t nc = t->hcap ? t->hcap * 2 : 16;
+    while (nc < 16 || (t->hcount + 1) * 4 > nc * 3) nc *= 2;
     Entry* ne = (Entry*)gc_calloc((size_t)nc, sizeof(Entry));
     for (int64_t i=0;i<t->hcap;i++) {
-        if (t->hash[i].key.tag == T_NIL) continue;
+        if (t->hash[i].key.tag == T_NIL || t->hash[i].key.tag == T_DEAD) continue;
         uint64_t h = rt_key_hash(t->hash[i].key); int64_t idx = (int64_t)(h & (uint64_t)(nc-1));
         while (ne[idx].key.tag != T_NIL) idx = (idx + 1) & (nc - 1);
         ne[idx] = t->hash[i];
     }
-    t->hash = ne; t->hcap = nc;
+    t->hash = ne; t->hcap = nc; t->hdel = 0;
 }
 static void rt_tbl_rebuild_hash(Tbl* t) {
-    if (!t->hcap || t->hcount == 0) return;
+    if (!t->hcap || t->hcount <= 0) {
+        if (t->hcap && t->hcount <= 0) { t->hash = NULL; t->hcap = 0; t->hdel = 0; }
+        return;
+    }
     Entry* ne = (Entry*)gc_calloc((size_t)t->hcap, sizeof(Entry));
     for (int64_t i=0;i<t->hcap;i++) {
         Entry e = t->hash[i];
-        if (e.key.tag == T_NIL) continue;
+        if (e.key.tag == T_NIL || e.key.tag == T_DEAD) continue;
         uint64_t h = rt_key_hash(e.key);
         int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
         while (ne[idx].key.tag != T_NIL) idx = (idx + 1) & (t->hcap - 1);
         ne[idx] = e;
     }
-    t->hash = ne;
+    t->hash = ne; t->hdel = 0;
+}
+static void rt_tbl_maybe_grow_hash(Tbl* t) {
+    if (!t->hcap) { rt_tbl_grow_hash(t); return; }
+    if ((t->hcount + t->hdel + 1) * 4 <= t->hcap * 3) return;
+    if (t->hdel > 0 && (t->hcount + 1) * 4 <= t->hcap * 3) { rt_tbl_rebuild_hash(t); return; }
+    rt_tbl_grow_hash(t);
 }
 static void rt_tbl_hash_delete(Tbl* t, Val k) {
     if (!t->hcap || t->hcount <= 0) return;
@@ -701,11 +745,12 @@ static void rt_tbl_hash_delete(Tbl* t, Val k) {
     for (int64_t c = 0; c < t->hcap; c++) {
         Entry* e = &t->hash[idx];
         if (e->key.tag == T_NIL) return;
-        if (rt_key_eq(e->key, k)) {
-            e->key.tag = T_NIL;
+        if (e->key.tag != T_DEAD && rt_key_eq(e->key, k)) {
+            e->key.tag = T_DEAD;
             e->val = rt_nil();
             t->hcount--;
-            if (t->hcount > 0) rt_tbl_rebuild_hash(t);
+            t->hdel++;
+            if (t->hcount <= 0) { t->hash = NULL; t->hcap = 0; t->hdel = 0; }
             return;
         }
         idx = (idx + 1) & mask;
@@ -801,14 +846,17 @@ static inline __attribute__((always_inline)) void rt_tbl_set_i(Tbl* t, int64_t k
             return;
         }
     }
-    if (!t->hcap || (t->hcount + 1) * 4 > t->hcap * 3) rt_tbl_grow_hash(t);
+    rt_tbl_maybe_grow_hash(t);
     uint64_t h = (uint64_t)k * 11400714819323198485ull;
     int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
+    int64_t tomb = -1;
     while (t->hash[idx].key.tag != T_NIL) {
         Val ek = t->hash[idx].key;
-        if (ek.tag == T_INT && ek.u.i == k) { t->hash[idx].val = v; return; }
+        if (ek.tag == T_DEAD) { if (tomb < 0) tomb = idx; }
+        else if (ek.tag == T_INT && ek.u.i == k) { t->hash[idx].val = v; return; }
         idx = (idx + 1) & mask;
     }
+    if (tomb >= 0) { idx = tomb; t->hdel--; }
     t->hash[idx].key = rt_box_int(k);
     t->hash[idx].val = v;
     t->hcount++;
@@ -821,17 +869,21 @@ static inline __attribute__((always_inline)) void rt_tbl_set_b_i(Tbl* t, int64_t
     rt_tbl_set_i(t, k, rt_box_bool(b));
 }
 static void rt_tbl_set(Tbl* t, Val k, Val v) {
+    if (rt_is_closed_handle(k)) k = rt_nil();
     k = rt_norm_key(k);
     if (k.tag == T_NIL) rt_die_msg("table index is nil");
     if (k.tag == T_FLOAT && isnan(k.u.f)) rt_die_msg("table index is NaN");
     if (k.tag == T_INT) { rt_tbl_set_i(t, k.u.i, v); return; }
     if (v.tag == T_NIL) { rt_tbl_hash_delete(t, k); return; }
-    if (!t->hcap || (t->hcount + 1) * 4 > t->hcap * 3) rt_tbl_grow_hash(t);
+    rt_tbl_maybe_grow_hash(t);
     uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+    int64_t tomb = -1;
     while (t->hash[idx].key.tag != T_NIL) {
-        if (rt_key_eq(t->hash[idx].key, k)) { t->hash[idx].val = v; return; }
+        if (t->hash[idx].key.tag == T_DEAD) { if (tomb < 0) tomb = idx; }
+        else if (rt_key_eq(t->hash[idx].key, k)) { t->hash[idx].val = v; return; }
         idx = (idx + 1) & (t->hcap - 1);
     }
+    if (tomb >= 0) { idx = tomb; t->hdel--; }
     t->hash[idx].key = k; t->hash[idx].val = v;
     t->hcount++;
 }
@@ -858,6 +910,7 @@ static inline __attribute__((always_inline)) bool rt_tbl_truthy_i(Tbl* t, int64_
     return rt_truthy(rt_tbl_get_i(t, k));
 }
 static Val rt_tbl_get(Tbl* t, Val k) {
+    if (rt_is_closed_handle(k)) k = rt_nil();
     k = rt_norm_key(k);
     if (k.tag == T_INT) return rt_tbl_get_i(t, k.u.i);
     if (k.tag != T_NIL && k.tag != T_FLOAT) {
@@ -925,15 +978,20 @@ static Str* rt_tbl_concat(Tbl* t, Str* sep) {
     }
     return out;
 }
+static Str* rt_tbl_concat_opt(Tbl* t, Val sep) {
+    if (sep.tag == T_NIL) return rt_tbl_concat(t, rt_str_lit("", 0));
+    return rt_tbl_concat(t, rt_unbox_s(sep));
+}
 static void rt_tbl_clear(Tbl* t) {
     t->arrlen = 0; t->arrcap = 0; t->arrkind = 0;
     t->arr = NULL; t->barr = NULL;
-    t->hcount = 0;
+    t->hcount = 0; t->hdel = 0;
     if (t->hash) memset(t->hash, 0, (size_t)t->hcap * sizeof(Entry));
 }
 
-static int64_t rt_double_to_int_checked(double x, const char* what);
 static Val rt_index_get(Val x, Val k) {
+    if (rt_is_closed_handle(x)) x = rt_nil();
+    if (x.tag == T_NIL) return rt_nil();
     if (x.tag == T_TABLE) return rt_tbl_get(x.u.t, k);
     if (x.tag == T_STR) { return rt_box_str(rt_str_char(x.u.s, rt_unbox_i(k))); }
     if (x.tag == T_BUFFER) {
@@ -965,7 +1023,7 @@ static int64_t rt_buf_i64(Val v, const char* what) {
 }
 static Buf* rt_buf_alloc(int64_t len) {
     if (len < 0) rt_die_msg("buffer size must be non-negative");
-    if ((uint64_t)len > (uint64_t)SIZE_MAX - sizeof(Buf) - 1) rt_die_msg("buffer too large");
+    if ((uint64_t)len > (uint64_t)UINT32_MAX - sizeof(Buf) - 16) rt_die_msg("buffer too large");
     Buf* b = (Buf*)gc_alloc(sizeof(Buf) + (size_t)len + 1);
     b->len = len;
     b->data[len] = 0;
@@ -1133,7 +1191,7 @@ static int64_t rt_shr(int64_t a, int64_t b) {
     return (int64_t)((uint64_t)a >> (uint64_t)b);
 }
 static int64_t rt_double_to_int_checked(double x, const char* what) {
-    if (!isfinite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0)
+    if (!isfinite(x) || x != floor(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0)
         rt_die_msg(what);
     return (int64_t)x;
 }
@@ -1144,9 +1202,6 @@ static int64_t rt_floor_val(Val v) { if (v.tag == T_INT) return v.u.i; if (v.tag
 static int64_t rt_ceil_val(Val v) { if (v.tag == T_INT) return v.u.i; if (v.tag == T_FLOAT) return rt_ceil_i(v.u.f); rt_die_msg("math.ceil expects number"); return 0; }
 static int64_t rt_round_val(Val v) { if (v.tag == T_INT) return v.u.i; if (v.tag == T_FLOAT) return rt_round_i(v.u.f); rt_die_msg("math.round expects number"); return 0; }
 static int64_t rt_sign_val(Val v) { if (v.tag == T_INT) return (v.u.i > 0) - (v.u.i < 0); if (v.tag == T_FLOAT) return (v.u.f > 0) - (v.u.f < 0); rt_die_msg("math.sign expects number"); return 0; }
-static bool rt_is_closed_handle(Val v) {
-    return (v.tag == T_FILE || v.tag == T_LIB) && (!v.u.p || !*(void**)v.u.p);
-}
 static int rt_eq(Val a, Val b) {
     if (rt_is_closed_handle(a)) a = rt_nil();
     if (rt_is_closed_handle(b)) b = rt_nil();
@@ -1157,11 +1212,13 @@ static int rt_eq(Val a, Val b) {
 static int rt_lt(Val a, Val b) {
     if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_cmp_num(a, b) == -1;
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_cmp(a.u.s, b.u.s) < 0;
+    if (a.tag==T_BOOL && b.tag==T_BOOL) return (int)a.u.b < (int)b.u.b;
     rt_die_msg("comparison error"); return 0;
 }
 static int rt_le(Val a, Val b) {
     if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) { int c = rt_cmp_num(a, b); return c == -1 || c == 0; }
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_cmp(a.u.s, b.u.s) <= 0;
+    if (a.tag==T_BOOL && b.tag==T_BOOL) return (int)a.u.b <= (int)b.u.b;
     rt_die_msg("comparison error"); return 0;
 }
 static int64_t rt_len(Val v) { if (v.tag==T_STR && v.u.s) return v.u.s->len; if (v.tag==T_TABLE && v.u.t) return v.u.t->arrlen; if (v.tag==T_BUFFER && v.u.p) return ((Buf*)v.u.p)->len; rt_die_msg("bad length"); return 0; }
@@ -1359,7 +1416,7 @@ static Tbl* rt_tbl_clone(Tbl* t) {
     if (t->hcap) {
         for (int64_t i = 0; i < t->hcap; i++) {
             Entry* e = &t->hash[i];
-            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set(n, e->key, e->val);
+            if (e->key.tag != T_NIL && e->key.tag != T_DEAD && e->val.tag != T_NIL) rt_tbl_set(n, e->key, e->val);
         }
     }
     return n;
@@ -1370,7 +1427,7 @@ static bool rt_tbl_contains(Tbl* t, Val v) {
     if (t->hcap) {
         for (int64_t i = 0; i < t->hcap; i++) {
             Entry* e = &t->hash[i];
-            if (e->key.tag != T_NIL && e->val.tag != T_NIL && rt_eq(e->val, v)) return true;
+            if (e->key.tag != T_NIL && e->key.tag != T_DEAD && e->val.tag != T_NIL && rt_eq(e->val, v)) return true;
         }
     }
     return false;
@@ -1410,7 +1467,7 @@ static Tbl* rt_tbl_keys(Tbl* t) {
     if (t->hcap) {
         for (int64_t i = 0; i < t->hcap; i++) {
             Entry* e = &t->hash[i];
-            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->key);
+            if (e->key.tag != T_NIL && e->key.tag != T_DEAD && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->key);
         }
     }
     return out;
@@ -1423,7 +1480,7 @@ static Tbl* rt_tbl_values(Tbl* t) {
     if (t->hcap) {
         for (int64_t i = 0; i < t->hcap; i++) {
             Entry* e = &t->hash[i];
-            if (e->key.tag != T_NIL && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->val);
+            if (e->key.tag != T_NIL && e->key.tag != T_DEAD && e->val.tag != T_NIL) rt_tbl_set_i(out, k++, e->val);
         }
     }
     return out;
@@ -1710,11 +1767,11 @@ static Val rt_os_sleep(Val sec) { double d = rt_num_d(sec); if (d < 0) d = 0;
 static Val rt_os_getcwd(void) {
 #ifdef _WIN32
     char buf[4096]; DWORD n = GetCurrentDirectoryA(sizeof(buf), buf);
-    if (n == 0 || n >= sizeof(buf)) rt_die_msg("os.getcwd failed");
+    if (n == 0 || n >= sizeof(buf)) return rt_nil();
     return rt_box_str(rt_str_lit(buf, (int64_t)n));
 #else
     char buf[4096];
-    if (!getcwd(buf, sizeof(buf))) rt_die_msg("os.getcwd failed");
+    if (!getcwd(buf, sizeof(buf))) return rt_nil();
     return rt_box_str(rt_str_lit(buf, (int64_t)strlen(buf)));
 #endif
 }
@@ -2272,6 +2329,33 @@ static Val rt_fmt_int(Val v, const char* what) {
     rt_die_msg(what);
     return rt_nil();
 }
+static void rt_q_append_quoted(char** out, size_t* len, size_t* cap, Str* s) {
+    char q = '"'; rt_sb_append(out, len, cap, &q, 1);
+    for (int64_t k = 0; k < s->len; k++) {
+        unsigned char b = s->data[k];
+        const char* esc = NULL; size_t elen = 0;
+        switch (b) {
+        case '"': esc = "\\\""; elen = 2; break;
+        case '\\': esc = "\\\\"; elen = 2; break;
+        case '\n': esc = "\\n"; elen = 2; break;
+        case '\r': esc = "\\r"; elen = 2; break;
+        case '\t': esc = "\\t"; elen = 2; break;
+        case 7: esc = "\\a"; elen = 2; break;
+        case 8: esc = "\\b"; elen = 2; break;
+        case 11: esc = "\\v"; elen = 2; break;
+        case 12: esc = "\\f"; elen = 2; break;
+        default: break;
+        }
+        if (esc) { rt_sb_append(out, len, cap, esc, elen); continue; }
+        if (b < 32 || b >= 127) {
+            char e[5]; snprintf(e, sizeof e, "\\x%02x", (unsigned)b);
+            rt_sb_append(out, len, cap, e, 4);
+        } else {
+            char ch = (char)b; rt_sb_append(out, len, cap, &ch, 1);
+        }
+    }
+    rt_sb_append(out, len, cap, &q, 1);
+}
 static Str* rt_str_format(Str* fmt, int argc, Val* argv) {
     char* out = NULL; size_t len = 0, cap = 0;
     int ai = 0;
@@ -2323,23 +2407,35 @@ static Str* rt_str_format(Str* fmt, int argc, Val* argv) {
             continue;
         }
         if (conv == 'q') {
-            Str* s = (v.tag == T_STR && v.u.s) ? v.u.s : rt_tostr(v);
-            char q = '"'; rt_sb_append(&out, &len, &cap, &q, 1);
-            for (int64_t k = 0; k < s->len; k++) {
-                unsigned char b = s->data[k];
-                if (b == '"') { rt_sb_append(&out, &len, &cap, "\\\"", 2); }
-                else if (b == '\\') { rt_sb_append(&out, &len, &cap, "\\\\", 2); }
-                else if (b == '\n') { rt_sb_append(&out, &len, &cap, "\\n", 2); }
-                else if (b == '\r') { rt_sb_append(&out, &len, &cap, "\\r", 2); }
-                else if (b == '\t') { rt_sb_append(&out, &len, &cap, "\\t", 2); }
-                else if (b < 32 || b == 127) {
-                    char esc[5]; esc[0] = '\\'; esc[1] = (char)('0' + (b / 100)); esc[2] = (char)('0' + ((b / 10) % 10)); esc[3] = (char)('0' + (b % 10)); esc[4] = 0;
-                    rt_sb_append(&out, &len, &cap, esc, 4);
+            if (v.tag == T_NIL) {
+                rt_sb_append(&out, &len, &cap, "nil", 3);
+            } else if (v.tag == T_BOOL) {
+                if (v.u.b) rt_sb_append(&out, &len, &cap, "true", 4);
+                else rt_sb_append(&out, &len, &cap, "false", 5);
+            } else if (v.tag == T_INT) {
+                char nb[32]; int nl = snprintf(nb, sizeof nb, "%lld", (long long)v.u.i);
+                if (nl < 0) rt_die_msg("format error");
+                rt_sb_append(&out, &len, &cap, nb, (size_t)nl);
+            } else if (v.tag == T_FLOAT) {
+                double d = v.u.f;
+                if (isnan(d)) rt_sb_append(&out, &len, &cap, "(0/0)", 5);
+                else if (isinf(d)) {
+                    if (d < 0) rt_sb_append(&out, &len, &cap, "(-1e999)", 8);
+                    else rt_sb_append(&out, &len, &cap, "1e999", 5);
                 } else {
-                    char ch = (char)b; rt_sb_append(&out, &len, &cap, &ch, 1);
+                    char nb[64]; int nl = snprintf(nb, sizeof nb, "%.17g", d);
+                    if (nl < 0) rt_die_msg("format error");
+                    rt_sb_append(&out, &len, &cap, nb, (size_t)nl);
+                    if (!strpbrk(nb, ".eE")) rt_sb_append(&out, &len, &cap, ".0", 2);
                 }
+            } else if (v.tag == T_STR && v.u.s) {
+                rt_q_append_quoted(&out, &len, &cap, v.u.s);
+            } else if (v.tag == T_FILE || v.tag == T_LIB) {
+                if (rt_is_closed_handle(v)) rt_sb_append(&out, &len, &cap, "nil", 3);
+                else rt_die_msg("string.format %q: value has no literal form");
+            } else {
+                rt_die_msg("string.format %q: value has no literal form");
             }
-            rt_sb_append(&out, &len, &cap, &q, 1);
             continue;
         }
         char spec[64]; int sp = 0;
@@ -2378,6 +2474,7 @@ static Str* rt_str_format(Str* fmt, int argc, Val* argv) {
             rt_sb_append(&out, &len, &cap, b, (size_t)n); free(b);
         } else if (conv == 'c') {
             int64_t iv = rt_fmt_int(v, "string.format %c expects a number").u.i;
+            if (iv < 0 || iv > 255) rt_die_msg("value out of range");
             spec[sp++] = 'c'; spec[sp] = 0;
             int ch = (int)(unsigned char)iv;
             n = snprintf(NULL, 0, spec, ch);
@@ -2411,7 +2508,219 @@ static Val rt_math_lerp(Val a, Val b, Val t) {
     double x = rt_num_d(a), y = rt_num_d(b), u = rt_num_d(t);
     return rt_box_float(x + (y - x) * u);
 }
+static Val rt_minmax_checked(Val a, Val b, bool want_min, const char* what) {
+    if ((a.tag != T_INT && a.tag != T_FLOAT) || (b.tag != T_INT && b.tag != T_FLOAT)) rt_die_msg(what);
+    int c = rt_cmp_num(a, b);
+    if (c == 2) return a;
+    if (want_min) return c <= 0 ? a : b;
+    return c >= 0 ? a : b;
+}
+static Val rt_table_method_builtin(const char* name, int argc, Val* argv) {
+    if (argc < 1 || argv[0].tag != T_TABLE || !argv[0].u.t) rt_die_msg("expected table");
+    Tbl* t = argv[0].u.t;
+    if (!strcmp(name, "insert")) {
+        if (argc == 2) { rt_tbl_insert(t, argv[1]); return rt_nil(); }
+        if (argc == 3) {
+            int64_t pos = rt_buf_i64(argv[1], "table.insert position must be an integer");
+            rt_tbl_insert_at(t, argv[2], pos);
+            return rt_nil();
+        }
+        rt_die_msg("table.insert expects 2..3 arguments"); return rt_nil();
+    }
+    if (!strcmp(name, "remove")) {
+        if (argc == 1) return rt_tbl_remove(t);
+        if (argc == 2) {
+            int64_t pos = rt_buf_i64(argv[1], "table.remove position must be an integer");
+            return rt_tbl_remove_at(t, pos);
+        }
+        rt_die_msg("table.remove expects 1..2 arguments"); return rt_nil();
+    }
+    if (!strcmp(name, "concat")) {
+        if (argc > 2) { rt_die_msg("table.concat expects 1..2 arguments"); return rt_nil(); }
+        Str* sep = NULL;
+        if (argc == 1 || argv[1].tag == T_NIL) sep = rt_str_lit("", 0);
+        else sep = rt_unbox_s(argv[1]);
+        return rt_box_str(rt_tbl_concat(t, sep));
+    }
+    if (!strcmp(name, "clear")) {
+        if (argc != 1) { rt_die_msg("table.clear expects 1 argument"); return rt_nil(); }
+        rt_tbl_clear(t); return rt_nil();
+    }
+    if (!strcmp(name, "sort")) {
+        if (argc > 2) { rt_die_msg("table.sort expects 1..2 arguments"); return rt_nil(); }
+        Val comp = argc == 2 ? argv[1] : rt_nil();
+        rt_tbl_sort(t, comp); return rt_nil();
+    }
+    if (!strcmp(name, "pack")) return rt_box_table(rt_tbl_pack(argc, argv));
+    if (!strcmp(name, "clone")) {
+        if (argc != 1) { rt_die_msg("table.clone expects 1 argument"); return rt_nil(); }
+        return rt_box_table(rt_tbl_clone(t));
+    }
+    if (!strcmp(name, "contains")) {
+        if (argc != 2) { rt_die_msg("table.contains expects 2 arguments"); return rt_nil(); }
+        return rt_box_bool(rt_tbl_contains(t, argv[1]));
+    }
+    if (!strcmp(name, "index_of")) {
+        if (argc != 2) { rt_die_msg("table.index_of expects 2 arguments"); return rt_nil(); }
+        return rt_tbl_index_of(t, argv[1]);
+    }
+    if (!strcmp(name, "reverse")) {
+        if (argc != 1) { rt_die_msg("table.reverse expects 1 argument"); return rt_nil(); }
+        rt_tbl_reverse(t); return rt_nil();
+    }
+    if (!strcmp(name, "slice")) {
+        if (argc > 3) { rt_die_msg("table.slice expects 1..3 arguments"); return rt_nil(); }
+        Val iv = argc > 1 ? argv[1] : rt_nil();
+        Val jv = argc > 2 ? argv[2] : rt_nil();
+        return rt_box_table(rt_tbl_slice(t, iv, jv));
+    }
+    if (!strcmp(name, "keys")) {
+        if (argc != 1) { rt_die_msg("table.keys expects 1 argument"); return rt_nil(); }
+        return rt_box_table(rt_tbl_keys(t));
+    }
+    if (!strcmp(name, "values")) {
+        if (argc != 1) { rt_die_msg("table.values expects 1 argument"); return rt_nil(); }
+        return rt_box_table(rt_tbl_values(t));
+    }
+    if (!strcmp(name, "map") || !strcmp(name, "filter")) {
+        if (argc != 2) { rt_die_msg("table.map/filter expects 2 arguments"); return rt_nil(); }
+        Tbl* out = (!strcmp(name, "map")) ? rt_tbl_map(t, argv[1]) : rt_tbl_filter(t, argv[1]);
+        return rt_box_table(out);
+    }
+    if (!strcmp(name, "reduce")) {
+        if (argc < 2 || argc > 3) { rt_die_msg("table.reduce expects 2..3 arguments"); return rt_nil(); }
+        Val init = argc == 3 ? argv[2] : rt_nil();
+        return rt_tbl_reduce(t, argv[1], init);
+    }
+    rt_die_msg("unknown table method"); return rt_nil();
+}
+static Val rt_method_lookup(Val recv, const char* name) {
+    if (rt_is_closed_handle(recv)) recv = rt_nil();
+    if (recv.tag == T_TABLE && recv.u.t) {
+        Val fld = rt_tbl_get(recv.u.t, rt_box_str(rt_str_lit(name, (int64_t)strlen(name))));
+        if (rt_is_closed_handle(fld)) return rt_nil();
+        return fld;
+    }
+    return rt_nil();
+}
+static Ret rt_table_method_dispatch(Val fld, const char* name, int argc, Val* argv) {
+    if (argc < 1) rt_die_msg("missing method receiver");
+    Val recv = argv[0];
+    if (rt_is_closed_handle(recv)) recv = rt_nil();
+    if (recv.tag == T_TABLE && recv.u.t) {
+        if (rt_is_closed_handle(fld)) fld = rt_nil();
+        if (fld.tag == T_FUNC && fld.u.fn) return rt_call_multi(fld, argc, argv);
+        if (fld.tag != T_NIL) rt_die_msg("attempt to call non-function");
+        return rt_ret1(rt_table_method_builtin(name, argc, argv));
+    }
+    if (recv.tag == T_STR && recv.u.s) {
+        if (!strcmp(name, "reverse")) {
+            if (argc != 1) rt_die_msg("string.reverse expects 1 argument");
+            return rt_ret1(rt_box_str(rt_str_reverse(recv.u.s)));
+        }
+        if (!strcmp(name, "contains")) {
+            if (argc != 2) rt_die_msg("string.contains expects 2 arguments");
+            return rt_ret1(rt_box_bool(rt_str_contains(recv.u.s, rt_unbox_s(argv[1]))));
+        }
+    }
+    rt_die_msg("expected table"); return rt_ret1(rt_nil());
+}
+static Val rt_tbl_get_raw(Tbl* t, Val k);
+static Ret rt_dyn_string_method(Val recv, const char* name, int argc, Val* argv) {
+    if (rt_is_closed_handle(recv)) recv = rt_nil();
+    if (recv.tag == T_TABLE && recv.u.t) {
+        Val fld = rt_tbl_get_raw(recv.u.t, rt_box_str(rt_str_lit(name, (int64_t)strlen(name))));
+        if (rt_is_closed_handle(fld)) fld = rt_nil();
+        if (fld.tag == T_FUNC && fld.u.fn) return rt_call_multi(fld, argc, argv);
+        if (fld.tag != T_NIL) rt_die_msg("attempt to call non-function");
+        if (!strcmp(name, "len")) return rt_ret1(rt_box_int(rt_len_tbl(recv.u.t)));
+        rt_die_msg("expected string"); return rt_ret1(rt_nil());
+    }
+    if (recv.tag != T_STR || !recv.u.s) rt_die_msg("expected string");
+    Str* s = recv.u.s;
+    int n = argc - 1;
+    if (!strcmp(name, "len")) {
+        if (n != 0) rt_die_msg("string.len expects 1 argument");
+        return rt_ret1(rt_box_int(s->len));
+    }
+    if (!strcmp(name, "sub")) {
+        if (n < 1 || n > 2) rt_die_msg("string.sub expects 2..3 arguments");
+        int64_t i = rt_unbox_i(argv[1]);
+        int64_t j = n == 2 ? rt_unbox_i(argv[2]) : s->len;
+        return rt_ret1(rt_box_str(rt_str_sub(s, i, j)));
+    }
+    if (!strcmp(name, "upper")) {
+        if (n != 0) rt_die_msg("string.upper expects 1 argument");
+        return rt_ret1(rt_box_str(rt_str_upper(s)));
+    }
+    if (!strcmp(name, "lower")) {
+        if (n != 0) rt_die_msg("string.lower expects 1 argument");
+        return rt_ret1(rt_box_str(rt_str_lower(s)));
+    }
+    if (!strcmp(name, "reverse")) {
+        if (n != 0) rt_die_msg("string.reverse expects 1 argument");
+        return rt_ret1(rt_box_str(rt_str_reverse(s)));
+    }
+    if (!strcmp(name, "rep")) {
+        if (n != 1) rt_die_msg("string.rep expects 2 arguments");
+        return rt_ret1(rt_box_str(rt_str_rep(s, rt_unbox_i(argv[1]))));
+    }
+    if (!strcmp(name, "byte")) {
+        if (n > 1) rt_die_msg("string.byte expects 1..2 arguments");
+        int64_t i = n == 1 ? rt_unbox_i(argv[1]) : 1;
+        return rt_ret1(rt_box_int(rt_str_byte(s, i)));
+    }
+    if (!strcmp(name, "find")) {
+        if (n != 1) rt_die_msg("string.find expects 2 arguments");
+        return rt_ret1(rt_box_int(rt_str_find(s, rt_unbox_s(argv[1]))));
+    }
+    if (!strcmp(name, "format")) {
+        return rt_ret1(rt_box_str(rt_str_format(s, n, argv + 1)));
+    }
+    if (!strcmp(name, "split")) {
+        if (n != 1) rt_die_msg("string.split expects 2 arguments");
+        return rt_ret1((Val){.tag = T_TABLE, .u.t = rt_str_split(s, rt_unbox_s(argv[1]))});
+    }
+    if (!strcmp(name, "trim")) {
+        if (n > 1) rt_die_msg("string.trim expects 1..2 arguments");
+        Str* chars = n == 1 ? rt_unbox_s(argv[1]) : rt_str_lit("", 0);
+        return rt_ret1(rt_box_str(rt_str_trim(s, chars)));
+    }
+    if (!strcmp(name, "starts_with")) {
+        if (n != 1) rt_die_msg("string.starts_with expects 2 arguments");
+        return rt_ret1(rt_box_bool(rt_str_starts(s, rt_unbox_s(argv[1]))));
+    }
+    if (!strcmp(name, "ends_with")) {
+        if (n != 1) rt_die_msg("string.ends_with expects 2 arguments");
+        return rt_ret1(rt_box_bool(rt_str_ends(s, rt_unbox_s(argv[1]))));
+    }
+    if (!strcmp(name, "contains")) {
+        if (n != 1) rt_die_msg("string.contains expects 2 arguments");
+        return rt_ret1(rt_box_bool(rt_str_contains(s, rt_unbox_s(argv[1]))));
+    }
+    if (!strcmp(name, "replace")) {
+        if (n != 2) rt_die_msg("string.replace expects 3 arguments");
+        return rt_ret1(rt_box_str(rt_str_replace(s, rt_unbox_s(argv[1]), rt_unbox_s(argv[2]))));
+    }
+    if (!strcmp(name, "pad_left") || !strcmp(name, "pad_right")) {
+        if (n < 1 || n > 2) rt_die_msg("string.pad_left expects 2..3 arguments");
+        int64_t width = rt_unbox_i(argv[1]);
+        Str* pad = n == 2 ? rt_unbox_s(argv[2]) : rt_str_lit("", 0);
+        int left = !strcmp(name, "pad_left");
+        return rt_ret1(rt_box_str(rt_str_pad(s, width, pad, left != 0)));
+    }
+    if (!strcmp(name, "hex")) {
+        if (n != 0) rt_die_msg("string.hex expects 1 argument");
+        return rt_ret1(rt_box_str(rt_str_hex(s)));
+    }
+    if (!strcmp(name, "unhex")) {
+        if (n != 0) rt_die_msg("string.unhex expects 1 argument");
+        return rt_ret1(rt_str_unhex(s));
+    }
+    rt_die_msg("unknown string method"); return rt_ret1(rt_nil());
+}
 static Val rt_tbl_get_raw(Tbl* t, Val k) {
+    if (rt_is_closed_handle(k)) k = rt_nil();
     k = rt_norm_key(k);
     if (k.tag == T_INT) {
         int64_t iv = k.u.i;
@@ -2758,7 +3067,7 @@ func (g *cgen) coerce(expr string, from, to Type) string {
 		return fmt.Sprintf("((double)(%s))", expr)
 	}
 	if from.K == KFloat && to.K == KInt {
-		return fmt.Sprintf("((int64_t)(%s))", expr)
+		return fmt.Sprintf("rt_double_to_int_checked(%s, \"number has no integer representation\")", expr)
 	}
 	if from.K == KNil {
 		switch to.K {
@@ -3135,7 +3444,11 @@ func (g *cgen) declareLocals(fn *FuncInfo) {
 		if s.Param || s.Vararg {
 			continue
 		}
-		g.line("%s v_%d;", cType(s.Type), s.ID)
+		if cType(s.Type) == "Val" {
+			g.line("%s v_%d = rt_nil();", cType(s.Type), s.ID)
+		} else {
+			g.line("%s v_%d;", cType(s.Type), s.ID)
+		}
 	}
 }
 
@@ -3426,6 +3739,11 @@ func evalConst(e ast.Expr) (constVal, bool) {
 			return constVal{}, false
 		}
 		if x.Op == "and" || x.Op == "or" {
+			// Only fold when both operands have the same constant kind so the
+			// folded result's static type matches the logical result type.
+			if l.k != r.k {
+				return constVal{}, false
+			}
 			if x.Op == "and" {
 				if !constTruthy(l) {
 					return l, true
@@ -3705,9 +4023,17 @@ func (g *cgen) emitConstVal(c constVal) (string, Type) {
 // emitExpr generates statements for e and returns a C operand expression + its type.
 func (g *cgen) emitExpr(e ast.Expr) (string, Type, error) {
 	fn := g.curFn
-	if c, ok := evalConst(e); ok {
-		v, t := g.emitConstVal(c)
-		return v, t, nil
+	// Logical expressions use their own short-circuiting/type-coercion emitter
+	// so constant folding cannot disagree with the static result type.
+	isLogical := false
+	if be, ok := e.(*ast.BinaryExpr); ok && (be.Op == "and" || be.Op == "or") {
+		isLogical = true
+	}
+	if !isLogical {
+		if c, ok := evalConst(e); ok {
+			v, t := g.emitConstVal(c)
+			return v, t, nil
+		}
 	}
 	switch x := e.(type) {
 	case *ast.IntLit:
@@ -3808,8 +4134,8 @@ func (g *cgen) emitTableLit(x *ast.TableLit) (string, Type, error) {
 
 func (g *cgen) emitIndexGet(x *ast.IndexExpr) (string, Type, error) {
 	fn := g.curFn
-	if v, ok := x.X.(*ast.Var); ok && g.r.builtinRef[v] == "math" {
-		if sl, ok := x.Index.(*ast.StringLit); ok {
+	if v, ok := unwrapParen(x.X).(*ast.Var); ok && g.r.builtinRef[v] == "math" {
+		if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
 			switch sl.Value {
 			case "pi":
 				return "3.14159265358979323846", Type{K: KFloat}, nil
@@ -3822,17 +4148,19 @@ func (g *cgen) emitIndexGet(x *ast.IndexExpr) (string, Type, error) {
 			}
 		}
 	}
-	xt := g.r.exprType(fn, x.X)
+	_ = fn
 	xv, xt2, err := g.emitExpr(x.X)
 	if err != nil {
 		return "", Type{}, err
 	}
 	xv = g.snap(xv, xt2)
-	kv, kt, err := g.emitExpr(x.Index)
+	kv, kt2, err := g.emitExpr(x.Index)
 	if err != nil {
 		return "", Type{}, err
 	}
-	kv = g.snap(kv, kt)
+	kv = g.snap(kv, kt2)
+	xt := xt2
+	kt := kt2
 	if xt.K == KString {
 		kv = g.coerce(kv, kt, Type{K: KInt})
 		res := g.newTemp("Str*")
@@ -3964,18 +4292,17 @@ func (g *cgen) emitCondExpr(e ast.Expr) (string, error) {
 		return fmt.Sprintf("(!(%s))", c), nil
 	}
 	if idx, ok := e.(*ast.IndexExpr); ok {
-		xt := g.r.exprType(g.curFn, idx.X)
+		xv, xt, err := g.emitExpr(idx.X)
+		if err != nil {
+			return "", err
+		}
+		xv = g.snap(xv, xt)
+		kv, kt, err := g.emitExpr(idx.Index)
+		if err != nil {
+			return "", err
+		}
+		kv = g.snap(kv, kt)
 		if xt.K == KTable {
-			xv, xt2, err := g.emitExpr(idx.X)
-			if err != nil {
-				return "", err
-			}
-			xv = g.snap(xv, xt2)
-			kv, kt, err := g.emitExpr(idx.Index)
-			if err != nil {
-				return "", err
-			}
-			kv = g.snap(kv, kt)
 			if kt.K == KInt {
 				ki := g.coerce(kv, kt, Type{K: KInt})
 				res := g.newTemp("bool")
@@ -3987,6 +4314,12 @@ func (g *cgen) emitCondExpr(e ast.Expr) (string, error) {
 			g.line("%s = rt_tbl_get(%s, %s);", resVal, xv, ka)
 			return fmt.Sprintf("rt_truthy(%s)", resVal), nil
 		}
+		// non-table receiver: fall back to generic truthiness of the lookup
+		xa := g.coerce(xv, xt, Type{K: KAny})
+		ka := g.coerce(kv, kt, Type{K: KAny})
+		resVal := g.newTemp("Val")
+		g.line("%s = rt_index_get(%s, %s);", resVal, xa, ka)
+		return fmt.Sprintf("rt_truthy(%s)", resVal), nil
 	}
 	v, t, err := g.emitExpr(e)
 	if err != nil {
@@ -4142,14 +4475,25 @@ func (g *cgen) toStrVal(v string, t Type) string {
 
 func (g *cgen) emitLogical(x *ast.BinaryExpr, rt Type) (string, Type, error) {
 	// Constant left operand: either skip the right side (short-circuit result)
-	// or collapse to the right operand directly.
+	// or collapse to the right operand directly, coerced to the static logical
+	// result type so emitted and static types always agree.
 	if lc, ok := evalConst(x.Left); ok {
 		truth := constTruthy(lc)
 		if (x.Op == "and" && !truth) || (x.Op == "or" && truth) {
 			v, t := g.emitConstVal(lc)
-			return v, t, nil
+			if rt.K == KUnknown {
+				rt = Type{K: KAny}
+			}
+			return g.coerce(v, t, rt), rt, nil
 		}
-		return g.emitExpr(x.Right)
+		v, t, err := g.emitExpr(x.Right)
+		if err != nil {
+			return "", Type{}, err
+		}
+		if rt.K == KUnknown {
+			rt = Type{K: KAny}
+		}
+		return g.coerce(v, t, rt), rt, nil
 	}
 	// Result Bool: short-circuit into a bool temp.
 	if rt.K == KBool {
@@ -4625,6 +4969,20 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 		g.line("%s = rt_call_multi(%s, %s, %s);", ret, calleeAny, cnt, arr)
 		return ret, nil, nil
 	case *ast.MethodCallExpr:
+		if g.isDynTableMethod(x) {
+			ret, err := g.emitDynTableMethodRet(x)
+			if err != nil {
+				return "", nil, err
+			}
+			return ret, nil, nil
+		}
+		if g.isDynStrMethod(x) {
+			ret, err := g.emitDynStrMethodRet(x)
+			if err != nil {
+				return "", nil, err
+			}
+			return ret, nil, nil
+		}
 		if name := g.r.builtinCallName(fn, x); name != "" {
 			return wrapSingle()
 		}
@@ -4688,8 +5046,82 @@ func (g *cgen) emitCall(x *ast.CallExpr) (string, Type, error) {
 	return res, Type{K: KAny}, nil
 }
 
+func (g *cgen) isDynTableMethod(m *ast.MethodCallExpr) bool {
+	if !isTableMethod(m.Name) {
+		return false
+	}
+	k := g.r.exprType(g.curFn, m.X).K
+	return k == KTable || k == KAny || k == KUnknown
+}
+
+// emitDynTableMethodRet evaluates a method call whose name collides with a
+// table builtin method. For table receivers the table's own field (including
+// prototype methods) wins; otherwise builtin table method sugar is used.
+func (g *cgen) emitDynTableMethodRet(x *ast.MethodCallExpr) (string, error) {
+	rv, rt, err := g.emitExpr(x.X)
+	if err != nil {
+		return "", err
+	}
+	rv = g.snap(rv, rt)
+	recvAny := g.snap(g.coerce(rv, rt, Type{K: KAny}), Type{K: KAny})
+	fld := g.newTemp("Val")
+	g.line("%s = rt_method_lookup(%s, \"%s\");", fld, recvAny, cEscapeBytes(x.Name))
+	arr, cnt, err := g.packCallArgs([]string{recvAny}, x.Args, true)
+	if err != nil {
+		return "", err
+	}
+	ret := g.newTemp("Ret")
+	g.line("%s = rt_table_method_dispatch(%s, \"%s\", %s, %s);", ret, fld, cEscapeBytes(x.Name), cnt, arr)
+	return ret, nil
+}
+
+func (g *cgen) isDynStrMethod(m *ast.MethodCallExpr) bool {
+	if !isStringMethod(m.Name) || isTableMethod(m.Name) {
+		return false
+	}
+	k := g.r.exprType(g.curFn, m.X).K
+	return k == KAny || k == KUnknown
+}
+
+// emitDynStrMethodRet evaluates a string-method-named call on a dynamic
+// receiver: table fields win when the receiver is a table, otherwise the
+// string builtin runs (validated at runtime).
+func (g *cgen) emitDynStrMethodRet(x *ast.MethodCallExpr) (string, error) {
+	rv, rt, err := g.emitExpr(x.X)
+	if err != nil {
+		return "", err
+	}
+	rv = g.snap(rv, rt)
+	recvAny := g.snap(g.coerce(rv, rt, Type{K: KAny}), Type{K: KAny})
+	arr, cnt, err := g.packCallArgs([]string{recvAny}, x.Args, true)
+	if err != nil {
+		return "", err
+	}
+	ret := g.newTemp("Ret")
+	g.line("%s = rt_dyn_string_method(%s, \"%s\", %s, %s);", ret, recvAny, cEscapeBytes(x.Name), cnt, arr)
+	return ret, nil
+}
+
 func (g *cgen) emitMethodCall(x *ast.MethodCallExpr) (string, Type, error) {
 	fn := g.curFn
+	if g.isDynTableMethod(x) {
+		ret, err := g.emitDynTableMethodRet(x)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", res, ret)
+		return res, Type{K: KAny}, nil
+	}
+	if g.isDynStrMethod(x) {
+		ret, err := g.emitDynStrMethodRet(x)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", res, ret)
+		return res, Type{K: KAny}, nil
+	}
 	if name := g.r.builtinCallName(fn, x); name != "" {
 		return g.emitBuiltinCall(name, x.Args, x.X)
 	}
@@ -4711,17 +5143,16 @@ func (g *cgen) directCallEnv(target *FuncInfo, calleeExpr ast.Expr) (string, err
 	// the current function (self-recursion) the recursive call must receive the
 	// current closure environment (`parent_env`); if the target needs no
 	// environment at all, the closure value is never read.
-	ce := calleeExpr
-	for {
-		if pe, ok := ce.(*ast.ParenExpr); ok {
-			ce = pe.X
-			continue
+	ce := unwrapParen(calleeExpr)
+	if v, plainVar := ce.(*ast.Var); plainVar && target == g.curFn {
+		// Only elide loading the callee closure when the callee is the
+		// function's own declaration binding and that binding has never been
+		// reassigned: then the runtime closure is guaranteed to be the one
+		// currently executing (same captured environment).
+		sym := g.r.varSym[v]
+		if sym != nil && !sym.IsGlobal && !sym.Param && target.DeclSym == sym && sym.AssignCount == target.DeclAssign {
+			return "parent_env", nil
 		}
-		break
-	}
-	_, plainVar := ce.(*ast.Var)
-	if plainVar && target == g.curFn {
-		return "parent_env", nil
 	}
 	calleeVal, calleeT, err := g.emitExpr(calleeExpr)
 	if err != nil {
@@ -5059,6 +5490,16 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if err != nil {
 			return "", Type{}, err
 		}
+		// Evaluate the message eagerly (left-to-right) before branching on the
+		// condition, matching call argument evaluation semantics.
+		msg := ""
+		if len(allArgs) > 1 {
+			mv, mt, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			msg = g.snap(g.coerce(mv, mt, Type{K: KAny}), Type{K: KAny})
+		}
 		c, err := g.condC(v, t)
 		if err != nil {
 			return "", Type{}, err
@@ -5066,12 +5507,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		okL := g.newLabel()
 		g.line("if (%s) goto L%d;", c, okL)
 		if len(allArgs) > 1 {
-			mv, mt, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			ma := g.coerce(mv, mt, Type{K: KAny})
-			g.line("rt_error(%s);", ma)
+			g.line("rt_error(%s);", msg)
 		} else {
 			g.line("rt_error(rt_box_str(rt_str_lit(\"assertion failed\", 16)));")
 		}
@@ -5171,12 +5607,19 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		return res, Type{K: KInt}, nil
 	case "string.char":
-		if len(allArgs) == 1 {
-			v, t, err := eval(0)
+		// Evaluate every argument left-to-right and snapshot before any range
+		// validation or string building can raise an error.
+		vals := make([]string, len(allArgs))
+		types := make([]Type, len(allArgs))
+		for i := range allArgs {
+			v, t, err := eval(i)
 			if err != nil {
 				return "", Type{}, err
 			}
-			iv := g.coerce(v, t, Type{K: KInt})
+			vals[i], types[i] = v, t
+		}
+		if len(allArgs) == 1 {
+			iv := g.coerce(vals[0], types[0], Type{K: KInt})
 			res := g.newTemp("Str*")
 			g.line("%s = rt_str_from_byte(%s);", res, iv)
 			return res, Type{K: KString}, nil
@@ -5184,11 +5627,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		res := g.newTemp("Str*")
 		g.line("%s = rt_str_lit(\"\", 0);", res)
 		for i := range allArgs {
-			v, t, err := eval(i)
-			if err != nil {
-				return "", Type{}, err
-			}
-			iv := g.coerce(v, t, Type{K: KInt})
+			iv := g.coerce(vals[i], types[i], Type{K: KInt})
 			b := g.newTemp("Str*")
 			g.line("%s = rt_str_from_byte(%s);", b, iv)
 			g.line("%s = rt_str_concat(%s, %s);", res, res, b)
@@ -5288,20 +5727,20 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if len(allArgs) == 0 {
 			return "", Type{}, fmt.Errorf("type error: %s expects arguments", name)
 		}
-		v0, t0, err := eval(0)
-		if err != nil {
-			return "", Type{}, err
-		}
-		resT := t0
-		vals := []string{v0}
-		types := []Type{t0}
-		for i := 1; i < len(allArgs); i++ {
+		// Evaluate and snapshot every argument before comparing (eager
+		// left-to-right evaluation, errors only after all arguments ran).
+		vals := make([]string, len(allArgs))
+		types := make([]Type, len(allArgs))
+		for i := range allArgs {
 			vi, ti, err := eval(i)
 			if err != nil {
 				return "", Type{}, err
 			}
-			vals = append(vals, vi)
-			types = append(types, ti)
+			vals[i], types[i] = vi, ti
+		}
+		resT := types[0]
+		for i := 1; i < len(types); i++ {
+			ti := types[i]
 			if ti.K == KAny || ti.K == KUnknown || resT.K == KAny || resT.K == KUnknown {
 				resT = Type{K: KAny}
 			} else if ti.K == KFloat || resT.K == KFloat {
@@ -5314,13 +5753,13 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		if resT.K == KAny || resT.K == KUnknown {
 			acc := g.snap(g.coerce(vals[0], types[0], Type{K: KAny}), Type{K: KAny})
+			wantMin := "false"
+			if name == "math.min" {
+				wantMin = "true"
+			}
 			for i := 1; i < len(vals); i++ {
 				vi := g.snap(g.coerce(vals[i], types[i], Type{K: KAny}), Type{K: KAny})
-				if name == "math.max" {
-					acc = g.tempValue(fmt.Sprintf("((rt_lt(%s, %s)) ? %s : %s)", acc, vi, vi, acc), Type{K: KAny})
-				} else {
-					acc = g.tempValue(fmt.Sprintf("((rt_lt(%s, %s)) ? %s : %s)", vi, acc, vi, acc), Type{K: KAny})
-				}
+				acc = g.tempValue(fmt.Sprintf("rt_minmax_checked(%s, %s, %s, \"%s expects number\")", acc, vi, wantMin, name), Type{K: KAny})
 			}
 			return acc, Type{K: KAny}, nil
 		}
@@ -5494,18 +5933,29 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
-		sep := g.strLit("")
 		if len(allArgs) > 1 {
 			sv, st, err := eval(1)
 			if err != nil {
 				return "", Type{}, err
 			}
 			if st.K == KNil {
-				sep = g.strLit("")
-			} else {
-				sep = g.coerce(sv, st, Type{K: KString})
+				sep := g.strLit("")
+				res := g.newTemp("Str*")
+				g.line("%s = rt_tbl_concat(%s, %s);", res, tbl, sep)
+				return res, Type{K: KString}, nil
 			}
+			if st.K == KString {
+				sep := g.coerce(sv, st, Type{K: KString})
+				res := g.newTemp("Str*")
+				g.line("%s = rt_tbl_concat(%s, %s);", res, tbl, sep)
+				return res, Type{K: KString}, nil
+			}
+			sepAny := g.snap(g.coerce(sv, st, Type{K: KAny}), Type{K: KAny})
+			res := g.newTemp("Str*")
+			g.line("%s = rt_tbl_concat_opt(%s, %s);", res, tbl, sepAny)
+			return res, Type{K: KString}, nil
 		}
+		sep := g.strLit("")
 		res := g.newTemp("Str*")
 		g.line("%s = rt_tbl_concat(%s, %s);", res, tbl, sep)
 		return res, Type{K: KString}, nil
@@ -5575,18 +6025,22 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		g.line("%s = rt_io_read(%s, %s);", res, x0, x1)
 		return res, Type{K: KAny}, nil
 	case "io.write":
+		// Evaluate and snapshot the handle and every value before writing.
 		a0, t0, err := eval(0)
 		if err != nil {
 			return "", Type{}, err
 		}
-		fh := g.coerce(a0, t0, Type{K: KAny})
-		last := ""
+		fh := g.snap(g.coerce(a0, t0, Type{K: KAny}), Type{K: KAny})
+		vals := make([]string, 0, len(allArgs)-1)
 		for i := 1; i < len(allArgs); i++ {
 			av, at, err := eval(i)
 			if err != nil {
 				return "", Type{}, err
 			}
-			xa := g.coerce(av, at, Type{K: KAny})
+			vals = append(vals, g.snap(g.coerce(av, at, Type{K: KAny}), Type{K: KAny}))
+		}
+		last := ""
+		for _, xa := range vals {
 			v := g.newTemp("Val")
 			g.line("%s = rt_io_writestr(%s, %s);", v, fh, xa)
 			last = v
@@ -5611,7 +6065,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			res := g.newTemp("double")
 			g.line("%s = rt_unbox_f(%s);", res, vres)
 			return res, Type{K: KFloat}, nil
-		case "os.getcwd", "os.platform":
+		case "os.getcwd":
+			return vres, Type{K: KAny}, nil
+		case "os.platform":
 			res := g.newTemp("Str*")
 			g.line("%s = rt_unbox_s(%s);", res, vres)
 			return res, Type{K: KString}, nil
@@ -6493,6 +6949,9 @@ func (g *cgen) toInt64(v string, t Type) string {
 	if t.K == KAny || t.K == KUnknown {
 		return fmt.Sprintf("rt_unbox_i(%s)", v)
 	}
+	if t.K == KFloat {
+		return fmt.Sprintf("rt_double_to_int_checked(%s, \"number has no integer representation\")", v)
+	}
 	return g.coerce(v, t, Type{K: KInt})
 }
 
@@ -6854,18 +7313,16 @@ func (g *cgen) prepareTarget(tgt ast.Expr) (preparedTarget, error) {
 		pt.sym = g.r.varSym[t]
 		return pt, nil
 	case *ast.IndexExpr:
-		xt := g.r.exprType(g.curFn, t.X)
-		xv, xt2, err := g.emitExpr(t.X)
+		xv, xt, err := g.emitExpr(t.X)
 		if err != nil {
 			return pt, err
 		}
-		xv = g.snap(xv, xt2)
-		kt := g.r.exprType(g.curFn, t.Index)
-		kv, kt2, err := g.emitExpr(t.Index)
+		xv = g.snap(xv, xt)
+		kv, kt, err := g.emitExpr(t.Index)
 		if err != nil {
 			return pt, err
 		}
-		kv = g.snap(kv, kt2)
+		kv = g.snap(kv, kt)
 		pt.xt, pt.xv = xt, xv
 		pt.kt, pt.kv = kt, kv
 		pt.isTable = xt.K == KTable
@@ -7494,6 +7951,9 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 		if len(syms) > 1 {
 			g.assignLoopVar(syms[1], val, Type{K: KAny})
 		}
+		for i := 2; i < len(syms); i++ {
+			g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
+		}
 		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
@@ -7507,7 +7967,10 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 		g.line("L%d: ;", breakL)
 		return nil
 	}
-	// pairs over array part then hash entries
+	// pairs over array part then hash entries; the hash part is snapshotted
+	// at loop start so deletion/insertion during traversal is stable.
+	hsnap := g.newTemp("Tbl*")
+	g.line("%s = rt_tbl_hash_snapshot(%s);", hsnap, tbl)
 	idx := g.newTemp("int64_t")
 	condL := g.newLabel()
 	stepL := g.newLabel()
@@ -7528,6 +7991,9 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	if len(syms) > 1 {
 		g.assignLoopVar(syms[1], val, Type{K: KAny})
 	}
+	for i := 2; i < len(syms); i++ {
+		g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
+	}
 	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
@@ -7546,17 +8012,20 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	skipL := g.newLabel()
 	g.line("%s = 0;", hi)
 	g.line("L%d: ;", cond2)
-	g.line("if (!(%s < (%s)->hcap)) goto L%d;", hi, tbl, breakL)
-	g.line("if ((%s)->hash[%s].key.tag == T_NIL) goto L%d;", tbl, hi, skipL)
+	g.line("if (!(%s < (%s)->hcap)) goto L%d;", hi, hsnap, breakL)
+	g.line("if ((%s)->hash[%s].key.tag == T_NIL || (%s)->hash[%s].key.tag == T_DEAD) goto L%d;", hsnap, hi, hsnap, hi, skipL)
 	keyVal := g.newTemp("Val")
 	valVal := g.newTemp("Val")
-	g.line("%s = %s->hash[%s].key;", keyVal, tbl, hi)
-	g.line("%s = %s->hash[%s].val;", valVal, tbl, hi)
+	g.line("%s = %s->hash[%s].key;", keyVal, hsnap, hi)
+	g.line("%s = %s->hash[%s].val;", valVal, hsnap, hi)
 	if len(syms) > 0 {
 		g.assignLoopVar(syms[0], keyVal, Type{K: KAny})
 	}
 	if len(syms) > 1 {
 		g.assignLoopVar(syms[1], valVal, Type{K: KAny})
+	}
+	for i := 2; i < len(syms); i++ {
+		g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
 	}
 	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: step2})
 	for _, b := range s.Body {

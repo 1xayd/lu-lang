@@ -63,22 +63,36 @@ func TestBugReportCompileErrors(t *testing.T) {
 }
 
 func TestCompileTolerantInputs(t *testing.T) {
-	// Inputs that must compile cleanly after the lexer/parser fixes.
-	srcs := []string{
-		"\xef\xbb\xbfprint(\"bom\")\n",                   // UTF-8 BOM
-		"local s = \"\xff\xfe\"\nprint(#s)\n",            // raw invalid UTF-8 bytes in string
-		"print(\"a\\\r\nb\")\n",                          // CRLF line continuation
-		"print(1\n, 2)\n",                                // newlines inside call args
-		"local t = {1; 2; x = 3}\n",                      // semicolon table separator
-		"local x = 1e999\n",                              // overflowing float literal -> +inf
-		"local y = -9223372036854775808\nprint(y & 1)\n", // INT64_MIN as integer literal
-		"local f = function() return 1 end\nlocal g = f\nprint(g())\n",
-		"print(assert(5))\n",
+	// Inputs that must compile cleanly after the lexer/parser fixes. Execute
+	// them too so wrong runtime results are caught, not just compile errors.
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"utf8 bom", "\xef\xbb\xbfprint(\"bom\")\n", "bom"},
+		{"raw invalid utf8 in string", "local s = \"\xff\xfe\"\nprint(#s)\n", "2.000000"},
+		{"crlf line continuation", "print(\"a\\\r\nb\")\n", "ab"},
+		{"newline in call args", "print(1\n, 2)\n", "1.000000\t2.000000"},
+		{"semicolon table separator", "local t = {1; 2; x = 3}\nprint(t[1], t[2], t.x)\n", "1.000000\t2.000000\t3.000000"},
+		{"overflowing float literal", "local x = 1e999\nprint(x > 0)\n", "true"},
+		{"int64 min literal", "local y = -9223372036854775808\nprint(y // 2, y & 1)\n", "-4611686018427387904.000000\t0.000000"},
+		{"function literal roundtrip", "local f = function() return 1 end\nlocal g = f\nprint(g())\n", "1.000000"},
+		{"assert return value", "print(assert(5))\n", "5.000000"},
 	}
-	for i, src := range srcs {
-		if _, err := codegen.CompileToC(src); err != nil {
-			t.Errorf("case %d failed to compile: %v", i, err)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := codegen.CompileToC(tc.src); err != nil {
+				t.Fatalf("failed to compile: %v", err)
+			}
+			got, err := compileLuSource(t, tc.src)
+			if err != nil {
+				t.Fatalf("failed to run: %v", err)
+			}
+			if normalizeOutput(got) != tc.want {
+				t.Fatalf("output %q, want %q", normalizeOutput(got), tc.want)
+			}
+		})
 	}
 }
 

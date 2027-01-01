@@ -413,6 +413,70 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 	return compileC(csrc, outPath, false)
 }
 
+// ccCandidate is one C compiler command: an executable plus optional leading
+// arguments (from CC="ccache gcc", CC="gcc -m32", ...).
+type ccCandidate struct {
+	exe  string
+	args []string
+}
+
+func (c ccCandidate) String() string {
+	if len(c.args) == 0 {
+		return c.exe
+	}
+	return c.exe + " " + strings.Join(c.args, " ")
+}
+
+// splitCommandLine splits a CC-style command line into arguments. Single and
+// double quotes group words; backslashes escape quotes, whitespace and other
+// backslashes but are otherwise kept literally so Windows paths survive.
+func splitCommandLine(s string) []string {
+	var out []string
+	var b strings.Builder
+	quote := byte(0)
+	started := false
+	flush := func() {
+		if started {
+			out = append(out, b.String())
+			b.Reset()
+			started = false
+		}
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) {
+			n := s[i+1]
+			if n == '"' || n == '\'' || n == '\\' || n == ' ' || n == '\t' || n == '\r' || n == '\n' {
+				b.WriteByte(n)
+				started = true
+				i++
+				continue
+			}
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+				continue
+			}
+			b.WriteByte(c)
+			started = true
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			started = true
+		case ' ', '\t', '\r', '\n':
+			flush()
+		default:
+			b.WriteByte(c)
+			started = true
+		}
+	}
+	flush()
+	return out
+}
+
 // compileC compiles generated C to an executable or shared library using the
 // host C compiler (gcc/clang/cc). Shared libraries are used for module DLLs.
 func compileC(csrc, outPath string, shared bool) error {
@@ -430,26 +494,33 @@ func compileC(csrc, outPath string, shared bool) error {
 		pluginArgs = nil
 		explicitPlugin = false
 	}
-	var ccs []string
+	var ccs []ccCandidate
 	if cc := os.Getenv("CC"); cc != "" {
-		ccs = append(ccs, cc)
+		if parts := splitCommandLine(cc); len(parts) > 0 {
+			ccs = append(ccs, ccCandidate{exe: parts[0], args: parts[1:]})
+		}
 	}
 	if len(pluginArgs) > 0 && runtime.GOOS == "windows" && os.Getenv("CC") == "" {
 		// When the Lu plugin is available, make it the default by preferring a
 		// plugin-capable GCC over a PATH gcc that cannot load plugins (e.g.
 		// WinLibs).
-		ccs = append(ccs, pluginCapableGCCs()...)
+		for _, g := range pluginCapableGCCs() {
+			ccs = append(ccs, ccCandidate{exe: g})
+		}
 	}
-	ccs = append(ccs, "gcc", "cc", "clang")
-	var lastErr error
-	for _, cc := range ccs {
-		if _, err := exec.LookPath(cc); err != nil {
-			lastErr = err
+	for _, name := range []string{"gcc", "cc", "clang"} {
+		ccs = append(ccs, ccCandidate{exe: name})
+	}
+	var missing []string
+	var runErrs []string
+	for _, cand := range ccs {
+		if _, err := exec.LookPath(cand.exe); err != nil {
+			missing = append(missing, fmt.Sprintf("%s: %v", cand, err))
 			continue
 		}
 		ccPluginArgs := pluginArgs
 		if len(ccPluginArgs) > 0 && !explicitPlugin && runtime.GOOS == "windows" {
-			if !compilerHasPluginImportLib(cc) {
+			if !compilerHasPluginImportLib(cand.exe, cand.args...) {
 				ccPluginArgs = nil
 			}
 		}
@@ -487,18 +558,28 @@ func compileC(csrc, outPath string, shared bool) error {
 		}
 		var errs []string
 		for _, args := range attempts {
-			cmd := exec.Command(cc, args...)
-			cmd.Env = compilerEnv(cc)
+			full := append(append([]string{}, cand.args...), args...)
+			cmd := exec.Command(cand.exe, full...)
+			cmd.Env = compilerEnv(cand.exe)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
 				return nil
 			}
 			errs = append(errs, fmt.Sprintf("%v\n%s", err, string(out)))
 		}
-		lastErr = fmt.Errorf("C compiler %s failed:\n%s", cc, strings.Join(errs, "\n"))
+		runErrs = append(runErrs, fmt.Sprintf("C compiler %s failed:\n%s", cand, strings.Join(errs, "\n")))
 		continue
 	}
-	return fmt.Errorf("all C compilers failed: %v", lastErr)
+	// A real compiler failure must not be hidden by a later candidate that is
+	// simply not installed; report only the actual diagnostics. Only report
+	// "no compiler found" when every candidate was absent.
+	if len(runErrs) > 0 {
+		return fmt.Errorf("all C compilers failed:\n%s", strings.Join(runErrs, "\n"))
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("no C compiler found: %s", strings.Join(missing, "; "))
+	}
+	return fmt.Errorf("no C compiler found")
 }
 
 // runCSource compiles generated C into a temporary executable and runs it.
@@ -581,9 +662,11 @@ func pluginCapableGCCs() []string {
 }
 
 // compilerHasPluginImportLib reports whether cc's GCC plugin directory ships
-// the cc1.exe import library required for Windows GCC plugins.
-func compilerHasPluginImportLib(cc string) bool {
-	out, err := exec.Command(cc, "-print-file-name=plugin").Output()
+// the cc1.exe import library required for Windows GCC plugins. extra holds any
+// leading arguments from CC="ccache gcc".
+func compilerHasPluginImportLib(cc string, extra ...string) bool {
+	args := append(append([]string{}, extra...), "-print-file-name=plugin")
+	out, err := exec.Command(cc, args...).Output()
 	if err != nil {
 		return false
 	}
@@ -598,7 +681,9 @@ func compilerHasPluginImportLib(cc string) bool {
 // luPluginFlags returns compiler flags for the optional Lu-specific GCC
 // plugin, plus whether the plugin was explicitly requested via LU_PLUGIN.
 // Set LU_PLUGIN=/path/to/lu_opt.dll (or .so) to force a specific build, or
-// place the plugin in plugin/ next to lucc or in the current directory.
+// place the plugin in plugin/ next to the lucc executable. The current
+// working directory is deliberately not searched so that running lucc inside
+// an untrusted directory cannot load attacker-controlled native code.
 // Set LU_NO_PLUGIN=1 to disable plugin loading.
 func luPluginFlags() ([]string, bool) {
 	if os.Getenv("LU_NO_PLUGIN") != "" {
@@ -612,15 +697,10 @@ func luPluginFlags() ([]string, bool) {
 			ext = "dll"
 		}
 		name := "lu_opt." + ext
-		var candidates []string
 		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "plugin", name))
-		}
-		candidates = append(candidates, filepath.Join("plugin", name))
-		for _, c := range candidates {
+			c := filepath.Join(filepath.Dir(exe), "plugin", name)
 			if st, err := os.Stat(c); err == nil && !st.IsDir() {
 				path = c
-				break
 			}
 		}
 	}

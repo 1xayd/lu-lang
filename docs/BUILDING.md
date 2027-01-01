@@ -6,7 +6,13 @@
 - A host C compiler on `PATH`: `gcc`, `cc`, or `clang` (MinGW-w64 gcc on
   Windows, system gcc/clang on Linux/macOS).
   - MinGW users need the `ucrt`/`posix` or standard MinGW-w64 gcc; the driver
-    tries `gcc`, then `cc`, then `clang`.
+    tries `gcc`, then `cc`, then `clang`. Setting `CC` prepends a candidate
+    command line, and arguments are supported (`CC="ccache gcc"`,
+    `CC="gcc -m32"`; single/double quotes group words). Only the executable is
+    resolved with `LookPath`; the extra arguments are placed before the
+    standard compiler flags. Real compiler diagnostics are preserved when a
+    later candidate is missing (the "not found" lookup error no longer
+    overwrites an earlier compile failure).
 - For benchmarks only: Zig (0.17+ tested ReleaseFast), Go 1.25+; C and Lu
   need only the tools above.
 
@@ -112,9 +118,12 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   output, and runs `TestLoop10MPerformance` on `tests/perf/loop10m.lu` (set
   `LU_MAX_LOOP10M_MS` to enforce a bound). Other perf microbenchmarks live in
   `tests/perf/`; `examples/` holds standalone demos.
-- `regression_test.go`, `lexer/lexer_test.go` and `ir/codec_test.go` add
-  compile-error, runtime-error, lexer/parser, bytecode-codec and
-  safety/RCE-hardening regressions covering the audit findings.
+- `regression_test.go`, `lexer/lexer_test.go`, `parser/round2_parser_test.go`,
+  `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
+  `ir/codec_test.go` add compile-error, runtime-error, lexer/parser,
+  type-inference, codegen-shape, bytecode-codec and safety/RCE-hardening
+  regressions covering both audit rounds.
+- `tests/25_round2_backend.lu` exercises the round-2 fixes end-to-end.
 - `modules_test.go` tests project folders, embedded modules, per-module shared
   library builds/loading, missing/circular module errors, debugger
   breakpoints/trace, and stack-trace line reporting.
@@ -200,7 +209,10 @@ See `bench/README.md` for the complete command list.
 `lucc` builds fine without it. On plugin-capable GCC (normal Linux GCC, or
 MSYS2 UCRT64 GCC with `mingw-w64-ucrt-x86_64-gcc-plugin`), build
 `plugin/lu_opt.so` / `plugin/lu_opt.dll` with `make -C plugin`; `lucc` then
-auto-detects it (or set `LU_PLUGIN=/path` and `LU_PLUGIN_ARGS=...`).
+auto-detects the plugin only next to the executable (`<exe-dir>/plugin/lu_opt.*`)
+or uses an explicit `LU_PLUGIN=/path` (with optional `LU_PLUGIN_ARGS=...`).
+The current working directory is deliberately not searched, so running `lucc`
+inside an untrusted checkout cannot load an attacker-supplied `plugin/lu_opt.*`.
 Plain WinLibs MinGW lacks `plugin/cc1.exe.a` and exported cc1 symbols; `lucc`
 detects that and compiles without the plugin. See `plugin/README.md`.
 

@@ -1,0 +1,285 @@
+-- Round-2 backend regression coverage (R3-R8, R21-R38).
+-- R23: globals read before first assignment observe nil for every type.
+print(gi, gf, gb, gs, gt, gfn)
+gi = 5
+gf = 2.5
+gb = true
+gs = "s"
+gt = {1}
+gfn = function() return 1 end
+print(gi, gf, gb, gs, gt[1], gfn == nil)
+
+-- R24: constant-folded and/or agrees with emitted/static types at table keys.
+local tk = {}
+tk[true and 1] = 5
+print(tk[1])
+tk[false or 2] = 99
+print(tk[2])
+tk[1.5 and 9007199254740993] = 7
+print(tk[9007199254740993], tk[9007199254740992])
+tk[assert(true and 1)] = 8
+print(tk[1])
+
+-- R25/R26: dynamic functions keep dynamic parameters (no Int/Float poisoning).
+local dyn = {}
+dyn[1] = function(x) return x + 1 end
+dyn[2] = function(x) return -x end
+dyn[3] = function(x) return x * 2 end
+dyn[4] = function(x)
+  local y = x / 2
+  return x & 1
+end
+dyn[5] = function(x)
+  local y = x / 2
+  local z = x + 1
+  return z
+end
+print(dyn[1](2.5), dyn[2](2.5), dyn[3](1.25))
+print(dyn[4](3))
+local big = dyn[5](9007199254740993)
+print(big == 9007199254740994, math.type(big))
+local function unused(x)
+  local y = x / 2
+  return x & 1
+end
+
+-- R27: value-returning and/or preserves selected operand type/value.
+local fx = 1.5
+local fy = fx and 2
+print(math.type(fy), fy)
+local bz = 9007199254740993
+local bw = bz or 2.5
+print(math.type(bw), bw == bz)
+print(("abc")[1.5 and 2])
+
+-- R30: string indexing with an Any index stays KString.
+local ss = "abc"
+local ib = {2}
+local ai = ib[1]
+print(ss[ai][1])
+local mt = {}
+local ib2 = {1}
+local ai2 = ib2[1]
+mt[ss[ai2]] = 1
+print(mt.a)
+
+-- R3: comparison-only parameters / table.sort comparators.
+local words = {"pear", "apple", "fig"}
+table.sort(words, function(a, b) return a < b end)
+print(table.concat(words, ","))
+local floats = {2.5, 1.5, 3.5}
+table.sort(floats, function(a, b) return a < b end)
+print(table.concat(floats, ","))
+local cmp = function(a, b) return a < b end
+local w2 = {"pear", "apple", "fig"}
+table.sort(w2, cmp)
+print(table.concat(w2, ","))
+local holder = {lt = function(a, b) return a < b end}
+print(holder.lt("a", "b"))
+
+-- R4: exact-integral floats accepted in integer positions.
+local s4 = "abcdef"
+print(string.sub(s4, #s4 / 2))
+for i = 1, #s4 / 2 do print(s4[i]) end
+print(string.char(65.0))
+local t4 = {66.0}
+print(string.char(t4[1]))
+print(string.byte("abc", 2.0))
+local a4 = {10, 20, 30}
+print(table.remove(a4, 2.0))
+table.insert(a4, 1.0, 9)
+print(table.concat(a4, ","))
+print(string.sub(s4, 2.0, 4.0), string.rep("x", 2.0))
+local d4 = {5, 2.0}
+print(d4[1] & d4[2])
+
+-- R5: numeric for with Any bounds/step and widened locals.
+for i = 1, tonumber("3") do print(i) end
+local tb5 = {1, 5, 2}
+for i = tb5[1], tb5[2], tb5[3] do print(i) end
+local cfg = {n = 2}
+for i = 1, cfg.n do print(i) end
+local n5 = 2
+for i = 1, n5 do print(i) end
+n5 = "finished"
+print(n5)
+
+-- R31: extra generic-for variables are nil each iteration.
+local g31 = {10, 20}
+for i, v, extra in ipairs(g31) do print(i, v, extra == nil) end
+for i, v, extra in pairs(g31) do print(i, v, extra == nil) end
+
+-- R35: dynamic nil separator in table.concat.
+local c35 = {1, 2}
+local sep35 = c35[3]
+print(table.concat(c35, sep35))
+
+-- R34: user table fields shadow table builtin method names.
+local shadow = {sort = function(self) return 42 end, insert = function(self, v) return v + 1 end}
+print(shadow:sort())
+print(shadow:insert(5))
+local u34 = {3, 1, 2}
+u34.sort = function(self) return 99 end
+print(u34:sort(), u34[1], u34[3])
+local plain = {3, 1, 2}
+plain:sort()
+print(table.concat(plain, ","))
+local pr34 = {1, 2, 3}
+print(pr34:remove(), #pr34)
+local pc34 = {1, 2}
+print(pc34:concat("-"))
+local proto34 = {sort = function(self) return 7 end}
+local pt34 = {3, 1, 2}
+__setproto(pt34, proto34)
+print(pt34:sort())
+
+-- R6: %q literal forms and escapes.
+print(string.format("%q", "\a"))
+print(string.format("%q", "\0" .. "0"))
+print(string.format("%q", "a\nb\0c"))
+print(string.format("%q|%q|%q|%q", nil, true, 12.5, "x"))
+
+-- R7: integral format conversions still work.
+print(string.format("%d %u %x %o %c", 42.0, 5, 255.0, 8, 65.0))
+
+-- R32: closed handles are nil everywhere.
+local hp = "lu_round2_tmp.txt"
+local hf = io.open(hp, "w")
+local ha = hf
+io.close(hf)
+print(hf == nil, ha == nil, hf and "truthy" or "falsy", not ha, type(hf), tostring(ha))
+local ht = {hf}
+print(ht[1] == nil, type(ht[1]), tostring(ht[1]))
+os.remove(hp)
+
+-- R36: os.getcwd returns a string (or nil on failure, not an exit).
+local cwd = os.getcwd()
+print(type(cwd), #cwd > 0)
+
+-- R28: self-recursion env reuse respects actual callee closure.
+local function make(off)
+  local function f(n, self)
+    if n <= 0 then return off end
+    return self(n - 1, self) + 1
+  end
+  return f
+end
+local ma = make(1)
+local mb = make(2)
+print(ma(2, mb))
+local function fib(n)
+  if n < 2 then return n end
+  return fib(n - 1) + fib(n - 2)
+end
+print(fib(10))
+
+-- R33: assert evaluates all arguments eagerly.
+local acalls = 0
+local function bump() acalls = acalls + 1; return "m" end
+assert(1 == 1, bump())
+print(acalls)
+
+-- R29/R38: hash deletion during pairs and bulk deletion.
+local h29 = {a = 1, b = 2, c = 3, d = 4}
+local hseen = 0
+local hfirst = nil
+for k in pairs(h29) do
+  hseen = hseen + 1
+  if hfirst == nil then
+    hfirst = k
+    h29[k] = nil
+  end
+end
+print(hseen, h29[hfirst] == nil)
+local h29b = {a = 1, b = 2, c = 3, d = 4}
+local seen29b = 0
+for k, v in pairs(h29b) do
+  seen29b = seen29b + 1
+  if k == "b" then h29b.a = nil end
+end
+print(seen29b, h29b.a)
+for i = 1, 2000 do
+  h29["x" .. i] = i
+end
+for i = 1, 2000 do
+  h29["x" .. i] = nil
+end
+print("bulk-done")
+
+-- R34 dynamic receivers: table fields win, string receivers use string builtins.
+local dyn34 = ({len = function(self) return 77 end, find = function(self) return 5 end, upper = function(self) return "UP" end})
+print(dyn34:len(), dyn34:find(), dyn34:upper())
+local str34 = ({"abc"})[1]
+print(str34:len(), str34:upper(), str34:sub(2), str34:find("b"))
+local fmt34 = ({"%s=%d"})[1]
+print(fmt34:format("y", 5))
+
+-- EXPECT: nil	nil	nil	nil	nil	nil
+-- EXPECT: 5.000000	2.500000	true	s	1.000000	false
+-- EXPECT: 5.000000
+-- EXPECT: 99.000000
+-- EXPECT: 7.000000	nil
+-- EXPECT: 8.000000
+-- EXPECT: 3.500000	-2.500000	2.500000
+-- EXPECT: 1.000000
+-- EXPECT: true	integer
+-- EXPECT: integer	2.000000
+-- EXPECT: integer	true
+-- EXPECT: b
+-- EXPECT: b
+-- EXPECT: 1.000000
+-- EXPECT: apple,fig,pear
+-- EXPECT: 1.500000,2.500000,3.500000
+-- EXPECT: apple,fig,pear
+-- EXPECT: true
+-- EXPECT: cdef
+-- EXPECT: a
+-- EXPECT: b
+-- EXPECT: c
+-- EXPECT: A
+-- EXPECT: B
+-- EXPECT: 98.000000
+-- EXPECT: 20.000000
+-- EXPECT: 9.000000,10.000000,30.000000
+-- EXPECT: bcd	xx
+-- EXPECT: 0.000000
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000
+-- EXPECT: 1.000000
+-- EXPECT: 3.000000
+-- EXPECT: 5.000000
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: finished
+-- EXPECT: 1.000000	10.000000	true
+-- EXPECT: 2.000000	20.000000	true
+-- EXPECT: 1.000000	10.000000	true
+-- EXPECT: 2.000000	20.000000	true
+-- EXPECT: 1.0000002.000000
+-- EXPECT: 42.000000
+-- EXPECT: 6.000000
+-- EXPECT: 99.000000	3.000000	2.000000
+-- EXPECT: 1.000000,2.000000,3.000000
+-- EXPECT: 3.000000	2.000000
+-- EXPECT: 1.000000-2.000000
+-- EXPECT: 7.000000
+-- EXPECT: "\a"
+-- EXPECT: "\x000"
+-- EXPECT: "a\nb\x00c"
+-- EXPECT: nil|true|12.5|"x"
+-- EXPECT: 42 5 ff 10 A
+-- EXPECT: true	true	falsy	true	nil	nil
+-- EXPECT: true	nil	nil
+-- EXPECT: string	true
+-- EXPECT: 4.000000
+-- EXPECT: 55.000000
+-- EXPECT: 1.000000
+-- EXPECT: 4.000000	true
+-- EXPECT: 4.000000	nil
+-- EXPECT: bulk-done
+-- EXPECT: 77.000000	5.000000	UP
+-- EXPECT: 3.000000	ABC	bc	2.000000
+-- EXPECT: y=5

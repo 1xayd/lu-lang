@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Lexer operates on raw source bytes so byte strings (including arbitrary
@@ -12,11 +14,10 @@ import (
 // skipped; embedded NUL bytes are reported as errors instead of silently
 // truncating the source.
 type Lexer struct {
-	src     []byte
-	i       int // index of current byte; -1 initially
-	line    int
-	col     int
-	nesting int // (), [], {} nesting depth; newlines inside are whitespace
+	src  []byte
+	i    int // index of current byte; -1 initially
+	line int
+	col  int
 }
 
 func New(input string) *Lexer {
@@ -25,24 +26,32 @@ func New(input string) *Lexer {
 	if len(b) >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
 		b = b[3:]
 	}
-	l := &Lexer{src: b, i: -1, line: 1}
+	l := &Lexer{src: b, i: -1, line: 1, col: 1}
 	l.advance()
 	return l
 }
 
 func (l *Lexer) eof() bool { return l.i >= len(l.src) }
 
+// advance moves to the next source byte. l.line/l.col always describe the
+// byte at l.i (1-based line and column). LF, CRLF, and lone CR all advance
+// the line counter; CRLF counts as a single line break.
 func (l *Lexer) advance() {
+	if l.i >= 0 && l.i < len(l.src) {
+		switch l.src[l.i] {
+		case '\n':
+			l.line++
+			l.col = 1
+		case '\r':
+			if l.i+1 >= len(l.src) || l.src[l.i+1] != '\n' {
+				l.line++
+				l.col = 1
+			}
+		default:
+			l.col++
+		}
+	}
 	l.i++
-	if l.i >= len(l.src) {
-		return
-	}
-	if l.src[l.i] == '\n' {
-		l.line++
-		l.col = 0
-	} else {
-		l.col++
-	}
 }
 
 func (l *Lexer) cur() byte {
@@ -98,7 +107,7 @@ func (l *Lexer) NextToken() Token {
 		// Skip non-newline whitespace.
 		for !l.eof() {
 			c := l.cur()
-			if c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f' {
+			if c == ' ' || c == '\t' || c == '\v' || c == '\f' {
 				l.advance()
 				continue
 			}
@@ -113,10 +122,14 @@ func (l *Lexer) NextToken() Token {
 			l.advance()
 			return Token{Type: ILLEGAL, Lit: "unexpected NUL byte in source", Line: line, Col: col}
 		}
-		if c == '\n' {
-			l.advance()
-			if l.nesting > 0 {
-				continue // newlines are whitespace inside (), [], {}
+		// LF, CRLF, and lone CR are all newlines. Newlines are always
+		// emitted; the parser decides contextually where they are whitespace.
+		if c == '\n' || c == '\r' {
+			if c == '\r' && l.peek(1) == '\n' {
+				l.advance()
+				l.advance()
+			} else {
+				l.advance()
 			}
 			return Token{Type: NEWLINE, Lit: "\n", Line: line, Col: col}
 		}
@@ -143,8 +156,16 @@ func (l *Lexer) NextToken() Token {
 					}
 					closeStr := "]" + strings.Repeat("=", eq) + "]"
 					closed := false
+					nlLine, nlCol := 0, 0
 					for !l.eof() {
-						if l.cur() == ']' {
+						ch := l.cur()
+						if ch == 0 {
+							return Token{Type: ILLEGAL, Lit: "unexpected NUL byte in comment", Line: l.line, Col: l.col}
+						}
+						if nlLine == 0 && (ch == '\n' || ch == '\r') {
+							nlLine, nlCol = l.line, l.col
+						}
+						if ch == ']' {
 							ok := true
 							for k := 0; k < len(closeStr); k++ {
 								b, valid := l.peekN(k)
@@ -166,10 +187,22 @@ func (l *Lexer) NextToken() Token {
 					if !closed {
 						return Token{Type: ILLEGAL, Lit: "unterminated long comment", Line: line, Col: col}
 					}
+					if nlLine != 0 {
+						// A long comment containing newlines is whitespace that
+						// still separates statements/expressions.
+						return Token{Type: NEWLINE, Lit: "\n", Line: nlLine, Col: nlCol}
+					}
 					continue // skip whitespace after comment; may yield newline next
 				}
 			}
-			for !l.eof() && l.cur() != '\n' {
+			for !l.eof() {
+				ch := l.cur()
+				if ch == '\n' || ch == '\r' {
+					break
+				}
+				if ch == 0 {
+					return Token{Type: ILLEGAL, Lit: "unexpected NUL byte in comment", Line: l.line, Col: l.col}
+				}
 				l.advance()
 			}
 			continue
@@ -206,33 +239,21 @@ func (l *Lexer) NextToken() Token {
 			return Token{Type: HASH, Lit: "#", Line: startLine, Col: startCol}
 		case '{':
 			l.advance()
-			l.nesting++
 			return Token{Type: LBRACE, Lit: "{", Line: startLine, Col: startCol}
 		case '}':
 			l.advance()
-			if l.nesting > 0 {
-				l.nesting--
-			}
 			return Token{Type: RBRACE, Lit: "}", Line: startLine, Col: startCol}
 		case '[':
 			l.advance()
-			l.nesting++
 			return Token{Type: LBRACK, Lit: "[", Line: startLine, Col: startCol}
 		case ']':
 			l.advance()
-			if l.nesting > 0 {
-				l.nesting--
-			}
 			return Token{Type: RBRACK, Lit: "]", Line: startLine, Col: startCol}
 		case '(':
 			l.advance()
-			l.nesting++
 			return Token{Type: LPAREN, Lit: "(", Line: startLine, Col: startCol}
 		case ')':
 			l.advance()
-			if l.nesting > 0 {
-				l.nesting--
-			}
 			return Token{Type: RPAREN, Lit: ")", Line: startLine, Col: startCol}
 
 		case ':':
@@ -354,7 +375,7 @@ func (l *Lexer) NextToken() Token {
 			return Token{Type: COMMA, Lit: ",", Line: startLine, Col: startCol}
 		}
 
-		if isIdentStart(c) {
+		if l.isIdentStartAt(l.i) {
 			s := l.readIdent()
 			if t, ok := kw[s]; ok {
 				return Token{Type: t, Lit: s, Line: startLine, Col: startCol}
@@ -383,6 +404,36 @@ func isIdentStart(b byte) bool {
 }
 func isIdent(b byte) bool { return isIdentStart(b) || isDigit(b) }
 
+// decodeRuneAt decodes the UTF-8 rune starting at byte offset off. Invalid
+// UTF-8 sequences (including lone high bytes) return ok=false.
+func (l *Lexer) decodeRuneAt(off int) (rune, int, bool) {
+	if off < 0 || off >= len(l.src) {
+		return 0, 0, false
+	}
+	c := l.src[off]
+	if c < 0x80 {
+		return rune(c), 1, true
+	}
+	r, size := utf8.DecodeRune(l.src[off:])
+	if r == utf8.RuneError && size == 1 {
+		return 0, 0, false
+	}
+	return r, size, true
+}
+
+func isIdentStartRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r)
+}
+
+func isIdentContRune(r rune) bool {
+	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func (l *Lexer) isIdentStartAt(off int) bool {
+	r, _, ok := l.decodeRuneAt(off)
+	return ok && isIdentStartRune(r)
+}
+
 func (l *Lexer) lexNumberOrDot(line, col int) Token {
 	start := l.i
 	isFloat := false
@@ -398,7 +449,7 @@ func (l *Lexer) lexNumberOrDot(line, col int) Token {
 		if l.i == hs {
 			return Token{Type: ILLEGAL, Lit: "malformed number: " + lit, Line: line, Col: col}
 		}
-		if !l.eof() && (isIdentStart(l.cur()) || l.cur() == '.') {
+		if !l.eof() && (l.isIdentStartAt(l.i) || l.cur() == '.') {
 			return Token{Type: ILLEGAL, Lit: "malformed number", Line: line, Col: col}
 		}
 		if _, err := strconv.ParseUint(string(l.src[hs:l.i]), 16, 64); err != nil {
@@ -435,7 +486,7 @@ func (l *Lexer) lexNumberOrDot(line, col int) Token {
 	// Reject trailing identifier characters or extra dots (12abc, 1_000, 1.5.5).
 	if !l.eof() {
 		c := l.cur()
-		if isIdentStart(c) || (c == '.' && l.peek(1) != '.') {
+		if l.isIdentStartAt(l.i) || (c == '.' && l.peek(1) != '.') {
 			return Token{Type: ILLEGAL, Lit: fmt.Sprintf("malformed number: %s", string(l.src[start:l.i])), Line: line, Col: col}
 		}
 	}
@@ -463,8 +514,22 @@ func (l *Lexer) lexNumberOrDot(line, col int) Token {
 
 func (l *Lexer) readIdent() string {
 	start := l.i
-	for !l.eof() && isIdent(l.cur()) {
-		l.advance()
+	for !l.eof() {
+		c := l.cur()
+		if c < 0x80 {
+			if !isIdent(c) {
+				break
+			}
+			l.advance()
+			continue
+		}
+		r, size, ok := l.decodeRuneAt(l.i)
+		if !ok || !isIdentContRune(r) {
+			break
+		}
+		for k := 0; k < size; k++ {
+			l.advance()
+		}
 	}
 	return string(l.src[start:l.i])
 }
@@ -481,7 +546,10 @@ func (l *Lexer) readString(quote byte) (string, error) {
 			l.advance()
 			return sb.String(), nil
 		}
-		if c == '\n' {
+		if c == 0 {
+			return "", fmt.Errorf("unexpected NUL byte in string")
+		}
+		if c == '\n' || c == '\r' {
 			return "", fmt.Errorf("unterminated string")
 		}
 		if c == '\\' {
@@ -545,6 +613,9 @@ func (l *Lexer) readString(quote byte) (string, error) {
 				l.advance() // first hex digit
 				l.advance() // second hex digit
 			default:
+				if e == 0 {
+					return "", fmt.Errorf("unexpected NUL byte in string")
+				}
 				return "", fmt.Errorf("bad escape \\%c", e)
 			}
 			continue

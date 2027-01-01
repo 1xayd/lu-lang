@@ -23,12 +23,19 @@
     mutexes, thread.with, channels, GC allocation stress and thread ids.
   - `24_ffi.lu` covers generic ffi.call signatures, call_i/call_d, allocated
     memory, pointer arithmetic and typed ffi read/write.
+  - `25_round2_backend.lu` covers the round-2 audit fixes: boxed globals,
+    parenthesized builtins/namespaces, dynamic numeric-for bounds, value
+    `and`/`or`, integral floats, dynamic functions/comparators, `%q` literals,
+    `pairs` deletion stability, eager builtin arguments, handle invalidation,
+    builtin-named methods and table.concat nil separators.
 - `modules_test.go` covers project folders with `require`, embedded module
   runs, per-module shared-library builds (`.dll`/`.so`), missing/circular
   module errors, `-debug` stack traces, `-trace`, and the interactive debugger.
-- `regression_test.go`, `lexer/lexer_test.go`, `ir/codec_test.go` add
-  compile-error, runtime-error, malformed-source, bytecode-codec, CLI and
-  safety/RCE-hardening regression tests.
+- `regression_test.go`, `lexer/lexer_test.go`, `parser/round2_parser_test.go`,
+  `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
+  `ir/codec_test.go` add compile-error, runtime-error, malformed-source,
+  lexer/parser/type-inference/codegen-shape, bytecode-codec, CLI and
+  safety/RCE-hardening regression tests for both audit rounds.
 - `tests/perf/` holds performance microbenchmarks that are not part of the
   output-check test suite:
   - `loop10m.lu` — used by `TestLoop10MPerformance` / `BenchmarkLoop10M`

@@ -9,23 +9,89 @@ import (
 	"lu/lexer"
 )
 
+// Parser consumes a token slice produced by the lexer. Newlines are always
+// emitted by the lexer; nlSpace tracks bracket/expression contexts where
+// newlines are treated as whitespace. Blocks reset nlSpace to 0 because
+// statement boundaries inside a function/if/loop body are significant even
+// when that body is nested inside a table constructor or call argument list.
 type Parser struct {
-	l         *lexer.Lexer
-	cur       lexer.Token
-	peek      lexer.Token
+	toks      []lexer.Token
+	pos       int
+	nlSpace   int
 	structSeq int
 }
 
 func New(l *lexer.Lexer) *Parser {
-	p := &Parser{l: l}
-	p.cur = l.NextToken()
-	p.peek = l.NextToken()
+	p := &Parser{}
+	for {
+		t := l.NextToken()
+		p.toks = append(p.toks, t)
+		if t.Type == lexer.EOF {
+			break
+		}
+		if t.Type == lexer.ILLEGAL {
+			p.toks = append(p.toks, lexer.Token{Type: lexer.EOF, Line: t.Line, Col: t.Col})
+			break
+		}
+	}
 	return p
 }
 
+func (p *Parser) skipIgnored() {
+	if p.nlSpace > 0 {
+		for p.toks[p.pos].Type == lexer.NEWLINE {
+			p.pos++
+		}
+	}
+}
+
+func (p *Parser) cur() lexer.Token {
+	p.skipIgnored()
+	return p.toks[p.pos]
+}
+
+func (p *Parser) peek() lexer.Token {
+	p.skipIgnored()
+	j := p.pos + 1
+	if j >= len(p.toks) {
+		return p.toks[len(p.toks)-1]
+	}
+	if p.nlSpace > 0 {
+		for p.toks[j].Type == lexer.NEWLINE {
+			j++
+			if j >= len(p.toks) {
+				return p.toks[len(p.toks)-1]
+			}
+		}
+	}
+	return p.toks[j]
+}
+
 func (p *Parser) next() {
-	p.cur = p.peek
-	p.peek = p.l.NextToken()
+	p.skipIgnored()
+	if p.toks[p.pos].Type != lexer.EOF {
+		p.pos++
+	}
+}
+
+// skipNL consumes newline tokens (never semicolons). Used after operators and
+// inside list continuations where a trailing newline is allowed.
+func (p *Parser) skipNL() {
+	for p.toks[p.pos].Type == lexer.NEWLINE {
+		p.pos++
+	}
+}
+
+// skipSeps consumes statement separators (newlines and semicolons).
+func (p *Parser) skipSeps() {
+	for {
+		t := p.cur()
+		if t.Type == lexer.SEMI || t.Type == lexer.NEWLINE {
+			p.next()
+			continue
+		}
+		return
+	}
 }
 
 func (p *Parser) errf(tok lexer.Token, format string, args ...any) error {
@@ -36,29 +102,45 @@ func (p *Parser) errf(tok lexer.Token, format string, args ...any) error {
 }
 
 func (p *Parser) expect(t lexer.TokenType) (lexer.Token, error) {
-	if p.cur.Type != t {
-		return lexer.Token{}, p.errf(p.cur, "expected %s", t)
+	tok := p.cur()
+	if tok.Type != t {
+		return lexer.Token{}, p.errf(tok, "expected %s", t)
 	}
-	tok := p.cur
 	p.next()
 	return tok, nil
 }
 
-func (p *Parser) skipSeps() {
-	for p.cur.Type == lexer.SEMI || p.cur.Type == lexer.NEWLINE {
-		p.next()
+// stmtBoundary reports whether t can legally follow a statement without an
+// explicit separator. Statements must be separated by a newline, a semicolon,
+// the end of a block, or EOF.
+func stmtBoundary(t lexer.TokenType) bool {
+	return t == lexer.NEWLINE || t == lexer.SEMI || t == lexer.EOF || isBlockEnd(t)
+}
+
+func (p *Parser) stmtSepOK(st ast.Stmt, t lexer.Token) bool {
+	return stmtBoundary(t.Type)
+}
+
+func (p *Parser) expectStmtSep(st ast.Stmt) error {
+	t := p.cur()
+	if p.stmtSepOK(st, t) {
+		return nil
 	}
+	return p.errf(t, "expected newline or ';' after statement")
 }
 
 func (p *Parser) ParseProgram() (*ast.Program, error) {
 	prog := &ast.Program{}
 	p.skipSeps()
-	for p.cur.Type != lexer.EOF {
+	for p.cur().Type != lexer.EOF {
 		st, err := p.parseStmt()
 		if err != nil {
 			return nil, err
 		}
 		prog.Stmts = append(prog.Stmts, st)
+		if err := p.expectStmtSep(st); err != nil {
+			return nil, err
+		}
 		p.skipSeps()
 	}
 	return prog, nil
@@ -73,10 +155,11 @@ func isBlockEnd(t lexer.TokenType) bool {
 }
 
 func (p *Parser) parseStmt() (ast.Stmt, error) {
-	if p.cur.Type == lexer.ILLEGAL {
-		return nil, p.errf(p.cur, "unexpected token")
+	cur := p.cur()
+	if cur.Type == lexer.ILLEGAL {
+		return nil, p.errf(cur, "unexpected token")
 	}
-	switch p.cur.Type {
+	switch cur.Type {
 	case lexer.KW_LOCAL:
 		return p.parseLocal()
 	case lexer.KW_FUNCTION:
@@ -96,27 +179,25 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 	case lexer.KW_RETURN:
 		return p.parseReturn()
 	case lexer.KW_BREAK:
-		tok := p.cur
 		p.next()
-		return &ast.BreakStmt{Line: tok.Line}, nil
+		return &ast.BreakStmt{Line: cur.Line}, nil
 	case lexer.KW_CONTINUE:
-		tok := p.cur
 		p.next()
-		return &ast.ContinueStmt{Line: tok.Line}, nil
+		return &ast.ContinueStmt{Line: cur.Line}, nil
 	default:
 		return p.parseExprStmt()
 	}
 }
 
 func (p *Parser) parseExprStmt() (ast.Stmt, error) {
-	line := p.cur.Line
+	line := p.cur().Line
 	x, err := p.parseExpr()
 	if err != nil {
 		return nil, err
 	}
 
 	compound := ""
-	switch p.cur.Type {
+	switch p.cur().Type {
 	case lexer.PLUS_ASSIGN:
 		compound = "+"
 	case lexer.MINUS_ASSIGN:
@@ -136,22 +217,22 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 	}
 	if compound != "" {
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		val, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
 		if !isAssignable(x) {
-			return nil, p.errf(p.cur, "invalid compound assignment left-hand side")
+			return nil, p.errf(p.cur(), "invalid compound assignment left-hand side")
 		}
 		return &ast.AssignStmt{Line: line, Targets: []ast.Expr{x}, Values: []ast.Expr{val}, Ops: []string{compound}}, nil
 	}
 
-	if p.cur.Type == lexer.ASSIGN || p.cur.Type == lexer.COMMA {
+	if p.cur().Type == lexer.ASSIGN || p.cur().Type == lexer.COMMA {
 		targets := []ast.Expr{x}
-		for p.cur.Type == lexer.COMMA {
+		for p.cur().Type == lexer.COMMA {
 			p.next()
-			p.skipSeps()
+			p.skipNL()
 			t, err := p.parsePostfix()
 			if err != nil {
 				return nil, err
@@ -161,13 +242,13 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 		// verify targets
 		for _, t := range targets {
 			if !isAssignable(t) {
-				return nil, p.errf(p.cur, "invalid assignment left-hand side")
+				return nil, p.errf(p.cur(), "invalid assignment left-hand side")
 			}
 		}
 		if _, err := p.expect(lexer.ASSIGN); err != nil {
 			return nil, err
 		}
-		p.skipSeps()
+		p.skipNL()
 		var vals []ast.Expr
 		for {
 			v, err := p.parseExpr()
@@ -175,9 +256,9 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 				return nil, err
 			}
 			vals = append(vals, v)
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				continue
 			}
 			break
@@ -188,7 +269,7 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 	case *ast.CallExpr, *ast.MethodCallExpr:
 		return &ast.ExprStmt{Line: line, X: x}, nil
 	}
-	return nil, p.errf(p.cur, "expression is not a statement (only function calls are allowed)")
+	return nil, p.errf(p.cur(), "expression is not a statement (only function calls are allowed)")
 }
 
 // parseStructDecl desugars:
@@ -200,7 +281,7 @@ func (p *Parser) parseExprStmt() (ast.Stmt, error) {
 // (so methods assigned to Point are visible on instances without appearing in
 // pairs()).
 func (p *Parser) parseStructDecl() (ast.Stmt, error) {
-	line := p.cur.Line
+	line := p.cur().Line
 	p.next() // struct
 	nameTok, err := p.expect(lexer.IDENT)
 	if err != nil {
@@ -220,50 +301,56 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		fields = append(fields, fieldDef{name: name, def: def})
 		return nil
 	}
-	switch p.cur.Type {
+	switch p.cur().Type {
 	case lexer.LBRACE:
 		p.next()
-		p.skipSeps()
-		for p.cur.Type != lexer.RBRACE && p.cur.Type != lexer.EOF {
+		p.nlSpace++
+		for p.cur().Type == lexer.SEMI {
+			p.next()
+		}
+		for p.cur().Type != lexer.RBRACE && p.cur().Type != lexer.EOF {
 			id, err := p.expect(lexer.IDENT)
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			var def ast.Expr
-			if p.cur.Type == lexer.ASSIGN {
+			if p.cur().Type == lexer.ASSIGN {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				def, err = p.parseExpr()
 				if err != nil {
+					p.nlSpace--
 					return nil, err
 				}
 			}
 			if err := addField(id.Lit, def); err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-			if p.cur.Type == lexer.COMMA || p.cur.Type == lexer.SEMI {
+			if p.cur().Type == lexer.COMMA || p.cur().Type == lexer.SEMI {
 				p.next()
-				p.skipSeps()
 				continue
 			}
 			break
 		}
-		p.skipSeps()
 		if _, err := p.expect(lexer.RBRACE); err != nil {
+			p.nlSpace--
 			return nil, err
 		}
+		p.nlSpace--
 	case lexer.KW_DO:
 		p.next()
 		p.skipSeps()
-		for p.cur.Type != lexer.KW_END && p.cur.Type != lexer.EOF {
+		for p.cur().Type != lexer.KW_END && p.cur().Type != lexer.EOF {
 			id, err := p.expect(lexer.IDENT)
 			if err != nil {
 				return nil, err
 			}
 			var def ast.Expr
-			if p.cur.Type == lexer.ASSIGN {
+			if p.cur().Type == lexer.ASSIGN {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				def, err = p.parseExpr()
 				if err != nil {
 					return nil, err
@@ -272,10 +359,16 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 			if err := addField(id.Lit, def); err != nil {
 				return nil, err
 			}
-			p.skipSeps()
-			if p.cur.Type == lexer.COMMA || p.cur.Type == lexer.SEMI {
+			t := p.cur()
+			if t.Type == lexer.COMMA || t.Type == lexer.SEMI {
 				p.next()
 				p.skipSeps()
+			} else if t.Type == lexer.NEWLINE {
+				p.skipSeps()
+			} else if t.Type == lexer.KW_END || t.Type == lexer.EOF {
+				// done
+			} else {
+				return nil, p.errf(t, "expected newline, ',', ';' or 'end' after struct field")
 			}
 		}
 		if _, err := p.expect(lexer.KW_END); err != nil {
@@ -283,37 +376,40 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		}
 	case lexer.LPAREN:
 		p.next()
-		p.skipSeps()
-		for p.cur.Type != lexer.RPAREN && p.cur.Type != lexer.EOF {
+		p.nlSpace++
+		for p.cur().Type != lexer.RPAREN && p.cur().Type != lexer.EOF {
 			id, err := p.expect(lexer.IDENT)
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			var def ast.Expr
-			if p.cur.Type == lexer.ASSIGN {
+			if p.cur().Type == lexer.ASSIGN {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				def, err = p.parseExpr()
 				if err != nil {
+					p.nlSpace--
 					return nil, err
 				}
 			}
 			if err := addField(id.Lit, def); err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
 				continue
 			}
 			break
 		}
-		p.skipSeps()
 		if _, err := p.expect(lexer.RPAREN); err != nil {
+			p.nlSpace--
 			return nil, err
 		}
+		p.nlSpace--
 	default:
-		return nil, p.errf(p.cur, "expected '{', 'do' or '(' after struct name")
+		return nil, p.errf(p.cur(), "expected '{', 'do' or '(' after struct name")
 	}
 
 	p.structSeq++
@@ -391,11 +487,11 @@ func isAssignable(e ast.Expr) bool {
 }
 
 func (p *Parser) parseLocal() (ast.Stmt, error) {
-	line := p.cur.Line
+	line := p.cur().Line
 	if _, err := p.expect(lexer.KW_LOCAL); err != nil {
 		return nil, err
 	}
-	if p.cur.Type == lexer.KW_FUNCTION {
+	if p.cur().Type == lexer.KW_FUNCTION {
 		p.next()
 		nameTok, err := p.expect(lexer.IDENT)
 		if err != nil {
@@ -414,27 +510,28 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 			return nil, err
 		}
 		names = append(names, nameTok.Lit)
-		if p.cur.Type == lexer.COMMA {
+		if p.cur().Type == lexer.COMMA {
 			p.next()
-			p.skipSeps()
+			p.skipNL()
 			continue
 		}
 		break
 	}
 	var vals []ast.Expr
-	p.skipSeps()
-	if p.cur.Type == lexer.ASSIGN {
+	// A newline before '=' ends the local declaration: `local x\n= 5` is not
+	// `local x = 5`.
+	if p.cur().Type == lexer.ASSIGN {
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		for {
 			v, err := p.parseExpr()
 			if err != nil {
 				return nil, err
 			}
 			vals = append(vals, v)
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				continue
 			}
 			break
@@ -444,15 +541,15 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseFuncDecl() (ast.Stmt, error) {
-	line := p.cur.Line
+	line := p.cur().Line
 	p.next() // function
 	nameTok, err := p.expect(lexer.IDENT)
 	if err != nil {
 		return nil, err
 	}
 	var target ast.Expr = &ast.Var{Line: nameTok.Line, Name: nameTok.Lit}
-	for p.cur.Type == lexer.DOT || p.cur.Type == lexer.COLON {
-		sep := p.cur.Type
+	for p.cur().Type == lexer.DOT || p.cur().Type == lexer.COLON {
+		sep := p.cur().Type
 		p.next()
 		f, err := p.expect(lexer.IDENT)
 		if err != nil {
@@ -477,32 +574,33 @@ func (p *Parser) parseFuncDecl() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
-	_, err := p.expect(lexer.LPAREN)
-	if err != nil {
+	if _, err := p.expect(lexer.LPAREN); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
+	p.nlSpace++
+	p.skipNL()
 	var params []string
 	var vararg bool
 
-	if p.cur.Type != lexer.RPAREN {
+	if p.cur().Type != lexer.RPAREN {
 		for {
-			if p.cur.Type == lexer.ELLIPSIS {
+			if p.cur().Type == lexer.ELLIPSIS {
 				vararg = true
 				p.next()
 				break
 			}
 			t, err := p.expect(lexer.IDENT)
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			params = append(params, t.Lit)
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				continue
 			}
-			if p.cur.Type == lexer.ELLIPSIS {
+			if p.cur().Type == lexer.ELLIPSIS {
 				vararg = true
 				p.next()
 			}
@@ -510,68 +608,73 @@ func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
 		}
 	}
 
-	_, err = p.expect(lexer.RPAREN)
-	if err != nil {
+	if _, err := p.expect(lexer.RPAREN); err != nil {
+		p.nlSpace--
 		return nil, err
 	}
+	p.nlSpace--
 
-	p.skipSeps()
+	// parseBlock resets nlSpace to 0 internally: newlines inside the body are
+	// statement separators even when the function literal is nested in a
+	// table/call/parenthesized expression.
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 	if err != nil {
 		return nil, err
 	}
-	_, err = p.expect(lexer.KW_END)
-	if err != nil {
+	if _, err := p.expect(lexer.KW_END); err != nil {
 		return nil, err
 	}
 	return &ast.FuncLit{Line: line, Params: params, Vararg: vararg, Body: body}, nil
 }
 
 func (p *Parser) parseTableLit() (ast.Expr, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.LBRACE)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.LBRACE); err != nil {
 		return nil, err
 	}
+	p.nlSpace++
 	t := &ast.TableLit{Line: line}
-	for p.cur.Type == lexer.NEWLINE || p.cur.Type == lexer.SEMI {
+	for p.cur().Type == lexer.SEMI {
 		p.next()
 	}
-	for p.cur.Type != lexer.RBRACE && p.cur.Type != lexer.EOF {
+	for p.cur().Type != lexer.RBRACE && p.cur().Type != lexer.EOF {
 		var key ast.Expr
 		var val ast.Expr
 
-		if p.cur.Type == lexer.LBRACK {
+		if p.cur().Type == lexer.LBRACK {
 			p.next()
-			p.skipSeps()
+			p.skipNL()
 			k, err := p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			key = k
-			p.skipSeps()
-			_, err = p.expect(lexer.RBRACK)
-			if err != nil {
+			p.skipNL()
+			if _, err := p.expect(lexer.RBRACK); err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-			p.skipSeps()
-			_, err = p.expect(lexer.ASSIGN)
-			if err != nil {
+			p.skipNL()
+			if _, err := p.expect(lexer.ASSIGN); err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-			p.skipSeps()
+			p.skipNL()
 			val, err = p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-		} else if p.cur.Type == lexer.IDENT && p.peek.Type == lexer.ASSIGN {
-			id := p.cur.Lit
+		} else if p.cur().Type == lexer.IDENT && p.peek().Type == lexer.ASSIGN {
+			idTok := p.cur()
 			p.next() // ident
 			p.next() // =
-			p.skipSeps()
-			key = &ast.StringLit{Value: id}
+			p.skipNL()
+			key = &ast.StringLit{Line: idTok.Line, Value: idTok.Lit}
 			v, err := p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			val = v
@@ -579,42 +682,43 @@ func (p *Parser) parseTableLit() (ast.Expr, error) {
 			key = nil
 			v, err := p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			val = v
 		}
 		t.Fields = append(t.Fields, ast.TableField{Key: key, Value: val})
 
-		if p.cur.Type == lexer.COMMA || p.cur.Type == lexer.SEMI {
+		if p.cur().Type == lexer.COMMA || p.cur().Type == lexer.SEMI {
 			p.next()
 			continue
 		}
 		break
 	}
-	_, err = p.expect(lexer.RBRACE)
-	if err != nil {
+	if _, err := p.expect(lexer.RBRACE); err != nil {
+		p.nlSpace--
 		return nil, err
 	}
+	p.nlSpace--
 	return t, nil
 }
 
 func (p *Parser) parseReturn() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_RETURN)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_RETURN); err != nil {
 		return nil, err
 	}
 	var vals []ast.Expr
-	if p.cur.Type != lexer.SEMI && p.cur.Type != lexer.NEWLINE && !isBlockEnd(p.cur.Type) {
+	if p.cur().Type != lexer.SEMI && p.cur().Type != lexer.NEWLINE && !isBlockEnd(p.cur().Type) {
 		for {
 			v, err := p.parseExpr()
 			if err != nil {
 				return nil, err
 			}
 			vals = append(vals, v)
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				continue
 			}
 			break
@@ -624,66 +728,56 @@ func (p *Parser) parseReturn() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseDo() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_DO)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_DO); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 	if err != nil {
 		return nil, err
 	}
-	_, err = p.expect(lexer.KW_END)
-	if err != nil {
+	if _, err := p.expect(lexer.KW_END); err != nil {
 		return nil, err
 	}
 	return &ast.DoStmt{Line: line, Body: body}, nil
 }
 
 func (p *Parser) parseWhile() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_WHILE)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_WHILE); err != nil {
 		return nil, err
 	}
 	cond, err := p.parseExpr()
 	if err != nil {
 		return nil, err
 	}
-	p.skipSeps()
-	_, err = p.expect(lexer.KW_DO)
-	if err != nil {
+	p.skipNL()
+	if _, err := p.expect(lexer.KW_DO); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 	if err != nil {
 		return nil, err
 	}
-	_, err = p.expect(lexer.KW_END)
-	if err != nil {
+	if _, err := p.expect(lexer.KW_END); err != nil {
 		return nil, err
 	}
 	return &ast.WhileStmt{Line: line, Cond: cond, Body: body}, nil
 }
 
 func (p *Parser) parseRepeat() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_REPEAT)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_REPEAT); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_UNTIL: true})
 	if err != nil {
 		return nil, err
 	}
-	_, err = p.expect(lexer.KW_UNTIL)
-	if err != nil {
+	if _, err := p.expect(lexer.KW_UNTIL); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
+	p.skipNL()
 	cond, err := p.parseExpr()
 	if err != nil {
 		return nil, err
@@ -692,46 +786,44 @@ func (p *Parser) parseRepeat() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseFor() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_FOR)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_FOR); err != nil {
 		return nil, err
 	}
 	nameTok, err := p.expect(lexer.IDENT)
 	if err != nil {
 		return nil, err
 	}
-	if p.cur.Type == lexer.ASSIGN {
+	if p.cur().Type == lexer.ASSIGN {
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		start, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		p.skipSeps()
+		p.skipNL()
 		if _, err := p.expect(lexer.COMMA); err != nil {
 			return nil, err
 		}
-		p.skipSeps()
+		p.skipNL()
 		limit, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		p.skipSeps()
+		p.skipNL()
 		var step ast.Expr
-		if p.cur.Type == lexer.COMMA {
+		if p.cur().Type == lexer.COMMA {
 			p.next()
-			p.skipSeps()
+			p.skipNL()
 			step, err = p.parseExpr()
 			if err != nil {
 				return nil, err
 			}
 		}
-		p.skipSeps()
+		p.skipNL()
 		if _, err := p.expect(lexer.KW_DO); err != nil {
 			return nil, err
 		}
-		p.skipSeps()
 		body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 		if err != nil {
 			return nil, err
@@ -744,49 +836,48 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 
 	// generic for: for a, b in pairs(t) do
 	names := []string{nameTok.Lit}
-	for p.cur.Type == lexer.COMMA {
+	for p.cur().Type == lexer.COMMA {
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		t, err := p.expect(lexer.IDENT)
 		if err != nil {
 			return nil, err
 		}
 		names = append(names, t.Lit)
 	}
-	p.skipSeps()
+	p.skipNL()
 	if _, err := p.expect(lexer.KW_IN); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
+	p.skipNL()
 	kind := ""
 	var table ast.Expr
-	// Recognise pairs(t), ipairs(t), and next-style generic iterators.
-	if p.cur.Type == lexer.IDENT && (p.cur.Lit == "pairs" || p.cur.Lit == "ipairs") && p.peek.Type == lexer.LPAREN {
-		kind = p.cur.Lit
-		p.next()
-		p.next()
-		p.skipSeps()
+	// Only pairs(t) / ipairs(t) iterators are supported. Arbitrary iterator
+	// expressions are rejected here instead of silently compiling as pairs().
+	if tok := p.cur(); tok.Type == lexer.IDENT && (tok.Lit == "pairs" || tok.Lit == "ipairs") && p.peek().Type == lexer.LPAREN {
+		kind = tok.Lit
+		p.next() // pairs/ipairs
+		p.next() // (
+		p.nlSpace++
+		p.skipNL()
 		table, err = p.parseExpr()
 		if err != nil {
+			p.nlSpace--
 			return nil, err
 		}
-		p.skipSeps()
+		p.skipNL()
 		if _, err := p.expect(lexer.RPAREN); err != nil {
+			p.nlSpace--
 			return nil, err
 		}
+		p.nlSpace--
 	} else {
-		// fall back: treat as pairs(expr)
-		kind = "pairs"
-		table, err = p.parseExpr()
-		if err != nil {
-			return nil, err
-		}
+		return nil, p.errf(p.cur(), "unsupported generic-for iterator (only pairs(t) and ipairs(t) are supported)")
 	}
-	p.skipSeps()
+	p.skipNL()
 	if _, err := p.expect(lexer.KW_DO); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 	if err != nil {
 		return nil, err
@@ -798,21 +889,18 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseIf() (ast.Stmt, error) {
-	line := p.cur.Line
-	_, err := p.expect(lexer.KW_IF)
-	if err != nil {
+	line := p.cur().Line
+	if _, err := p.expect(lexer.KW_IF); err != nil {
 		return nil, err
 	}
 	cond, err := p.parseExpr()
 	if err != nil {
 		return nil, err
 	}
-	p.skipSeps()
-	_, err = p.expect(lexer.KW_THEN)
-	if err != nil {
+	p.skipNL()
+	if _, err := p.expect(lexer.KW_THEN); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
 
 	stop := map[lexer.TokenType]bool{lexer.KW_ELSEIF: true, lexer.KW_ELSE: true, lexer.KW_END: true}
 	body, err := p.parseBlock(stop)
@@ -822,19 +910,17 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 
 	clauses := []ast.IfClause{{Line: line, Cond: cond, Body: body}}
 
-	for p.cur.Type == lexer.KW_ELSEIF {
-		cl := p.cur.Line
+	for p.cur().Type == lexer.KW_ELSEIF {
+		cl := p.cur().Line
 		p.next()
 		c2, err := p.parseExpr()
 		if err != nil {
 			return nil, err
 		}
-		p.skipSeps()
-		_, err = p.expect(lexer.KW_THEN)
-		if err != nil {
+		p.skipNL()
+		if _, err := p.expect(lexer.KW_THEN); err != nil {
 			return nil, err
 		}
-		p.skipSeps()
 		b2, err := p.parseBlock(stop)
 		if err != nil {
 			return nil, err
@@ -844,18 +930,16 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 
 	var elseBody []ast.Stmt
 	elseLine := line
-	if p.cur.Type == lexer.KW_ELSE {
-		elseLine = p.cur.Line
+	if p.cur().Type == lexer.KW_ELSE {
+		elseLine = p.cur().Line
 		p.next()
-		p.skipSeps()
 		elseBody, err = p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	_, err = p.expect(lexer.KW_END)
-	if err != nil {
+	if _, err := p.expect(lexer.KW_END); err != nil {
 		return nil, err
 	}
 	_ = elseLine
@@ -863,14 +947,24 @@ func (p *Parser) parseIf() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseBlock(stop map[lexer.TokenType]bool) ([]ast.Stmt, error) {
+	// Newlines are statement separators inside a block even when the block is
+	// nested inside a table constructor, call argument list, or parentheses.
+	oldNL := p.nlSpace
+	p.nlSpace = 0
+	defer func() { p.nlSpace = oldNL }()
+
 	var out []ast.Stmt
 	p.skipSeps()
-	for p.cur.Type != lexer.EOF && !stop[p.cur.Type] {
+	for p.cur().Type != lexer.EOF && !stop[p.cur().Type] {
 		st, err := p.parseStmt()
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, st)
+		t := p.cur()
+		if !p.stmtSepOK(st, t) {
+			return nil, p.errf(t, "expected newline or ';' after statement")
+		}
 		p.skipSeps()
 	}
 	return out, nil
@@ -885,10 +979,10 @@ func (p *Parser) parseOr() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.KW_OR {
-		line := p.cur.Line
+	for p.cur().Type == lexer.KW_OR {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseAnd()
 		if err != nil {
 			return nil, err
@@ -903,10 +997,10 @@ func (p *Parser) parseAnd() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.KW_AND {
-		line := p.cur.Line
+	for p.cur().Type == lexer.KW_AND {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseCompare()
 		if err != nil {
 			return nil, err
@@ -923,15 +1017,15 @@ func (p *Parser) parseCompare() (ast.Expr, error) {
 	}
 	for {
 		var op string
-		switch p.cur.Type {
+		switch p.cur().Type {
 		case lexer.EQ, lexer.NEQ, lexer.LT, lexer.LTE, lexer.GT, lexer.GTE:
-			op = p.cur.Lit
+			op = p.cur().Lit
 		default:
 			return left, nil
 		}
-		line := p.cur.Line
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseBitOr()
 		if err != nil {
 			return nil, err
@@ -945,10 +1039,10 @@ func (p *Parser) parseBitOr() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.PIPE {
-		line := p.cur.Line
+	for p.cur().Type == lexer.PIPE {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseBitXor()
 		if err != nil {
 			return nil, err
@@ -963,10 +1057,10 @@ func (p *Parser) parseBitXor() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.TILDE {
-		line := p.cur.Line
+	for p.cur().Type == lexer.TILDE {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseBitAnd()
 		if err != nil {
 			return nil, err
@@ -981,10 +1075,10 @@ func (p *Parser) parseBitAnd() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.AMP {
-		line := p.cur.Line
+	for p.cur().Type == lexer.AMP {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseShift()
 		if err != nil {
 			return nil, err
@@ -999,10 +1093,10 @@ func (p *Parser) parseShift() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.SHL || p.cur.Type == lexer.SHR {
-		line, op := p.cur.Line, p.cur.Lit
+	for p.cur().Type == lexer.SHL || p.cur().Type == lexer.SHR {
+		line, op := p.cur().Line, p.cur().Lit
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseConcat()
 		if err != nil {
 			return nil, err
@@ -1017,10 +1111,10 @@ func (p *Parser) parseConcat() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.cur.Type == lexer.CONCAT {
-		line := p.cur.Line
+	if p.cur().Type == lexer.CONCAT {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseConcat() // right-associative
 		if err != nil {
 			return nil, err
@@ -1035,10 +1129,10 @@ func (p *Parser) parseAddSub() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.PLUS || p.cur.Type == lexer.MINUS {
-		line, op := p.cur.Line, p.cur.Lit
+	for p.cur().Type == lexer.PLUS || p.cur().Type == lexer.MINUS {
+		line, op := p.cur().Line, p.cur().Lit
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseMulDiv()
 		if err != nil {
 			return nil, err
@@ -1053,10 +1147,10 @@ func (p *Parser) parseMulDiv() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	for p.cur.Type == lexer.STAR || p.cur.Type == lexer.SLASH || p.cur.Type == lexer.DSLASH || p.cur.Type == lexer.PERCENT {
-		line, op := p.cur.Line, p.cur.Lit
+	for p.cur().Type == lexer.STAR || p.cur().Type == lexer.SLASH || p.cur().Type == lexer.DSLASH || p.cur().Type == lexer.PERCENT {
+		line, op := p.cur().Line, p.cur().Lit
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -1067,15 +1161,39 @@ func (p *Parser) parseMulDiv() (ast.Expr, error) {
 }
 
 func (p *Parser) parseUnary() (ast.Expr, error) {
-	switch p.cur.Type {
+	tok := p.cur()
+	switch tok.Type {
 	case lexer.MINUS:
-		line := p.cur.Line
+		line := tok.Line
 		p.next()
-		p.skipSeps()
-		// -9223372036854775808 is the decimal INT64_MIN literal.
-		if p.cur.Type == lexer.INT && p.cur.Lit == "9223372036854775808" {
+		p.skipNL()
+		// -9223372036854775808 is the decimal INT64_MIN literal. It still
+		// takes part in power/postfix precedence like any other number, so
+		// `-9223372036854775808 ^ 2` parses as `-(9223372036854775808 ^ 2)`.
+		if p.cur().Type == lexer.INT && p.cur().Lit == "9223372036854775808" {
+			litTok := p.cur()
 			p.next()
-			return &ast.IntLit{Line: line, Value: -9223372036854775808}, nil
+			var base ast.Expr = &ast.FloatLit{Line: litTok.Line, Value: 9223372036854775808}
+			orig := base
+			var err error
+			base, err = p.parsePostfixTail(base)
+			if err != nil {
+				return nil, err
+			}
+			if p.cur().Type == lexer.CARET {
+				caretLine := p.cur().Line
+				p.next()
+				p.skipNL()
+				right, err := p.parseUnary()
+				if err != nil {
+					return nil, err
+				}
+				return &ast.UnaryExpr{Line: line, Op: "-", X: &ast.BinaryExpr{Line: caretLine, Op: "^", Left: base, Right: right}}, nil
+			}
+			if base == orig {
+				return &ast.IntLit{Line: line, Value: -9223372036854775808}, nil
+			}
+			return &ast.UnaryExpr{Line: line, Op: "-", X: base}, nil
 		}
 		x, err := p.parseUnary()
 		if err != nil {
@@ -1083,27 +1201,27 @@ func (p *Parser) parseUnary() (ast.Expr, error) {
 		}
 		return &ast.UnaryExpr{Line: line, Op: "-", X: x}, nil
 	case lexer.KW_NOT:
-		line := p.cur.Line
+		line := tok.Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		x, err := p.parseUnary()
 		if err != nil {
 			return nil, err
 		}
 		return &ast.UnaryExpr{Line: line, Op: "not", X: x}, nil
 	case lexer.HASH:
-		line := p.cur.Line
+		line := tok.Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		x, err := p.parseUnary()
 		if err != nil {
 			return nil, err
 		}
 		return &ast.UnaryExpr{Line: line, Op: "#", X: x}, nil
 	case lexer.TILDE:
-		line := p.cur.Line
+		line := tok.Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		x, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -1118,10 +1236,10 @@ func (p *Parser) parsePower() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.cur.Type == lexer.CARET {
-		line := p.cur.Line
+	if p.cur().Type == lexer.CARET {
+		line := p.cur().Line
 		p.next()
-		p.skipSeps()
+		p.skipNL()
 		right, err := p.parseUnary()
 		if err != nil {
 			return nil, err
@@ -1133,12 +1251,12 @@ func (p *Parser) parsePower() (ast.Expr, error) {
 
 func (p *Parser) parseCallArgs() ([]ast.Expr, error) {
 	// current token is LPAREN, STRING or LBRACE
-	if p.cur.Type == lexer.STRING {
-		t := p.cur
+	if p.cur().Type == lexer.STRING {
+		t := p.cur()
 		p.next()
 		return []ast.Expr{&ast.StringLit{Line: t.Line, Value: t.Lit}}, nil
 	}
-	if p.cur.Type == lexer.LBRACE {
+	if p.cur().Type == lexer.LBRACE {
 		x, err := p.parseTableLit()
 		if err != nil {
 			return nil, err
@@ -1148,27 +1266,31 @@ func (p *Parser) parseCallArgs() ([]ast.Expr, error) {
 	if _, err := p.expect(lexer.LPAREN); err != nil {
 		return nil, err
 	}
-	p.skipSeps()
+	p.nlSpace++
+	p.skipNL()
 	var args []ast.Expr
-	if p.cur.Type != lexer.RPAREN {
+	if p.cur().Type != lexer.RPAREN {
 		for {
 			e, err := p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
 			args = append(args, e)
-			if p.cur.Type == lexer.COMMA {
+			if p.cur().Type == lexer.COMMA {
 				p.next()
-				p.skipSeps()
+				p.skipNL()
 				continue
 			}
 			break
 		}
 	}
-	p.skipSeps()
+	p.skipNL()
 	if _, err := p.expect(lexer.RPAREN); err != nil {
+		p.nlSpace--
 		return nil, err
 	}
+	p.nlSpace--
 	return args, nil
 }
 
@@ -1177,38 +1299,55 @@ func (p *Parser) parsePostfix() (ast.Expr, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.parsePostfixTail(x)
+}
+
+func (p *Parser) parsePostfixTail(x ast.Expr) (ast.Expr, error) {
 	for {
-		if p.cur.Type == lexer.NEWLINE && (p.peek.Type == lexer.COLON || p.peek.Type == lexer.DOT) {
-			p.skipSeps()
-			continue
+		// A run of newlines (including blank lines) before `.`/`:` continues
+		// the postfix chain.
+		if p.nlSpace == 0 && p.toks[p.pos].Type == lexer.NEWLINE {
+			j := p.pos
+			for p.toks[j].Type == lexer.NEWLINE {
+				j++
+			}
+			if p.toks[j].Type == lexer.DOT || p.toks[j].Type == lexer.COLON {
+				p.pos = j
+				continue
+			}
 		}
+		cur := p.cur()
 		switch {
-		case p.cur.Type == lexer.LPAREN || p.cur.Type == lexer.STRING || p.cur.Type == lexer.LBRACE:
+		case cur.Type == lexer.LPAREN || cur.Type == lexer.STRING || cur.Type == lexer.LBRACE:
 			args, err := p.parseCallArgs()
 			if err != nil {
 				return nil, err
 			}
 			x = &ast.CallExpr{Callee: x, Args: args}
-		case p.cur.Type == lexer.LBRACK:
+		case cur.Type == lexer.LBRACK:
 			p.next()
-			p.skipSeps()
+			p.nlSpace++
+			p.skipNL()
 			idx, err := p.parseExpr()
 			if err != nil {
+				p.nlSpace--
 				return nil, err
 			}
-			p.skipSeps()
+			p.skipNL()
 			if _, err := p.expect(lexer.RBRACK); err != nil {
+				p.nlSpace--
 				return nil, err
 			}
+			p.nlSpace--
 			x = &ast.IndexExpr{X: x, Index: idx}
-		case p.cur.Type == lexer.DOT:
+		case cur.Type == lexer.DOT:
 			p.next()
 			idTok, err := p.expect(lexer.IDENT)
 			if err != nil {
 				return nil, err
 			}
 			x = &ast.IndexExpr{X: x, Index: &ast.StringLit{Line: idTok.Line, Value: idTok.Lit}}
-		case p.cur.Type == lexer.COLON:
+		case cur.Type == lexer.COLON:
 			p.next()
 			idTok, err := p.expect(lexer.IDENT)
 			if err != nil {
@@ -1226,29 +1365,27 @@ func (p *Parser) parsePostfix() (ast.Expr, error) {
 }
 
 func (p *Parser) parsePrimary() (ast.Expr, error) {
-	switch p.cur.Type {
+	tok := p.cur()
+	switch tok.Type {
 	case lexer.INT:
-		t := p.cur
 		p.next()
-		if strings.HasPrefix(t.Lit, "0x") || strings.HasPrefix(t.Lit, "0X") {
-			v, _ := strconv.ParseUint(t.Lit[2:], 16, 64)
-			return &ast.IntLit{Line: t.Line, Value: int64(v)}, nil
+		if strings.HasPrefix(tok.Lit, "0x") || strings.HasPrefix(tok.Lit, "0X") {
+			v, _ := strconv.ParseUint(tok.Lit[2:], 16, 64)
+			return &ast.IntLit{Line: tok.Line, Value: int64(v)}, nil
 		}
-		v, err := strconv.ParseInt(t.Lit, 10, 64)
+		v, err := strconv.ParseInt(tok.Lit, 10, 64)
 		if err != nil {
-			f, _ := strconv.ParseFloat(t.Lit, 64)
-			return &ast.FloatLit{Line: t.Line, Value: f}, nil
+			f, _ := strconv.ParseFloat(tok.Lit, 64)
+			return &ast.FloatLit{Line: tok.Line, Value: f}, nil
 		}
-		return &ast.IntLit{Line: t.Line, Value: v}, nil
+		return &ast.IntLit{Line: tok.Line, Value: v}, nil
 	case lexer.FLOAT:
-		t := p.cur
 		p.next()
-		f64, _ := strconv.ParseFloat(t.Lit, 64)
-		return &ast.FloatLit{Line: t.Line, Value: f64}, nil
+		f64, _ := strconv.ParseFloat(tok.Lit, 64)
+		return &ast.FloatLit{Line: tok.Line, Value: f64}, nil
 	case lexer.STRING:
-		t := p.cur
 		p.next()
-		return &ast.StringLit{Line: t.Line, Value: t.Lit}, nil
+		return &ast.StringLit{Line: tok.Line, Value: tok.Lit}, nil
 	case lexer.KW_TRUE:
 		p.next()
 		return &ast.BoolLit{Value: true}, nil
@@ -1256,40 +1393,39 @@ func (p *Parser) parsePrimary() (ast.Expr, error) {
 		p.next()
 		return &ast.BoolLit{Value: false}, nil
 	case lexer.KW_NIL:
-		t := p.cur
 		p.next()
-		return &ast.NilLit{Line: t.Line}, nil
+		return &ast.NilLit{Line: tok.Line}, nil
 	case lexer.IDENT:
-		t := p.cur
 		p.next()
-		return &ast.Var{Line: t.Line, Name: t.Lit}, nil
+		return &ast.Var{Line: tok.Line, Name: tok.Lit}, nil
 	case lexer.ELLIPSIS:
-		t := p.cur
 		p.next()
-		return &ast.Vararg{Line: t.Line}, nil
+		return &ast.Vararg{Line: tok.Line}, nil
 	case lexer.KW_FUNCTION:
-		t := p.cur
 		p.next()
-		return p.parseFuncBody(t.Line)
+		return p.parseFuncBody(tok.Line)
 	case lexer.LPAREN:
-		line := p.cur.Line
+		line := tok.Line
 		p.next()
-		p.skipSeps()
+		p.nlSpace++
+		p.skipNL()
 		e, err := p.parseExpr()
 		if err != nil {
+			p.nlSpace--
 			return nil, err
 		}
-		p.skipSeps()
-		_, err = p.expect(lexer.RPAREN)
-		if err != nil {
+		p.skipNL()
+		if _, err := p.expect(lexer.RPAREN); err != nil {
+			p.nlSpace--
 			return nil, err
 		}
+		p.nlSpace--
 		return &ast.ParenExpr{Line: line, X: e}, nil
 	case lexer.ILLEGAL:
-		return nil, p.errf(p.cur, "unexpected token")
+		return nil, p.errf(tok, "unexpected token")
 	case lexer.LBRACE:
 		return p.parseTableLit()
 	default:
-		return nil, p.errf(p.cur, "expected expression")
+		return nil, p.errf(tok, "expected expression")
 	}
 }

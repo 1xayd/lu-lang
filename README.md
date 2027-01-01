@@ -219,9 +219,12 @@ Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 10M-loop performance smoke test on `tests/perf/loop10m.lu`
 (`LU_MAX_LOOP10M_MS` can enforce a bound). `modules_test.go` covers project
 folders, embedded modules, DLL module builds, circular/missing modules, and the
-debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`
-and `ir/codec_test.go` cover the audit bug report, malformed-input/codec
-safety, RCE-hardening and CLI regressions. See `tests/README.md` and
+debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`,
+`parser/round2_parser_test.go`, `round2_frontend_test.go`,
+`codegen/round2_backend_test.go` and `ir/codec_test.go` cover both audit bug
+reports (including round-2 parser/type-inference/runtime fixes),
+malformed-input/codec safety, RCE-hardening and CLI regressions; `tests/25_round2_backend.lu`
+is the end-to-end round-2 suite. See `tests/README.md` and
 `examples/README.md`.
 
 ## Benchmarks
@@ -267,4 +270,6 @@ Notes:
   after `loopinit` with loop-unroll/vectorization hints. `lucc` prefers a
   plugin-capable compiler (MSYS2 UCRT64 GCC on Windows) when the plugin is
   built; plain WinLibs GCC is detected and compiles without the plugin.
+  Auto-discovery checks only the directory next to the executable, never the
+  current working directory; set `LU_PLUGIN=` for an explicit path.
   See `docs/OPTIMIZATIONS.md` and `plugin/README.md`.

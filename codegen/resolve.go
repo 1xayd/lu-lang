@@ -82,6 +82,7 @@ type Symbol struct {
 	UseCount    int
 	AssignCount int
 	AddrTaken   bool // address taken as a value (for potential optimizations)
+	Escapes     bool // used as a value / may be called dynamically
 
 	// storage assigned by backend
 	Loc storage
@@ -114,10 +115,17 @@ type FuncInfo struct {
 	Params      []*Symbol
 	VarargSym   *Symbol
 	Locals      []*Symbol
-	ReturnType  Type   // first return value
-	ReturnTypes []Type // inferred type per return position
-	ReturnCount int    // static max number of returned values (>=1 for normal functions)
-	Multi       bool   // true when the function uses the Ret multi-value ABI
+	DeclSym     *Symbol // binding of the function's own declaration (for safe self-recursion)
+	DeclAssign  int     // AssignCount at declaration time
+	ReturnType  Type    // first return value
+	ReturnTypes []Type  // inferred type per return position
+	ReturnCount int     // static max number of returned values (>=1 for normal functions)
+	Multi       bool    // true when the function uses the Ret multi-value ABI
+
+	// Escaped is true when the function value is used outside direct calls
+	// (stored in a table/global, passed as a value, or a literal expression),
+	// so its parameters must remain dynamic (Any).
+	Escaped bool
 
 	// filled by the resolver during return-shape analysis
 	shapeInit bool
@@ -340,6 +348,7 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 	if r.err != nil {
 		return nil, r.err
 	}
+	r.markEscapes()
 
 	// global symbols index
 	for _, g := range r.globalList {
@@ -382,10 +391,19 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 		}
 	}
 
-	// finalize unknown types
+	// Globals may be read before their first assignment, where they must
+	// observe nil.  Keep every global boxed (Val, zero-initialized to T_NIL)
+	// so read-before-write and dynamic reassignments are always safe.
 	for _, g := range r.globalList {
-		if g.Type.K == KUnknown {
-			g.Type = Type{K: KAny}
+		g.Type = Type{K: KAny}
+	}
+	// Escaped functions may be called dynamically with any argument types;
+	// keep their parameters boxed Any and never specialize them from body ops.
+	for _, fn := range r.funcs {
+		if fn.Escaped {
+			for _, p := range fn.Params {
+				p.Type = Type{K: KAny}
+			}
 		}
 	}
 	for _, fn := range r.funcs {
@@ -535,6 +553,131 @@ func minInt(a, b int) int {
 
 // ---------------- name resolution pass ----------------
 
+// markEscapes identifies function symbols/literals whose value may be invoked
+// dynamically (through tables, globals, aliases, or as call arguments). Such
+// functions keep all parameters as dynamic Any.
+func (r *resolver) markEscapes() {
+	var walkExpr func(e ast.Expr, directCallee bool)
+	var walkStmt func(st ast.Stmt)
+	var walkList func(stmts []ast.Stmt)
+	walkList = func(stmts []ast.Stmt) {
+		for _, st := range stmts {
+			walkStmt(st)
+		}
+	}
+	walkExpr = func(e ast.Expr, directCallee bool) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *ast.Var:
+			if !directCallee {
+				if sym := r.varSym[x]; sym != nil {
+					sym.Escapes = true
+				}
+			}
+		case *ast.ParenExpr:
+			walkExpr(x.X, directCallee)
+		case *ast.FuncLit:
+			if fi := r.funcsByLit[x]; fi != nil {
+				fi.Escaped = true
+			}
+			walkList(x.Body)
+		case *ast.CallExpr:
+			walkExpr(x.Callee, true)
+			for _, a := range x.Args {
+				walkExpr(a, false)
+			}
+		case *ast.MethodCallExpr:
+			walkExpr(x.X, false)
+			for _, a := range x.Args {
+				walkExpr(a, false)
+			}
+		case *ast.UnaryExpr:
+			walkExpr(x.X, false)
+		case *ast.BinaryExpr:
+			walkExpr(x.Left, false)
+			walkExpr(x.Right, false)
+		case *ast.IndexExpr:
+			walkExpr(x.X, false)
+			walkExpr(x.Index, false)
+		case *ast.TableLit:
+			for _, f := range x.Fields {
+				walkExpr(f.Key, false)
+				walkExpr(f.Value, false)
+			}
+		}
+	}
+	walkStmt = func(st ast.Stmt) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *ast.LocalStmt:
+			for _, v := range s.Values {
+				walkExpr(v, false)
+			}
+		case *ast.LocalFuncStmt:
+			if fi := r.funcsByLit[s.Func]; fi != nil {
+				walkList(s.Func.Body)
+			}
+		case *ast.FuncDeclStmt:
+			if fi := r.funcsByLit[s.Func]; fi != nil {
+				if sym := r.funcDeclSym[s]; sym == nil || sym.IsGlobal {
+					fi.Escaped = true
+				}
+				walkList(s.Func.Body)
+			}
+		case *ast.AssignStmt:
+			for _, t := range s.Targets {
+				if idx, ok := t.(*ast.IndexExpr); ok {
+					walkExpr(idx.X, false)
+					walkExpr(idx.Index, false)
+				}
+			}
+			for _, v := range s.Values {
+				walkExpr(v, false)
+			}
+		case *ast.ExprStmt:
+			walkExpr(s.X, false)
+		case *ast.ReturnStmt:
+			for _, v := range s.Values {
+				walkExpr(v, false)
+			}
+		case *ast.GroupStmt:
+			walkList(s.Stmts)
+		case *ast.DoStmt:
+			walkList(s.Body)
+		case *ast.WhileStmt:
+			walkExpr(s.Cond, false)
+			walkList(s.Body)
+		case *ast.RepeatStmt:
+			walkList(s.Body)
+			walkExpr(s.Cond, false)
+		case *ast.ForNumStmt:
+			walkExpr(s.Start, false)
+			walkExpr(s.Limit, false)
+			walkExpr(s.Step, false)
+			walkList(s.Body)
+		case *ast.ForInStmt:
+			walkExpr(s.Table, false)
+			walkList(s.Body)
+		case *ast.IfStmt:
+			for _, c := range s.Clauses {
+				walkExpr(c.Cond, false)
+				walkList(c.Body)
+			}
+			walkList(s.Else)
+		}
+	}
+	walkList(r.program.Stmts)
+	for _, fn := range r.funcs {
+		if fn.DeclSym != nil && fn.DeclSym.Escapes {
+			fn.Escaped = true
+		}
+	}
+}
+
 func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	parent := r.curFunc
 	fn := &FuncInfo{ID: len(r.funcs), Name: name, Lit: lit, Parent: parent}
@@ -594,7 +737,11 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		sym := r.declare(s.Name, fn, Type{K: KUnknown})
 		sym.HasInit = true
 		r.localFuncSym[s] = sym
-		r.resolveFunc(s.Func, s.Name)
+		fi := r.resolveFunc(s.Func, s.Name)
+		if fi != nil {
+			fi.DeclSym = sym
+			fi.DeclAssign = sym.AssignCount
+		}
 	case *ast.FuncDeclStmt:
 		var sym *Symbol
 		if v, ok := s.Target.(*ast.Var); ok {
@@ -608,7 +755,10 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			name = sym.Name
 		}
 		fi := r.resolveFunc(s.Func, name)
-		_ = fi
+		if fi != nil && sym != nil {
+			fi.DeclSym = sym
+			fi.DeclAssign = sym.AssignCount
+		}
 	case *ast.AssignStmt:
 		for _, t := range s.Targets {
 			switch tt := t.(type) {
@@ -1230,8 +1380,8 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 			if len(syms) > 0 {
 				r.joinSym(syms[0], Type{K: KInt})
 			}
-			if len(syms) > 1 {
-				r.joinSym(syms[1], Type{K: KAny})
+			for i := 1; i < len(syms); i++ {
+				r.joinSym(syms[i], Type{K: KAny})
 			}
 		} else {
 			for _, sym := range syms {
@@ -1318,15 +1468,31 @@ func stmtFallsThrough(st ast.Stmt) bool {
 }
 
 func (r *resolver) constrNum(fn *FuncInfo, e ast.Expr, target Type) {
-	// If the expression is a bare variable with an unknown type, adopt the
-	// numeric target type so it stays unboxed.
-	if v, ok := e.(*ast.Var); ok {
-		if sym := r.varSym[v]; sym != nil {
-			if sym.Type.K == KUnknown {
-				r.joinSym(sym, target)
-			}
-		}
+	// Deliberately conservative: body operators and float-promoting builtins
+	// must not freeze unknown parameters/globals to Int or Float.  Unconstrained
+	// parameters stay dynamic (Any) unless direct call sites provide a type.
+	_ = fn
+	_ = e
+	_ = target
+}
+
+// logicalResultType is the value-result type of `and`/`or`: operands of the
+// same kind keep that kind, while heterogeneous operands are boxed as Any so
+// the selected operand's runtime tag/precision is preserved.
+func logicalResultType(a, b Type) Type {
+	if a.K == KUnknown {
+		return b
 	}
+	if b.K == KUnknown {
+		return a
+	}
+	if a.K == b.K {
+		if a.K == KFunc && a.Fn != b.Fn {
+			return Type{K: KAny}
+		}
+		return a
+	}
+	return Type{K: KAny}
 }
 
 func numericKind(t1, t2 Type) (Type, bool) {
@@ -1382,8 +1548,8 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 		xt := r.inferExpr(fn, x.X)
 		it := r.inferExpr(fn, x.Index)
 		// builtin namespace constants
-		if v, ok := x.X.(*ast.Var); ok && r.builtinRef[v] == "math" {
-			if sl, ok := x.Index.(*ast.StringLit); ok {
+		if v, ok := unwrapParen(x.X).(*ast.Var); ok && r.builtinRef[v] == "math" {
+			if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
 				switch sl.Value {
 				case "pi":
 					return Type{K: KFloat}
@@ -1396,7 +1562,7 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 				}
 			}
 		}
-		if xt.K == KString && (it.K == KInt || it.K == KUnknown) {
+		if xt.K == KString && (it.K == KInt || it.K == KAny || it.K == KUnknown) {
 			return Type{K: KString}
 		}
 		if xt.K == KAny {
@@ -1463,35 +1629,10 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 		case "..":
 			return Type{K: KString}
 		case "and", "or":
-			if t1.K == KBool && t2.K == KBool {
-				return Type{K: KBool}
-			}
-			if t1.K == KUnknown {
-				return t2
-			}
-			if t2.K == KUnknown {
-				return t1
-			}
-			return r.joinType(t1, t2)
+			return logicalResultType(t1, t2)
 		case "==", "~=":
-			if t1.isNum() && t2.isNum() && (t1.K == KFloat || t2.K == KFloat) {
-				r.constrNum(fn, x.Left, Type{K: KFloat})
-				r.constrNum(fn, x.Right, Type{K: KFloat})
-			} else if t1.K == KUnknown && t2.isNum() {
-				r.constrNum(fn, x.Left, t2)
-			} else if t2.K == KUnknown && t1.isNum() {
-				r.constrNum(fn, x.Right, t1)
-			}
 			return Type{K: KBool}
 		case "<", "<=", ">", ">=":
-			if t1.K == KString || t2.K == KString {
-				return Type{K: KBool}
-			}
-			nt, _ := numericKind(t1, t2)
-			if nt.K == KInt || nt.K == KFloat {
-				r.constrNum(fn, x.Left, nt)
-				r.constrNum(fn, x.Right, nt)
-			}
 			return Type{K: KBool}
 		}
 		return Type{K: KAny}
@@ -1506,15 +1647,15 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 	switch c := e.(type) {
 	case *ast.CallExpr:
-		switch cal := c.Callee.(type) {
+		switch cal := unwrapParen(c.Callee).(type) {
 		case *ast.Var:
 			if name, ok := r.builtinRef[cal]; ok {
 				return name
 			}
 		case *ast.IndexExpr:
-			if v, ok := cal.X.(*ast.Var); ok {
+			if v, ok := unwrapParen(cal.X).(*ast.Var); ok {
 				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi" || ns == "thread" || ns == "gc" || ns == "buffer" || ns == "debug") {
-					if sl, ok := cal.Index.(*ast.StringLit); ok && isBuiltinMethod(ns, sl.Value) {
+					if sl, ok := unwrapParen(cal.Index).(*ast.StringLit); ok && isBuiltinMethod(ns, sl.Value) {
 						return ns + "." + sl.Value
 					}
 				}
@@ -1522,17 +1663,28 @@ func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 		}
 	case *ast.MethodCallExpr:
 		xt := r.exprType(fn, c.X)
-		// Known builtin methods work on dynamic receivers too; the emitter
-		// unboxes the receiver to the expected runtime type (clean runtime
-		// error if it is not a string/table).
+		// Table method names use codegen's runtime field-first dispatch for
+		// known tables and dynamic receivers (also handles string receivers
+		// for names shared with string methods, e.g. reverse/contains).
+		if (xt.K == KTable || xt.K == KAny || xt.K == KUnknown) && isTableMethod(c.Name) {
+			return ""
+		}
 		if (xt.K == KString || xt.K == KAny || xt.K == KUnknown) && isStringMethod(c.Name) {
 			return "string." + c.Name
 		}
-		if (xt.K == KTable || xt.K == KAny || xt.K == KUnknown) && isTableMethod(c.Name) {
-			return "table." + c.Name
-		}
 	}
 	return ""
+}
+
+// isDynStrMethod reports a string-method-named call on a dynamic receiver
+// (KAny/KUnknown). Codegen dispatches these at runtime: table fields first,
+// then the string builtin when the receiver is a string.
+func (r *resolver) isDynStrMethod(fn *FuncInfo, m *ast.MethodCallExpr) bool {
+	if !isStringMethod(m.Name) || isTableMethod(m.Name) {
+		return false
+	}
+	k := r.exprType(fn, m.X).K
+	return k == KAny || k == KUnknown
 }
 
 // builtinReturn computes the static result type of a builtin from the types
@@ -1623,7 +1775,9 @@ func builtinReturn(name string, ts []Type) Type {
 			}
 		}
 		return res
-	case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format", "table.concat", "os.getcwd", "os.platform":
+	case "os.getcwd":
+		return Type{K: KAny}
+	case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format", "table.concat", "os.platform":
 		return Type{K: KString}
 	case "table.pack":
 		return Type{K: KTable}
@@ -1668,17 +1822,19 @@ func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 	}
 	if ct.K == KFunc && ct.Fn != nil {
 		f2 := ct.Fn
-		for i, at := range argTypes {
-			if i < len(f2.Params) {
-				if at.K != KUnknown {
-					r.joinSym(f2.Params[i], at)
+		if !f2.Escaped {
+			for i, at := range argTypes {
+				if i < len(f2.Params) {
+					if at.K != KUnknown {
+						r.joinSym(f2.Params[i], at)
+					}
 				}
 			}
-		}
-		// Missing arguments are nil; widen omitted parameters to Any so the
-		// wrapper/callee observes nil instead of a zero/NULL default.
-		for i := len(argTypes); i < len(f2.Params); i++ {
-			r.joinSym(f2.Params[i], Type{K: KAny})
+			// Missing arguments are nil; widen omitted parameters to Any so the
+			// wrapper/callee observes nil instead of a zero/NULL default.
+			for i := len(argTypes); i < len(f2.Params); i++ {
+				r.joinSym(f2.Params[i], Type{K: KAny})
+			}
 		}
 		return f2.ReturnType
 	}
@@ -1689,6 +1845,13 @@ func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 }
 
 func (r *resolver) inferMethodCall(fn *FuncInfo, m *ast.MethodCallExpr) Type {
+	if r.isDynStrMethod(fn, m) {
+		r.inferExpr(fn, m.X)
+		for _, a := range m.Args {
+			r.inferExpr(fn, a)
+		}
+		return Type{K: KAny}
+	}
 	if name := r.builtinCallName(fn, m); name != "" {
 		rt := r.inferExpr(fn, m.X)
 		ts := make([]Type, 0, len(m.Args)+1)
@@ -1740,8 +1903,8 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 	case *ast.TableLit:
 		return Type{K: KTable}
 	case *ast.IndexExpr:
-		if v, ok := x.X.(*ast.Var); ok && r.builtinRef[v] == "math" {
-			if sl, ok := x.Index.(*ast.StringLit); ok {
+		if v, ok := unwrapParen(x.X).(*ast.Var); ok && r.builtinRef[v] == "math" {
+			if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
 				switch sl.Value {
 				case "pi", "huge":
 					return Type{K: KFloat}
@@ -1752,7 +1915,7 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 		}
 		xt := r.exprType(fn, x.X)
 		it := r.exprType(fn, x.Index)
-		if xt.K == KString && it.K == KInt {
+		if xt.K == KString && (it.K == KInt || it.K == KAny || it.K == KUnknown) {
 			return Type{K: KString}
 		}
 		return Type{K: KAny}
@@ -1791,16 +1954,7 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 		case "..":
 			return Type{K: KString}
 		case "and", "or":
-			if t1.K == KBool && t2.K == KBool {
-				return Type{K: KBool}
-			}
-			if t1.K == KUnknown {
-				return t2
-			}
-			if t2.K == KUnknown {
-				return t1
-			}
-			return r.joinType(t1, t2)
+			return logicalResultType(t1, t2)
 		case "==", "~=", "<", "<=", ">", ">=":
 			return Type{K: KBool}
 		}
@@ -1839,6 +1993,9 @@ func (r *resolver) callReturnType(fn *FuncInfo, c *ast.CallExpr) Type {
 }
 
 func (r *resolver) methodReturnType(fn *FuncInfo, m *ast.MethodCallExpr) Type {
+	if r.isDynStrMethod(fn, m) {
+		return Type{K: KAny}
+	}
 	if name := r.builtinCallName(fn, m); name != "" {
 		ts := make([]Type, 0, len(m.Args)+1)
 		ts = append(ts, r.exprType(fn, m.X))
@@ -1916,6 +2073,9 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 	case *ast.ExprStmt:
 		return r.validateExpr(fn, s.X)
 	case *ast.ReturnStmt:
+		if fn.IsMain {
+			return fmt.Errorf("semantic error: return outside function")
+		}
 		for _, v := range s.Values {
 			if err := r.validateExpr(fn, v); err != nil {
 				return err
@@ -1955,6 +2115,15 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 				return err
 			}
 		}
+		for _, bound := range []ast.Expr{s.Start, s.Limit, s.Step} {
+			if bound == nil {
+				continue
+			}
+			bt := r.exprType(fn, bound)
+			if !(bt.K == KInt || bt.K == KFloat || bt.K == KAny || bt.K == KUnknown) {
+				return fmt.Errorf("type error: numeric for loop requires numeric bounds, got %s", bt)
+			}
+		}
 		for _, b := range s.Body {
 			if err := r.validateStmt(fn, b); err != nil {
 				return err
@@ -1963,6 +2132,10 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 	case *ast.ForInStmt:
 		if err := r.validateExpr(fn, s.Table); err != nil {
 			return err
+		}
+		tt := r.exprType(fn, s.Table)
+		if !(tt.K == KTable || tt.K == KAny || tt.K == KUnknown) {
+			return fmt.Errorf("type error: %s() expects a table, got %s", s.Kind, tt)
 		}
 		for _, b := range s.Body {
 			if err := r.validateStmt(fn, b); err != nil {
@@ -1997,7 +2170,7 @@ func validateBinaryTypes(op string, t1, t2 Type) error {
 			return fmt.Errorf("type error: arithmetic on %s and %s", t1, t2)
 		}
 	case "&", "|", "~", "<<", ">>":
-		if !((t1.K == KInt || anyT(t1)) && (t2.K == KInt || anyT(t2))) {
+		if !((t1.K == KInt || t1.K == KFloat || anyT(t1)) && (t2.K == KInt || t2.K == KFloat || anyT(t2))) {
 			return fmt.Errorf("type error: bitwise op on %s and %s", t1, t2)
 		}
 	case "<", "<=", ">", ">=":
@@ -2060,7 +2233,10 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		return nil
 	}
 	integer := func(i int) error {
-		if !kindAllowed(ts[i], KInt) {
+		// Float values are accepted in integer positions when they hold an
+		// exact integral value; the runtime conversion checks integrality and
+		// raises a clean error for fractional values.
+		if !kindAllowed(ts[i], KInt, KFloat) {
 			return fmt.Errorf("type error: %s argument %d must be an integer, got %s", name, i+1, ts[i])
 		}
 		return nil
@@ -2673,15 +2849,15 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 				return err
 			}
 		}
-		if name := r.builtinCallName(fn, x); name != "" {
+		if name := r.builtinCallName(fn, x); name != "" && !r.isDynStrMethod(fn, x) {
 			full := make([]ast.Expr, 0, len(x.Args)+1)
 			full = append(full, x.X)
 			full = append(full, x.Args...)
 			return r.validateBuiltinArgs(fn, name, full, true)
 		}
 	case *ast.IndexExpr:
-		if v, ok := x.X.(*ast.Var); ok && r.builtinRef[v] == "math" {
-			if sl, ok := x.Index.(*ast.StringLit); ok {
+		if v, ok := unwrapParen(x.X).(*ast.Var); ok && r.builtinRef[v] == "math" {
+			if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
 				switch sl.Value {
 				case "pi", "huge", "maxinteger", "mininteger":
 					return nil
@@ -2697,7 +2873,7 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 		}
 		xt := r.exprType(fn, x.X)
 		it := r.exprType(fn, x.Index)
-		if xt.K == KString && !(it.K == KInt || it.K == KAny || it.K == KUnknown) {
+		if xt.K == KString && !(it.K == KInt || it.K == KFloat || it.K == KAny || it.K == KUnknown) {
 			return fmt.Errorf("type error: string index must be an integer, got %s", it)
 		}
 	case *ast.UnaryExpr:
@@ -2711,7 +2887,7 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 				return fmt.Errorf("type error: unary - expects number, got %s", t)
 			}
 		case "~":
-			if !(t.K == KInt || t.K == KAny || t.K == KUnknown) {
+			if !(t.K == KInt || t.K == KFloat || t.K == KAny || t.K == KUnknown) {
 				return fmt.Errorf("type error: bitwise ~ expects integer, got %s", t)
 			}
 		}

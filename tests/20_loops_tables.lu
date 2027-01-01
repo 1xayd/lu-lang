@@ -48,13 +48,13 @@ print(total > 0)
 
 -- C9: numeric-for bounds and assignment targets are evaluated in order
 local i = 1
-local function bump() i = i + 10 return 5 end
+local function bump() i = i + 10; return 5 end
 local c = 0
 for x = i, bump() do c = c + 1 end
 print(c)
 local t2 = {10, 20, 30}
 local k = 1
-local function kk() k = 2 return k end
+local function kk() k = 2; return k end
 t2[k] = kk()
 print(t2[1], t2[2])
 local ii = 3
