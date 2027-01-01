@@ -12,11 +12,15 @@
    - function environments: only functions that own captured variables or
      parent closures get their own env allocation; leaf recursive functions
      reuse `parent_env` to avoid per-call allocation
+   - captured variables live in heap cells referenced by env slots; creating a
+     closure snapshots the current env struct by value, sharing cells for outer
+     variables while giving loop-local declarations fresh cells per iteration
 4. `lu/codegen/cgen.go` emits a self-contained C translation unit:
    - statically typed locals/params/returns become native C types
    - dynamic values use a 16-byte tagged `Val` (`tag` + union)
-   - closures become `{ wrapper_fn, env }` structs; wrappers unbox boxed
-     arguments for dynamic calls
+   - each closure evaluation allocates a fresh `{ wrapper_fn, env }` struct
+     (distinct closure identity); wrappers unbox boxed arguments for dynamic
+     calls and reject missing statically-typed arguments cleanly
    - tables use `Tbl` with array + open-addressing hash storage
    - `io`, `os`, and `ffi` are emitted as calls to runtime helpers
 5. The `lucc` driver runs the host C compiler:
@@ -33,11 +37,16 @@ Implemented in the generated C runtime (`gc_*` functions):
 - **Conservative mark-sweep**, non-moving.
 - Memory comes in 4 MB chunks (larger for single huge allocations).
 - Every object has a 16-byte header: magic, size, state. User pointers are
-  16-byte aligned; pointer validity is checked in O(1) from the header.
+  16-byte aligned. Candidate pointer validation checks the header magic/state
+  and payload alignment after locating the containing chunk; locating the chunk
+  is a linear scan over the chunk list (O(number of chunks)), not O(1).
 - Allocation: bump pointer for fresh memory; segregated free lists for
   reclaimed objects up to 512 bytes.
 - Collection triggers when bytes allocated since last GC exceed a threshold
   (initial 4 MB, then `max(4 MB, 2 × live bytes)`).
+- Sweep only subtracts `gc_live_bytes` when a live (`state == 1`) object becomes
+  free; already-free objects are re-added to the rebuilt free list without
+  double-subtracting, so repeated GC cycles do not underflow the threshold.
 - Roots:
   - conservative scan of the C stack and registers (via `setjmp`),
   - registered root ranges for all string literal globals and Lu globals
@@ -59,8 +68,14 @@ GC-managed. Temp buffers inside `io`/`os` helpers use short-lived libc
   like a valid object pointer.
 - Single-threaded only; no finalizers; no weak references.
 - File handles are tagged GC values but their `FILE*` is not closed
-  automatically on collection.
-- Memory safety is not guaranteed (see `LANGUAGE.md` limitations).
+  automatically on collection. Handles are stored in GC cells and `io.close` /
+  `ffi.close` clear the cell in place, so closed handles are invalidated
+  (`io.read` on a closed handle raises a clean error) and compare as `nil`.
+- Table hash deletion rebuilds the probe table so `pairs` never yields ghost
+  entries; `table.remove`/`table.clear` drop/clear removed slots.
+- Language-level string/table/IO/FFI operations use checked size arithmetic and
+  bounds checks; host-native escape hatches (`ffi.*`, `os.execute`, ...) remain
+  intentionally unsafe for untrusted input. See `LANGUAGE.md` limitations.
 
 ## Lu-specific optimizations
 
@@ -87,7 +102,10 @@ i    = i + 64*step
 `P` and `Q` are derived from geometric sums of `A` mod `2^k`. This reduces
 the loop-carried dependency chain by 64× and makes the masked LCG benchmark
 faster than LLVM (Zig) and gcc-compiled C. Remaining iterations run the
-original body.
+original body. Iteration count and induction index use `__int128` internally so
+ranges spanning the full int64 domain cannot overflow; the user loop variable
+is copied from the internal counter each iteration and mutations to it do not
+affect the sequence.
 
 ### Integer-key table fast paths
 
@@ -102,12 +120,31 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 - Sequential table-literal fields use `rt_tbl_set_i`.
 - `pairs` array iteration reads via `rt_tbl_get_i` and skips `nil` holes.
 
+### Runtime safety fast paths
+
+- `rt_tbl_set` rejects nil/NaN keys; hash deletion uses rebuild so `pairs`
+  never sees deleted keys.
+- Ordering, arithmetic, call arguments, table constructors, assignment targets/
+  RHS values and numeric-for bounds are snapshotted left-to-right so later
+  side effects cannot change earlier operands.
+- `rt_idiv_i`/`rt_mod_i` special-case `INT64_MIN // -1` and `INT64_MIN % -1`
+  without hardware overflow; `rt_shl`/`rt_shr` implement Lua shift rules for
+  negative and ≥64 counts.
+- Float-to-integer math helpers (`rt_floor_i`, `rt_ceil_i`, `rt_round_i`,
+  `rt_double_to_int_checked`) reject non-finite/out-of-range conversions with a
+  clean runtime error; dynamic `Any` arguments use native-return helpers
+  (`rt_floor_val`, `rt_ceil_val`, `rt_round_val`, `rt_sign_val`) instead of
+  boxing through `Val`.
+- Runtime string helpers check length overflow and allocation bounds
+  (`rt_str_new`, `rt_str_concat`, `rt_str_rep`, `rt_str_from_byte`), file/FFI
+  handle cells are invalidated on close, and table positions are bounds-checked.
+
 ### GCC flags and GCC plugin
 
 - Flags: `-O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11
   -fno-ident -s` (fallback `-O2 -fwrapv`).
 - See `docs/OPTIMIZATIONS.md` for the full catalog of compiler, runtime,
-  compact-table, GC and plugin optimizations (100+ numbered techniques).
+  compact-table, GC, safety and plugin optimizations (114 numbered techniques).
 - The Lu-specific GCC plugin lives in `plugin/` (`lu_opt_plugin.cc`):
   it registers the `lu_optimize` attribute emitted on Lu-generated functions
   and `main` when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after

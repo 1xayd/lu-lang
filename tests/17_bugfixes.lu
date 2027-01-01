@@ -1,0 +1,307 @@
+-- Regression tests for the 50 audit findings in LU_LANG_BUG_REPORT.md.
+-- Positive/observable behavior; runtime/compile-error cases live in
+-- regression_test.go and features in tests/18_features.lu.
+
+-- C1: method syntax and self (dot-call, colon-call, function t:m sugar)
+local t = {v = 10}
+t.add = function(self, x) return self.v + x end
+print(t.add(t, 5), t:add(5))
+local u = {v = 4}
+function u:add(x) return self.v + x end
+print(u:add(3), u:add(10))
+
+-- C2/C3/C5: top-level closures owning captures, intermediate envs, loops
+local function counter(start)
+    local x = start
+    return function(inc) x = x + inc return x end
+end
+local c = counter(10)
+print(c(5), c(3))
+
+local anchor = 0
+local function touch() anchor = anchor + 1 end
+touch()
+local function outer()
+    local function inner()
+        local n = 0
+        return function() n = n + 1 return n end
+    end
+    local cc = inner()
+    return cc()
+end
+print(outer(), outer())
+
+local fns = {}
+for i = 1, 3 do
+    local x = i * 10
+    fns[i] = function(d) x = x + d return x end
+end
+print(fns[1](1), fns[2](1), fns[3](0), fns[1](0))
+
+local loopv = {}
+for i = 1, 3 do
+    loopv[i] = function() return i end
+end
+print(loopv[1](), loopv[2](), loopv[3]())
+
+-- C4: global function declaration
+function gfn(x) return x * 2 end
+print(gfn(21))
+
+-- C6: fallthrough returns nil (not NULL crash/zero)
+local function maybe(b)
+    if b then return "ok" end
+end
+print(maybe(false), maybe(true))
+local function maybe2(b) if b then return 1 end end
+print(maybe2(false), maybe2(true))
+
+-- C7: uninitialized locals and unconstrained missing arguments are nil
+local uninit
+print(uninit)
+uninit = 5
+print(uninit)
+local function ident(x) return x end
+print(ident("hi"), ident())
+
+-- C8: long float formatting does not over-read/leak stack bytes
+print(#tostring(1e300))
+
+-- C9: left-to-right operand/argument/target snapshots
+local x = 1
+local function inc() x = x + 10 return 1 end
+print(x + inc())
+x = 1
+print(x, inc())
+x = 1
+x += inc()
+print(x)
+local a, b = 1, 2
+a, b = b, a
+print(a, b)
+
+-- C11: dynamic bitwise operations box/unbox correctly
+g = 7
+print(g & 1, (g | 8) == 15)
+
+-- C12: table.remove returns the removed value
+local tr = {1, 2, 3}
+local rv = table.remove(tr)
+print(rv, rv + 1, #tr)
+local tr2 = {4, 5}
+print(tr2:remove(), #tr2)
+
+-- C14: dynamic INT64_MIN // -1 and % -1
+local mm = {math.mininteger, -1}
+print(mm[1] // mm[2], mm[1] % mm[2])
+
+-- H1: assigning nil deletes hash entries; pairs yields no ghost keys
+local h = {a = 1, b = 2, c = 3}
+h.b = nil
+local hc = 0
+for k, v in pairs(h) do hc = hc + 1 end
+print(hc, h.b == nil)
+h.newkey = nil
+local hc2 = 0
+for k, v in pairs(h) do hc2 = hc2 + 1 end
+print(hc2)
+
+-- H2: numeric for overflow stop, loop-variable independence
+local fcount = 0
+for i = math.maxinteger - 2, math.maxinteger do fcount = fcount + 1 end
+print(fcount)
+for i = 1, 3 do print(i); i = 10 end
+for i = 1, 3 do i = i + 10 print(i) end
+
+-- H4: inferred globals and concrete builtin result types
+gg = 5
+local gsum = 0
+for i = 1, gg do gsum = gsum + i end
+print(gsum)
+local rl = rawlen("abc")
+for i = 1, rl do gsum = gsum + i end
+print(gsum)
+local sgn = math.sign(-2)
+local s2 = type(1)
+print(sgn, s2:upper())
+
+-- H5: local initializers read outer scope
+local lx = 5
+do
+    local lx = lx + 1
+    print(lx)
+end
+local la = 5
+do local la, lb = 1, la; print(la, lb) end
+
+-- H6: compound assignment result types (and ..= new feature)
+local cx = 3
+cx /= 2
+local cy = 2
+cy ^= -1
+local cz = 1
+cz += 2.5
+local cs = "a"
+cs ..= "b"
+print(cx, cy, cz, cs)
+
+-- H7: parameter typing propagated through globals/identity functions
+gid = function(v) return v end
+print(gid("hi"))
+local box = {function(v) return v end}
+print(box[1]("hi"))
+
+-- H8: builtin methods on dynamic receivers and os.args table methods
+local ts = {"hi"}
+print(ts[1]:upper())
+local args = os.args()
+args:insert("extra")
+print(args[#args])
+
+-- H9: iterator table expression snapshot (ipairs and pairs)
+local it = {1, 2, 3}
+for i, v in ipairs(it) do
+    print(v)
+    it = {9, 9, 9, 9, 9}
+end
+local pt = {"a", "b"}
+local pn = 0
+for k, v in pairs(pt) do
+    pn = pn + 1
+    pt = {x = 1, y = 2, z = 3}
+end
+print(pn)
+
+-- H10: file handle equality/invalidations
+local hf = io.open("lu_bugfix_tmp.txt", "w")
+print(io.close(hf))
+print(hf == nil, hf == hf, io.close(hf))
+os.remove("lu_bugfix_tmp.txt")
+
+-- H11: tonumber parsing rules
+print(tonumber("010"), tonumber("08"), tonumber("0x10"))
+print(tonumber(" 5 "), tonumber("\t5\n"))
+local nul = "5\0x"
+print(#nul, tonumber(nul))
+print(tonumber("inf"), tonumber("nan"), tonumber("9223372036854775808"))
+
+-- H12: Lua shift rules (negative reverses, >=64 gives 0)
+print(1 << 64, 1 << 65, 1 << -1, 1 >> -1, 1 << 63, 1 >> 63)
+local sh = {1, 64, -1, 2}
+print(sh[1] << sh[2], sh[1] >> sh[3], sh[4] << sh[3])
+
+-- H14: ordering comparison with dynamic Any vs string
+local cmp = {1, "abc"}
+print(cmp[1] < 5, cmp[2] < "abd", "abd" > cmp[2])
+
+-- M1: \xHH hex escapes
+print(#"\x41\x42", string.byte("\x41\x42", 1), string.byte("\x41\x42", 2))
+print("A\x42C", "\x41")
+
+-- M3/M4/M7: semicolons in tables, newlines, numeric literals
+local tt = {1; 2; x = 3}
+print(tt[1], tt[2], tt.x)
+print(1
+, 2)
+local nl = -
+5
+if nl == -5
+then print("nl-ok") end
+local ml = -9223372036854775808
+print(ml // 2, ml & 0xFF, type(ml))
+
+-- M9: extra local initializers are evaluated for side effects
+local extra = 1, print("side-effect")
+print(extra)
+
+-- M10: positional table insert/remove
+local tp = {10, 20, 30}
+local got = table.remove(tp, 2)
+print(got, #tp, tp[1], tp[2])
+table.insert(tp, 2, 99)
+print(tp[1], tp[2], tp[3], #tp)
+
+-- M13: distinct closure identity per evaluation
+local function make() return function() return 1 end end
+local ca, cb = make(), make()
+print(ca == cb, ca == ca)
+
+-- M14: io.read EOF returns nil; empty string.rep is instant
+local ef = io.open("lu_bugfix_empty.txt", "w")
+io.close(ef)
+local eg = io.open("lu_bugfix_empty.txt", "r")
+print(io.read(eg, 5), io.read(eg, 5))
+io.close(eg)
+os.remove("lu_bugfix_empty.txt")
+print(#string.rep("", 1000000000))
+
+-- L3: assert returns its argument
+print(assert(5, "x"))
+
+-- EXPECT: 15.000000	15.000000
+-- EXPECT: 7.000000	14.000000
+-- EXPECT: 15.000000	18.000000
+-- EXPECT: 1.000000	1.000000
+-- EXPECT: 11.000000	21.000000	30.000000	11.000000
+-- EXPECT: 1.000000	2.000000	3.000000
+-- EXPECT: 42.000000
+-- EXPECT: nil	ok
+-- EXPECT: nil	1.000000
+-- EXPECT: nil
+-- EXPECT: 5.000000
+-- EXPECT: hi	nil
+-- EXPECT: 308.000000
+-- EXPECT: 2.000000
+-- EXPECT: 1.000000	1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 2.000000	1.000000
+-- EXPECT: 1.000000	true
+-- EXPECT: 3.000000	4.000000	2.000000
+-- EXPECT: 5.000000	1.000000
+-- EXPECT: -9223372036854775808.000000	0.000000
+-- EXPECT: 2.000000	true
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000
+-- EXPECT: 11.000000
+-- EXPECT: 12.000000
+-- EXPECT: 13.000000
+-- EXPECT: 15.000000
+-- EXPECT: 21.000000
+-- EXPECT: -1.000000	NUMBER
+-- EXPECT: 6.000000
+-- EXPECT: 1.000000	5.000000
+-- EXPECT: 1.500000	0.500000	3.500000	ab
+-- EXPECT: hi
+-- EXPECT: hi
+-- EXPECT: HI
+-- EXPECT: extra
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000
+-- EXPECT: 2.000000
+-- EXPECT: true
+-- EXPECT: true	true	false
+-- EXPECT: 10.000000	8.000000	16.000000
+-- EXPECT: 5.000000	5.000000
+-- EXPECT: 3.000000	nil
+-- EXPECT: nil	nil	nil
+-- EXPECT: 0.000000	0.000000	0.000000	2.000000	-9223372036854775808.000000	0.000000
+-- EXPECT: 0.000000	2.000000	1.000000
+-- EXPECT: true	true	true
+-- EXPECT: 2.000000	65.000000	66.000000
+-- EXPECT: ABC	A
+-- EXPECT: 1.000000	2.000000	3.000000
+-- EXPECT: 1.000000	2.000000
+-- EXPECT: nl-ok
+-- EXPECT: -4611686018427387904.000000	0.000000	number
+-- EXPECT: side-effect
+-- EXPECT: 1.000000
+-- EXPECT: 20.000000	2.000000	10.000000	30.000000
+-- EXPECT: 10.000000	99.000000	30.000000	3.000000
+-- EXPECT: false	true
+-- EXPECT: nil	nil
+-- EXPECT: 0.000000
+-- EXPECT: 5.000000

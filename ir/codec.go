@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 )
 
 var (
@@ -13,6 +14,10 @@ var (
 )
 
 func Encode(w io.Writer, p *Program) error {
+	src := []byte(p.Source)
+	if uint64(len(src)) > math.MaxUint32 {
+		return errors.New("source too large for bytecode container (>4 GiB)")
+	}
 	bw := bufio.NewWriter(w)
 	if _, err := bw.Write(bcMagic); err != nil {
 		return err
@@ -20,7 +25,6 @@ func Encode(w io.Writer, p *Program) error {
 	if err := binary.Write(bw, binary.LittleEndian, bcVersion); err != nil {
 		return err
 	}
-	src := []byte(p.Source)
 	if err := binary.Write(bw, binary.LittleEndian, uint32(len(src))); err != nil {
 		return err
 	}
@@ -52,9 +56,17 @@ func Decode(r io.Reader) (*Program, error) {
 	if err := binary.Read(br, binary.LittleEndian, &n); err != nil {
 		return nil, err
 	}
-	b := make([]byte, n)
-	if _, err := io.ReadFull(br, b); err != nil {
+	// Read the remaining stream first so a malicious length field cannot cause
+	// a huge allocation before the length is validated.
+	rest, err := io.ReadAll(br)
+	if err != nil {
 		return nil, err
 	}
-	return &Program{Source: string(b)}, nil
+	if uint64(len(rest)) < uint64(n) {
+		return nil, errors.New("invalid bytecode: truncated payload")
+	}
+	if uint64(len(rest)) > uint64(n) {
+		return nil, errors.New("invalid bytecode: trailing bytes")
+	}
+	return &Program{Source: string(rest)}, nil
 }

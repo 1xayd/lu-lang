@@ -1,0 +1,46 @@
+-- New language/stdlib features and hardening checks.
+
+-- ..= compound concatenation (also on table entries)
+local s = "lu"
+s ..= "ang"
+local t = {v = "x"}
+t.v ..= "y"
+print(s, t.v)
+
+-- multi-argument string.char and string.format
+print(string.char(76, 117))
+print(string.format("%s=%d %.2f %x %X %o %c %q %%", "x", 42, 3.14159, 255, 3735928559, 8, 76, "a\"b"))
+print("|" .. string.format("%5s|%-5s|%05d|%+d", "hi", "hi", 7, 3))
+print(#string.format("%s", "a\0b"))
+
+-- table.sort default and with comparator closure
+local nums = {5, 1, 4, 2, 3}
+table.sort(nums)
+print(table.concat(nums, ","))
+table.sort(nums, function(a, b) return a > b end)
+print(table.concat(nums, ","))
+local words = {"pear", "apple", "fig"}
+table.sort(words)
+print(table.concat(words, ","))
+
+-- math.tointeger / math.type / math.ult
+print(math.type(3), math.type(3.5), math.type("x"))
+print(math.tointeger(3.0), math.tointeger(3.5), math.tointeger(1e20))
+print(math.ult(-1, 1), math.ult(1, -1))
+
+-- string.format rejects unsupported/malicious specs cleanly at runtime
+-- (positive path checked here; error cases are in regression_test.go)
+print(string.format("%s", 123))
+
+-- EXPECT: luang	xy
+-- EXPECT: Lu
+-- EXPECT: x=42 3.14 ff DEADBEEF 10 L "a\"b" %
+-- EXPECT: |   hi|hi   |00007|+3
+-- EXPECT: 3.000000
+-- EXPECT: 1.000000,2.000000,3.000000,4.000000,5.000000
+-- EXPECT: 5.000000,4.000000,3.000000,2.000000,1.000000
+-- EXPECT: apple,fig,pear
+-- EXPECT: integer	float	nil
+-- EXPECT: 3.000000	nil	nil
+-- EXPECT: false	true
+-- EXPECT: 123.000000

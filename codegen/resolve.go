@@ -74,14 +74,14 @@ type Symbol struct {
 	Captured bool
 	EnvSlot  int // slot in owner's environment (without header)
 
-	Param  bool
-	Vararg bool
+	Param   bool
+	Vararg  bool
 	HasInit bool
 
-	Weight     int
-	UseCount   int
+	Weight      int
+	UseCount    int
 	AssignCount int
-	AddrTaken  bool // address taken as a value (for potential optimizations)
+	AddrTaken   bool // address taken as a value (for potential optimizations)
 
 	// storage assigned by backend
 	Loc storage
@@ -103,13 +103,13 @@ type storage struct {
 }
 
 type FuncInfo struct {
-	ID      int
-	Name    string
-	Lit     *ast.FuncLit
-	Parent  *FuncInfo
+	ID       int
+	Name     string
+	Lit      *ast.FuncLit
+	Parent   *FuncInfo
 	Children []*FuncInfo
-	Body    []ast.Stmt // for main
-	IsMain  bool
+	Body     []ast.Stmt // for main
+	IsMain   bool
 
 	Params     []*Symbol
 	VarargSym  *Symbol
@@ -125,18 +125,18 @@ type FuncInfo struct {
 	EnvAlloc bool
 
 	// filled by codegen
-	CodeLabel    int
-	WrapperLabel int
+	CodeLabel     int
+	WrapperLabel  int
 	StaticClosure int
-	UsesEnv      bool
-	MaxTemps     int
-	FrameSize    int
-	SavedGPR     []int
-	SavedXMM     []int
-	EnvOff       int
-	NumStackLocs int
-	NumGPRLocs   int
-	NumXMMLocs   int
+	UsesEnv       bool
+	MaxTemps      int
+	FrameSize     int
+	SavedGPR      []int
+	SavedXMM      []int
+	EnvOff        int
+	NumStackLocs  int
+	NumGPRLocs    int
+	NumXMMLocs    int
 }
 
 type forInfo struct {
@@ -148,32 +148,32 @@ type forInfo struct {
 type resolver struct {
 	program *ast.Program
 
-	funcs    []*FuncInfo
+	funcs      []*FuncInfo
 	funcsByLit map[*ast.FuncLit]*FuncInfo
-	mainFn   *FuncInfo
+	mainFn     *FuncInfo
 
-	scopes   []map[string]*Symbol
-	curFunc  *FuncInfo
+	scopes    []map[string]*Symbol
+	curFunc   *FuncInfo
 	nextSymID int
 	loopDepth int
 
-	varSym      map[*ast.Var]*Symbol
-	builtinRef  map[*ast.Var]string
-	localSyms   map[*ast.LocalStmt][]*Symbol
+	varSym       map[*ast.Var]*Symbol
+	builtinRef   map[*ast.Var]string
+	localSyms    map[*ast.LocalStmt][]*Symbol
 	localFuncSym map[*ast.LocalFuncStmt]*Symbol
-	funcDeclSym map[*ast.FuncDeclStmt]*Symbol
-	forInfos    map[*ast.ForNumStmt]*forInfo
-	forInSyms   map[*ast.ForInStmt][]*Symbol
-	breakDepth  []int // loop nesting per function for validation
+	funcDeclSym  map[*ast.FuncDeclStmt]*Symbol
+	forInfos     map[*ast.ForNumStmt]*forInfo
+	forInSyms    map[*ast.ForInStmt][]*Symbol
+	breakDepth   []int // loop nesting per function for validation
 
-	globals   map[string]*Symbol
+	globals    map[string]*Symbol
 	globalList []*Symbol
 
 	strs   []string
 	strMap map[string]int
 
-	changed bool
-	err     error
+	changed   bool
+	err       error
 	validated bool
 }
 
@@ -189,7 +189,8 @@ func isBuiltinMethod(ns, name string) bool {
 	case "math":
 		switch name {
 		case "abs", "floor", "ceil", "sqrt", "sin", "cos", "tan", "asin", "acos", "atan",
-			"exp", "log", "min", "max", "pow", "fmod", "deg", "rad", "sign", "round":
+			"exp", "log", "min", "max", "pow", "fmod", "deg", "rad", "sign", "round",
+			"tointeger", "type", "ult":
 			return true
 		}
 		return false
@@ -262,17 +263,17 @@ func (r *resolver) internString(s string) int {
 // ResolveProgram analyzes the parsed program: name resolution and type inference.
 func ResolveProgram(p *ast.Program) (*resolver, error) {
 	r := &resolver{
-		program:    p,
-		funcsByLit: map[*ast.FuncLit]*FuncInfo{},
-		varSym:     map[*ast.Var]*Symbol{},
-		builtinRef: map[*ast.Var]string{},
-		localSyms:  map[*ast.LocalStmt][]*Symbol{},
+		program:      p,
+		funcsByLit:   map[*ast.FuncLit]*FuncInfo{},
+		varSym:       map[*ast.Var]*Symbol{},
+		builtinRef:   map[*ast.Var]string{},
+		localSyms:    map[*ast.LocalStmt][]*Symbol{},
 		localFuncSym: map[*ast.LocalFuncStmt]*Symbol{},
-		funcDeclSym: map[*ast.FuncDeclStmt]*Symbol{},
-		forInfos:   map[*ast.ForNumStmt]*forInfo{},
-		forInSyms:  map[*ast.ForInStmt][]*Symbol{},
-		globals:    map[string]*Symbol{},
-		strMap:     map[string]int{},
+		funcDeclSym:  map[*ast.FuncDeclStmt]*Symbol{},
+		forInfos:     map[*ast.ForNumStmt]*forInfo{},
+		forInSyms:    map[*ast.ForInStmt][]*Symbol{},
+		globals:      map[string]*Symbol{},
+		strMap:       map[string]int{},
 	}
 	main := &FuncInfo{ID: 0, Name: "main", IsMain: true, Body: p.Stmts, EnvSlots: 0}
 	r.funcs = append(r.funcs, main)
@@ -298,6 +299,18 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 		g.GSlot = i
 	}
 
+	// Functions that can fall through return nil implicitly; seed their return
+	// type with nil so it joins correctly with explicit returns.
+	for _, fn := range r.funcs {
+		body := fn.Body
+		if fn.Lit != nil {
+			body = fn.Lit.Body
+		}
+		if blockFallsThrough(body) {
+			r.joinFuncReturn(fn, Type{K: KNil})
+		}
+	}
+
 	// type inference fixpoint
 	for iter := 0; iter < 80; iter++ {
 		r.changed = false
@@ -316,17 +329,15 @@ func ResolveProgram(p *ast.Program) (*resolver, error) {
 	for _, fn := range r.funcs {
 		for _, s := range fn.Locals {
 			if s.Type.K == KUnknown {
-				if s.Param {
-					s.Type = Type{K: KInt}
-				} else if !s.HasInit {
+				if s.Param || s.Vararg || !s.HasInit {
 					s.Type = Type{K: KAny}
 				} else {
-					s.Type = Type{K: KInt}
+					s.Type = Type{K: KAny}
 				}
 			}
 		}
 		if fn.ReturnType.K == KUnknown {
-			fn.ReturnType = Type{K: KInt}
+			fn.ReturnType = Type{K: KAny}
 		}
 	}
 	// one more inference pass with finalized types so callInfos are stable
@@ -393,7 +404,7 @@ func (r *resolver) global(name string) *Symbol {
 	if g, ok := r.globals[name]; ok {
 		return g
 	}
-	g := &Symbol{Name: name, IsGlobal: true, Type: Type{K: KAny}, EnvSlot: -1}
+	g := &Symbol{Name: name, IsGlobal: true, Type: Type{K: KUnknown}, EnvSlot: -1}
 	r.globals[name] = g
 	r.globalList = append(r.globalList, g)
 	return g
@@ -468,7 +479,11 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	parent.Children = append(parent.Children, fn)
 
 	oldFunc := r.curFunc
+	oldBreak := r.breakDepth
+	oldLoopDepth := r.loopDepth
 	r.curFunc = fn
+	r.breakDepth = nil
+	r.loopDepth = 0
 	r.pushScope(fn)
 	for _, p := range lit.Params {
 		s := r.declare(p, fn, Type{K: KUnknown})
@@ -486,6 +501,8 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	}
 	r.popScope()
 	r.curFunc = oldFunc
+	r.breakDepth = oldBreak
+	r.loopDepth = oldLoopDepth
 	return fn
 }
 
@@ -496,6 +513,11 @@ func (r *resolver) resolveFuncLitExpr(lit *ast.FuncLit, name string) *FuncInfo {
 func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 	switch s := st.(type) {
 	case *ast.LocalStmt:
+		// Initializers are evaluated in the enclosing scope, before the new
+		// names enter scope (so `local x = x + 1` reads the outer x).
+		for _, v := range s.Values {
+			r.resolveExpr(v)
+		}
 		syms := make([]*Symbol, len(s.Names))
 		for i, n := range s.Names {
 			syms[i] = r.declare(n, fn, Type{K: KUnknown})
@@ -504,9 +526,6 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			}
 		}
 		r.localSyms[s] = syms
-		for _, v := range s.Values {
-			r.resolveExpr(v)
-		}
 	case *ast.LocalFuncStmt:
 		sym := r.declare(s.Name, fn, Type{K: KUnknown})
 		sym.HasInit = true
@@ -591,9 +610,10 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		r.pushScope(fn)
 		v := r.declare(s.Var, fn, Type{K: KUnknown})
 		v.Weight += 64
-		lim := &Symbol{ID: r.nextSymID, Name: "__forlimit", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1}
+		v.HasInit = true
+		lim := &Symbol{ID: r.nextSymID, Name: "__forlimit", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1, HasInit: true}
 		r.nextSymID++
-		step := &Symbol{ID: r.nextSymID, Name: "__forstep", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1}
+		step := &Symbol{ID: r.nextSymID, Name: "__forstep", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1, HasInit: true}
 		r.nextSymID++
 		lim.Weight += 32
 		step.Weight += 32
@@ -615,6 +635,7 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		for _, n := range s.Names {
 			sym := r.declare(n, fn, Type{K: KUnknown})
 			sym.Weight += 32
+			sym.HasInit = true
 			syms = append(syms, sym)
 		}
 		r.forInSyms[s] = syms
@@ -678,6 +699,8 @@ func (r *resolver) resolveExpr(e ast.Expr) {
 		}
 	case *ast.Vararg:
 		// fine
+	case *ast.ParenExpr:
+		r.resolveExpr(x.X)
 	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.NilLit:
 	default:
 		r.errf("internal: unknown expr %T", e)
@@ -715,8 +738,14 @@ func (r *resolver) joinSym(s *Symbol, t Type) {
 	if s == nil || t.K == KUnknown {
 		return
 	}
-	if s.IsGlobal && s.Type.K == KAny && t.K != KAny {
-		// inferred globals still keep a static type; runtime values are boxed
+	// Locals declared without an initializer hold nil until first assignment;
+	// keep them boxed so reads before assignment observe nil (not 0/false/NULL).
+	if !s.IsGlobal && !s.Param && !s.Vararg && !s.HasInit {
+		if s.Type.K != KAny {
+			s.Type = Type{K: KAny}
+			r.changed = true
+		}
+		return
 	}
 	nt := r.joinType(s.Type, t)
 	if nt != s.Type {
@@ -773,18 +802,38 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 		fi := r.funcsByLit[s.Func]
 		if sym != nil && fi != nil {
 			r.joinSym(sym, Type{K: KFunc, Fn: fi})
+		} else {
+			r.inferExpr(fn, s.Target)
 		}
 	case *ast.AssignStmt:
 		for i, v := range s.Values {
 			t := r.inferExpr(fn, v)
 			if i < len(s.Targets) {
+				op := ""
+				if i < len(s.Ops) {
+					op = s.Ops[i]
+				}
 				if tv, ok := s.Targets[i].(*ast.Var); ok {
 					if sym := r.varSym[tv]; sym != nil {
-						r.joinSym(sym, t)
+						rt := t
+						if op != "" {
+							rt = r.compoundResultType(sym.Type, t, op)
+						}
+						r.joinSym(sym, rt)
 					}
 				} else {
 					r.inferExpr(fn, s.Targets[i])
 				}
+			}
+		}
+		// Targets with no RHS value receive nil.
+		for i := len(s.Values); i < len(s.Targets); i++ {
+			if tv, ok := s.Targets[i].(*ast.Var); ok {
+				if sym := r.varSym[tv]; sym != nil {
+					r.joinSym(sym, Type{K: KAny})
+				}
+			} else {
+				r.inferExpr(fn, s.Targets[i])
 			}
 		}
 	case *ast.ExprStmt:
@@ -869,6 +918,67 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 	}
 }
 
+func (r *resolver) compoundResultType(t1, t2 Type, op string) Type {
+	switch op {
+	case "..":
+		return Type{K: KString}
+	case "/", "^":
+		if t1.K == KAny || t2.K == KAny {
+			return Type{K: KAny}
+		}
+		return Type{K: KFloat}
+	case "+", "-", "*", "//", "%":
+		if t1.K == KAny || t2.K == KAny {
+			return Type{K: KAny}
+		}
+		if t1.isNum() && t2.isNum() {
+			if t1.K == KFloat || t2.K == KFloat {
+				return Type{K: KFloat}
+			}
+			return Type{K: KInt}
+		}
+		if t1.K == KUnknown {
+			return t2
+		}
+		if t2.K == KUnknown {
+			return t1
+		}
+		// Invalid combination: leave the target type alone so validation rejects it.
+		return t1
+	}
+	return t1
+}
+
+func blockFallsThrough(body []ast.Stmt) bool {
+	for _, st := range body {
+		if !stmtFallsThrough(st) {
+			return false
+		}
+	}
+	return true
+}
+
+func stmtFallsThrough(st ast.Stmt) bool {
+	switch s := st.(type) {
+	case *ast.ReturnStmt, *ast.BreakStmt, *ast.ContinueStmt:
+		return false
+	case *ast.DoStmt:
+		return blockFallsThrough(s.Body)
+	case *ast.IfStmt:
+		for _, c := range s.Clauses {
+			if blockFallsThrough(c.Body) {
+				return true
+			}
+		}
+		if len(s.Else) == 0 {
+			return true
+		}
+		return blockFallsThrough(s.Else)
+	default:
+		return true
+	}
+}
+
 func (r *resolver) constrNum(fn *FuncInfo, e ast.Expr, target Type) {
 	// If the expression is a bare variable with an unknown type, adopt the
 	// numeric target type so it stays unboxed.
@@ -913,6 +1023,8 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 			return sym.Type
 		}
 		return Type{K: KAny}
+	case *ast.ParenExpr:
+		return r.inferExpr(fn, x.X)
 	case *ast.Vararg:
 		if fn.VarargSym != nil {
 			return fn.VarargSym.Type
@@ -976,9 +1088,6 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 		case "#":
 			return Type{K: KInt}
 		case "~":
-			if t.K == KAny {
-				return Type{K: KAny}
-			}
 			if t.K == KUnknown {
 				r.constrNum(fn, x.X, Type{K: KInt})
 			}
@@ -1013,9 +1122,6 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 			r.constrNum(fn, x.Right, nt)
 			return nt
 		case "&", "|", "~", "<<", ">>":
-			if t1.K == KAny || t2.K == KAny {
-				return Type{K: KAny}
-			}
 			r.constrNum(fn, x.Left, Type{K: KInt})
 			r.constrNum(fn, x.Right, Type{K: KInt})
 			return Type{K: KInt}
@@ -1081,92 +1187,101 @@ func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 		}
 	case *ast.MethodCallExpr:
 		xt := r.exprType(fn, c.X)
-		if xt.K == KString && isStringMethod(c.Name) {
+		// Known builtin methods work on dynamic receivers too; the emitter
+		// unboxes the receiver to the expected runtime type (clean runtime
+		// error if it is not a string/table).
+		if (xt.K == KString || xt.K == KAny || xt.K == KUnknown) && isStringMethod(c.Name) {
 			return "string." + c.Name
 		}
-		if xt.K == KTable && isTableMethod(c.Name) {
+		if (xt.K == KTable || xt.K == KAny || xt.K == KUnknown) && isTableMethod(c.Name) {
 			return "table." + c.Name
 		}
 	}
 	return ""
 }
 
+// builtinReturn computes the static result type of a builtin from the types
+// of its full argument list (including the receiver for method-call sugar).
+func builtinReturn(name string, ts []Type) Type {
+	first := Type{K: KAny}
+	if len(ts) > 0 {
+		first = ts[0]
+	}
+	switch name {
+	case "print", "error":
+		return Type{K: KNil}
+	case "assert":
+		return first
+	case "type", "tostring":
+		return Type{K: KString}
+	case "tonumber", "pairs", "ipairs", "select", "table.remove", "table.unpack":
+		return Type{K: KAny}
+	case "rawlen", "string.len", "string.byte", "string.find", "os.time", "os.execute":
+		return Type{K: KInt}
+	case "math.abs":
+		if first.K == KFloat {
+			return Type{K: KFloat}
+		}
+		if first.K == KAny || first.K == KUnknown {
+			return Type{K: KAny}
+		}
+		return Type{K: KInt}
+	case "math.floor", "math.ceil", "math.sign", "math.round":
+		return Type{K: KInt}
+	case "math.tointeger", "math.type":
+		return Type{K: KAny}
+	case "math.ult":
+		return Type{K: KBool}
+	case "math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan",
+		"math.exp", "math.log", "math.deg", "math.rad", "math.pow", "math.fmod", "os.clock":
+		return Type{K: KFloat}
+	case "math.min", "math.max":
+		res := Type{K: KInt}
+		for _, t := range ts {
+			if t.K == KAny || t.K == KUnknown {
+				return Type{K: KAny}
+			}
+			if t.K == KFloat {
+				res = Type{K: KFloat}
+			}
+		}
+		return res
+	case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format", "table.concat", "os.getcwd", "os.platform":
+		return Type{K: KString}
+	case "table.insert", "table.clear", "table.sort", "os.exit", "os.sleep", "ffi.close":
+		return Type{K: KNil}
+	case "os.remove", "os.rename", "io.close", "io.flush", "io.write", "io.writefile":
+		return Type{K: KBool}
+	case "os.args":
+		return Type{K: KTable}
+	case "io.open", "io.read", "io.readfile", "os.getenv", "ffi.load", "ffi.sym", "ffi.call_i", "ffi.call_d":
+		return Type{K: KAny}
+	}
+	return Type{K: KAny}
+}
+
 func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 	if name := r.builtinCallName(fn, c); name != "" {
-		// infer args (with light builtin typing)
 		ts := make([]Type, len(c.Args))
 		for i, a := range c.Args {
 			ts[i] = r.inferExpr(fn, a)
 		}
+		// Lightweight constraints so unknown variables feeding numeric math
+		// stay specialized instead of widening to Any.
 		switch name {
-		case "type", "tostring", "tonumber", "rawlen", "select":
-			// any args
-		case "math.abs":
-			if len(ts) != 1 {
-				r.errf("type error: math.abs expects 1 argument")
-			} else if ts[0].K == KFloat {
-				return Type{K: KFloat}
-			} else if ts[0].K == KInt || ts[0].K == KUnknown {
-				r.constrNum(fn, c.Args[0], Type{K: KInt})
-				return Type{K: KInt}
-			} else {
-				return Type{K: KAny}
-			}
-		case "math.floor", "math.ceil", "math.sign", "math.round":
-			if len(ts) != 1 {
-				r.errf("type error: %s expects 1 argument", name)
-			} else {
-				if ts[0].K == KAny {
-					return Type{K: KAny}
-				}
-				if ts[0].isNum() || ts[0].K == KUnknown {
-					return Type{K: KInt}
-				}
-				return Type{K: KAny}
-			}
-		case "math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan",
-			"math.exp", "math.log", "math.deg", "math.rad", "math.pow", "math.fmod":
+		case "math.pow", "math.fmod", "math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin",
+			"math.acos", "math.atan", "math.exp", "math.log", "math.deg", "math.rad":
 			for _, a := range c.Args {
 				r.constrNum(fn, a, Type{K: KFloat})
 			}
-			return Type{K: KFloat}
 		case "math.min", "math.max":
-			var res Type
 			for i, t := range ts {
 				if t.K == KUnknown {
 					r.constrNum(fn, c.Args[i], Type{K: KInt})
-					t = Type{K: KInt}
-				}
-				res = r.joinType(res, t)
-			}
-			if res.K == KUnknown {
-				res = Type{K: KInt}
-			}
-			if res.K == KNil {
-				res = Type{K: KAny}
-			}
-			if res.K == KAny {
-				for _, a := range c.Args {
-					r.constrNum(fn, a, Type{K: KFloat})
-				}
-				return Type{K: KAny}
-			}
-			if res.isNum() {
-				for _, a := range c.Args {
-					r.constrNum(fn, a, res)
 				}
 			}
-			return res
-		case "string.len", "string.byte", "string.find":
-			return Type{K: KInt}
-		case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format":
-			return Type{K: KString}
-		case "table.insert", "table.remove", "table.clear", "table.sort", "print", "error", "assert", "pairs", "ipairs":
-			return Type{K: KNil}
-		case "table.concat":
-			return Type{K: KString}
 		}
-		return Type{K: KAny}
+		return builtinReturn(name, ts)
 	}
 
 	ct := r.inferExpr(fn, c.Callee)
@@ -1187,10 +1302,17 @@ func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 				}
 			}
 		}
+		// Missing arguments are nil; widen omitted parameters to Any so the
+		// wrapper/callee observes nil instead of a zero/NULL default.
+		for i := len(argTypes); i < len(f2.Params); i++ {
+			r.joinSym(f2.Params[i], Type{K: KAny})
+		}
+		if f2.VarargSym != nil && len(argTypes) <= len(f2.Params) {
+			r.joinSym(f2.VarargSym, Type{K: KAny})
+		}
 		return f2.ReturnType
 	}
 	if ct.K == KUnknown {
-		// could be a parameter called before being constrained; leave Any
 		return Type{K: KAny}
 	}
 	return Type{K: KAny}
@@ -1198,23 +1320,17 @@ func (r *resolver) inferCall(fn *FuncInfo, c *ast.CallExpr) Type {
 
 func (r *resolver) inferMethodCall(fn *FuncInfo, m *ast.MethodCallExpr) Type {
 	if name := r.builtinCallName(fn, m); name != "" {
-		// receiver + args
-		r.inferExpr(fn, m.X)
-		ts := make([]Type, len(m.Args))
-		for i, a := range m.Args {
-			ts[i] = r.inferExpr(fn, a)
+		rt := r.inferExpr(fn, m.X)
+		ts := make([]Type, 0, len(m.Args)+1)
+		ts = append(ts, rt)
+		for _, a := range m.Args {
+			ts = append(ts, r.inferExpr(fn, a))
 		}
-		switch name {
-		case "string.len", "string.byte", "string.find":
-			return Type{K: KInt}
-		case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format":
-			return Type{K: KString}
-		case "table.insert", "table.remove", "table.clear", "table.sort":
-			return Type{K: KNil}
-		case "table.concat":
-			return Type{K: KString}
+		if name == "string.sub" && len(m.Args) >= 2 {
+			r.constrNum(fn, m.Args[0], Type{K: KInt})
+			r.constrNum(fn, m.Args[1], Type{K: KInt})
 		}
-		return Type{K: KAny}
+		return builtinReturn(name, ts)
 	}
 	// generic method: obj.name(obj, args) => dynamic call
 	r.inferExpr(fn, m.X)
@@ -1242,6 +1358,8 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 			return sym.Type
 		}
 		return Type{K: KAny}
+	case *ast.ParenExpr:
+		return r.exprType(fn, x.X)
 	case *ast.Vararg:
 		if fn.VarargSym != nil {
 			return fn.VarargSym.Type
@@ -1287,9 +1405,6 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 		case "#":
 			return Type{K: KInt}
 		case "~":
-			if t.K == KAny {
-				return Type{K: KAny}
-			}
 			return Type{K: KInt}
 		}
 		return Type{K: KAny}
@@ -1300,14 +1415,11 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 		case "+", "-", "*", "//", "%":
 			return r.exprTypeBinaryNum(t1, t2)
 		case "/", "^":
-			if t1.K == KAny || t2.K == KAny {
+			if t1.K == KAny || t2.K == KAny || t1.K == KUnknown || t2.K == KUnknown {
 				return Type{K: KAny}
 			}
 			return Type{K: KFloat}
 		case "&", "|", "~", "<<", ">>":
-			if t1.K == KAny || t2.K == KAny {
-				return Type{K: KAny}
-			}
 			return Type{K: KInt}
 		case "..":
 			return Type{K: KString}
@@ -1350,44 +1462,7 @@ func (r *resolver) callReturnType(fn *FuncInfo, c *ast.CallExpr) Type {
 		for i, a := range c.Args {
 			ts[i] = r.exprType(fn, a)
 		}
-		switch name {
-		case "type", "tostring", "table.concat":
-			return Type{K: KString}
-		case "tonumber":
-			return Type{K: KAny}
-		case "math.abs":
-			if len(ts) >= 1 && ts[0].K == KFloat {
-				return Type{K: KFloat}
-			}
-			if len(ts) >= 1 && ts[0].K == KAny {
-				return Type{K: KAny}
-			}
-			return Type{K: KInt}
-		case "math.floor", "math.ceil", "math.sign", "math.round":
-			if len(ts) >= 1 && ts[0].K == KAny {
-				return Type{K: KAny}
-			}
-			return Type{K: KInt}
-		case "math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan",
-			"math.exp", "math.log", "math.deg", "math.rad", "math.pow", "math.fmod":
-			return Type{K: KFloat}
-		case "math.min", "math.max":
-			var res Type
-			for _, t := range ts {
-				res = r.joinType(res, t)
-			}
-			if res.K == KAny || res.K == KUnknown {
-				return res
-			}
-			return res
-		case "string.len", "string.byte", "string.find", "rawlen", "select":
-			return Type{K: KInt}
-		case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format":
-			return Type{K: KString}
-		case "table.insert", "table.remove", "table.clear", "table.sort", "print", "error", "assert", "pairs", "ipairs":
-			return Type{K: KNil}
-		}
-		return Type{K: KAny}
+		return builtinReturn(name, ts)
 	}
 	ct := r.exprType(fn, c.Callee)
 	if ct.K == KFunc && ct.Fn != nil {
@@ -1398,15 +1473,12 @@ func (r *resolver) callReturnType(fn *FuncInfo, c *ast.CallExpr) Type {
 
 func (r *resolver) methodReturnType(fn *FuncInfo, m *ast.MethodCallExpr) Type {
 	if name := r.builtinCallName(fn, m); name != "" {
-		switch name {
-		case "string.len", "string.byte", "string.find":
-			return Type{K: KInt}
-		case "string.sub", "string.upper", "string.lower", "string.rep", "string.reverse", "string.char", "string.format", "table.concat":
-			return Type{K: KString}
-		case "table.insert", "table.remove", "table.clear", "table.sort":
-			return Type{K: KNil}
+		ts := make([]Type, 0, len(m.Args)+1)
+		ts = append(ts, r.exprType(fn, m.X))
+		for _, a := range m.Args {
+			ts = append(ts, r.exprType(fn, a))
 		}
-		return Type{K: KAny}
+		return builtinReturn(name, ts)
 	}
 	return Type{K: KAny}
 }
@@ -1448,15 +1520,23 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 			return err
 		}
 	case *ast.AssignStmt:
-		for i, v := range s.Values {
+		for _, v := range s.Values {
 			if err := r.validateExpr(fn, v); err != nil {
 				return err
 			}
-			if i < len(s.Targets) {
-				if _, ok := s.Targets[i].(*ast.IndexExpr); ok {
-					if err := r.validateExpr(fn, s.Targets[i]); err != nil {
-						return err
-					}
+		}
+		for i, tgt := range s.Targets {
+			if _, ok := tgt.(*ast.IndexExpr); ok {
+				if err := r.validateExpr(fn, tgt); err != nil {
+					return err
+				}
+			}
+			if i < len(s.Ops) && s.Ops[i] != "" && i < len(s.Values) {
+				op := s.Ops[i]
+				t1 := r.exprType(fn, tgt)
+				t2 := r.exprType(fn, s.Values[i])
+				if err := validateBinaryTypes(op, t1, t2); err != nil {
+					return fmt.Errorf("compound assignment: %v", err)
 				}
 			}
 		}
@@ -1536,6 +1616,309 @@ func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
 	return nil
 }
 
+func validateBinaryTypes(op string, t1, t2 Type) error {
+	anyT := func(t Type) bool { return t.K == KAny || t.K == KUnknown }
+	switch op {
+	case "+", "-", "*", "/", "//", "%", "^":
+		if !(t1.isNum() || anyT(t1)) || !(t2.isNum() || anyT(t2)) {
+			return fmt.Errorf("type error: arithmetic on %s and %s", t1, t2)
+		}
+	case "&", "|", "~", "<<", ">>":
+		if !((t1.K == KInt || anyT(t1)) && (t2.K == KInt || anyT(t2))) {
+			return fmt.Errorf("type error: bitwise op on %s and %s", t1, t2)
+		}
+	case "<", "<=", ">", ">=":
+		if t1.K == KString && t2.K == KString {
+			return nil
+		}
+		if t1.isNum() && t2.isNum() {
+			return nil
+		}
+		// Dynamic values may hold numbers or strings at runtime.
+		if (anyT(t1) && (t2.isNum() || t2.K == KString || anyT(t2))) ||
+			(anyT(t2) && (t1.isNum() || t1.K == KString || anyT(t1))) {
+			return nil
+		}
+		return fmt.Errorf("type error: comparison on %s and %s", t1, t2)
+	case "..":
+		for _, t := range []Type{t1, t2} {
+			if !(t.K == KString || t.isNum() || t.K == KBool || t.K == KNil || anyT(t)) {
+				return fmt.Errorf("type error: cannot concatenate %s", t)
+			}
+		}
+	}
+	return nil
+}
+
+func kindAllowed(t Type, allowed ...TypeKind) bool {
+	if t.K == KAny || t.K == KUnknown {
+		return true
+	}
+	for _, a := range allowed {
+		if t.K == a {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Expr, method bool) error {
+	ts := make([]Type, len(args))
+	for i, a := range args {
+		ts[i] = r.exprType(fn, a)
+	}
+	n := len(ts)
+	arity := func(lo, hi int) error {
+		if n < lo || (hi >= 0 && n > hi) {
+			if lo == hi {
+				return fmt.Errorf("type error: %s expects %d argument(s), got %d", name, lo, n)
+			}
+			if hi < 0 {
+				return fmt.Errorf("type error: %s expects at least %d argument(s), got %d", name, lo, n)
+			}
+			return fmt.Errorf("type error: %s expects %d..%d arguments, got %d", name, lo, hi, n)
+		}
+		return nil
+	}
+	notImpl := func() error {
+		return fmt.Errorf("semantic error: builtin %q is not implemented in this backend", name)
+	}
+	num := func(i int) error {
+		if !kindAllowed(ts[i], KInt, KFloat) {
+			return fmt.Errorf("type error: %s argument %d must be a number, got %s", name, i+1, ts[i])
+		}
+		return nil
+	}
+	integer := func(i int) error {
+		if !kindAllowed(ts[i], KInt) {
+			return fmt.Errorf("type error: %s argument %d must be an integer, got %s", name, i+1, ts[i])
+		}
+		return nil
+	}
+	str := func(i int) error {
+		if !kindAllowed(ts[i], KString) {
+			return fmt.Errorf("type error: %s argument %d must be a string, got %s", name, i+1, ts[i])
+		}
+		return nil
+	}
+	tbl := func(i int) error {
+		if !kindAllowed(ts[i], KTable) {
+			return fmt.Errorf("type error: %s argument %d must be a table, got %s", name, i+1, ts[i])
+		}
+		return nil
+	}
+	check := func(errs ...error) error {
+		for _, err := range errs {
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	switch name {
+	case "print":
+		return nil
+	case "type", "tostring", "error":
+		return arity(1, 1)
+	case "tonumber", "rawlen":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		if name == "rawlen" {
+			if !(ts[0].K == KString || ts[0].K == KTable || ts[0].K == KAny || ts[0].K == KUnknown) {
+				return fmt.Errorf("type error: rawlen expects string or table, got %s", ts[0])
+			}
+		}
+		return nil
+	case "assert":
+		return arity(1, 2)
+	case "select":
+		return notImpl()
+	case "pairs", "ipairs":
+		return fmt.Errorf("type error: %s() can only be used in a generic for loop", name)
+	case "math.abs", "math.floor", "math.ceil", "math.sign", "math.round",
+		"math.sqrt", "math.sin", "math.cos", "math.tan", "math.asin", "math.acos", "math.atan",
+		"math.exp", "math.log", "math.deg", "math.rad":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return num(0)
+	case "math.pow", "math.fmod":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(num(0), num(1))
+	case "math.min", "math.max":
+		if err := arity(1, -1); err != nil {
+			return err
+		}
+		for i := range ts {
+			if err := num(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "string.len", "string.upper", "string.lower", "string.reverse":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "string.sub":
+		if err := arity(2, 3); err != nil {
+			return err
+		}
+		return check(str(0), integer(1), func() error {
+			if n > 2 {
+				return integer(2)
+			}
+			return nil
+		}())
+	case "string.rep":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), integer(1))
+	case "string.byte":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := str(0); err != nil {
+			return err
+		}
+		if n > 1 {
+			return integer(1)
+		}
+		return nil
+	case "string.find":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), str(1))
+	case "string.char":
+		if err := arity(1, -1); err != nil {
+			return err
+		}
+		for i := range ts {
+			if err := integer(i); err != nil {
+				return err
+			}
+		}
+		return nil
+	case "table.unpack":
+		return notImpl()
+	case "string.format":
+		if err := arity(1, -1); err != nil {
+			return err
+		}
+		return str(0)
+	case "table.sort":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n == 2 && !kindAllowed(ts[1], KFunc, KNil) {
+			return fmt.Errorf("type error: table.sort comparator must be a function, got %s", ts[1])
+		}
+		return nil
+	case "math.tointeger", "math.type":
+		return arity(1, 1)
+	case "math.ult":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(integer(0), integer(1))
+	case "table.insert":
+		if err := arity(2, 3); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n == 3 {
+			return integer(1)
+		}
+		return nil
+	case "table.remove":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n == 2 {
+			return integer(1)
+		}
+		return nil
+	case "table.clear":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return tbl(0)
+	case "table.concat":
+		if err := arity(1, 2); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n == 2 && ts[1].K != KNil {
+			return str(1)
+		}
+		return nil
+	case "io.open":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), str(1))
+	case "io.close", "io.flush":
+		return arity(1, 1)
+	case "io.readfile":
+		return arity(1, 1)
+	case "io.writefile":
+		return arity(2, 2)
+	case "io.read":
+		return arity(1, 2)
+	case "io.write":
+		return arity(2, -1)
+	case "os.time", "os.clock", "os.getcwd", "os.platform", "os.args":
+		return arity(0, 0)
+	case "os.exit":
+		return arity(0, 1)
+	case "os.getenv", "os.remove", "os.execute":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "os.rename":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(str(0), str(1))
+	case "os.sleep":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return num(0)
+	case "ffi.load":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
+	case "ffi.sym":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return str(1)
+	case "ffi.close":
+		return arity(1, 1)
+	case "ffi.call_i", "ffi.call_d":
+		return arity(1, -1)
+	}
+	return nil
+}
+
 func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 	switch x := e.(type) {
 	case *ast.Var:
@@ -1548,21 +1931,20 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 				return fmt.Errorf("semantic error: unknown identifier %q", x.Name)
 			}
 		}
+	case *ast.ParenExpr:
+		return r.validateExpr(fn, x.X)
 	case *ast.FuncLit:
 		if fi := r.funcsByLit[x]; fi != nil {
 			return r.validateFunc(fi)
 		}
 	case *ast.CallExpr:
 		if name := r.builtinCallName(fn, x); name != "" {
-			if name == "pairs" || name == "ipairs" {
-				return fmt.Errorf("type error: %s() can only be used in a generic for loop", name)
-			}
 			for _, a := range x.Args {
 				if err := r.validateExpr(fn, a); err != nil {
 					return err
 				}
 			}
-			return nil
+			return r.validateBuiltinArgs(fn, name, x.Args, false)
 		}
 		ct := r.exprType(fn, x.Callee)
 		if ct.K != KFunc && ct.K != KAny && ct.K != KUnknown {
@@ -1590,6 +1972,12 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 				return err
 			}
 		}
+		if name := r.builtinCallName(fn, x); name != "" {
+			full := make([]ast.Expr, 0, len(x.Args)+1)
+			full = append(full, x.X)
+			full = append(full, x.Args...)
+			return r.validateBuiltinArgs(fn, name, full, true)
+		}
 	case *ast.IndexExpr:
 		if v, ok := x.X.(*ast.Var); ok && r.builtinRef[v] == "math" {
 			if sl, ok := x.Index.(*ast.StringLit); ok {
@@ -1603,7 +1991,14 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 		if err := r.validateExpr(fn, x.X); err != nil {
 			return err
 		}
-		return r.validateExpr(fn, x.Index)
+		if err := r.validateExpr(fn, x.Index); err != nil {
+			return err
+		}
+		xt := r.exprType(fn, x.X)
+		it := r.exprType(fn, x.Index)
+		if xt.K == KString && !(it.K == KInt || it.K == KAny || it.K == KUnknown) {
+			return fmt.Errorf("type error: string index must be an integer, got %s", it)
+		}
 	case *ast.UnaryExpr:
 		if err := r.validateExpr(fn, x.X); err != nil {
 			return err
@@ -1628,29 +2023,8 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 		}
 		t1 := r.exprType(fn, x.Left)
 		t2 := r.exprType(fn, x.Right)
-		anyT := func(t Type) bool { return t.K == KAny || t.K == KUnknown }
-		switch x.Op {
-		case "+", "-", "*", "/", "//", "%", "^":
-			if !(t1.isNum() || anyT(t1)) || !(t2.isNum() || anyT(t2)) {
-				return fmt.Errorf("type error: arithmetic on %s and %s", t1, t2)
-			}
-		case "&", "|", "~", "<<", ">>":
-			if !((t1.K == KInt || anyT(t1)) && (t2.K == KInt || anyT(t2))) {
-				return fmt.Errorf("type error: bitwise op on %s and %s", t1, t2)
-			}
-		case "<", "<=", ">", ">=":
-			if t1.K == KString && t2.K == KString {
-				break
-			}
-			if !((t1.isNum() || anyT(t1)) && (t2.isNum() || anyT(t2))) {
-				return fmt.Errorf("type error: comparison on %s and %s", t1, t2)
-			}
-		case "..":
-			for _, t := range []Type{t1, t2} {
-				if !(t.K == KString || t.isNum() || t.K == KBool || t.K == KNil || anyT(t)) {
-					return fmt.Errorf("type error: cannot concatenate %s", t)
-				}
-			}
+		if err := validateBinaryTypes(x.Op, t1, t2); err != nil {
+			return err
 		}
 	case *ast.TableLit:
 		for _, f := range x.Fields {

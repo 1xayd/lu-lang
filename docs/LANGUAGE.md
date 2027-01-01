@@ -34,7 +34,11 @@ local a, b = 1, 2
 x = 20
 ```
 
-- `local` declares a new variable in the current block.
+- `local` declares a new variable in the current block. Initializer
+  expressions are evaluated in the enclosing scope before the new names enter
+  scope (`local x = x + 1` reads the outer `x`).
+- Uninitialized locals hold `nil` until assigned. Extra initializer expressions
+  beyond the number of names are still evaluated for side effects.
 - Reassignment must be type-compatible; numeric `int` → `float` promotion is
   automatic, other mismatches widen the variable to dynamic `Any`.
 - Blocks (`do ... end`, `if`, loops) create lexical scopes.
@@ -62,10 +66,15 @@ Precedence (low to high): `or`, `and`, comparisons, `|`, `~`, `&`, `<< >>`,
 | `#` | string length or table array length |
 | unary `-` | numeric negation |
 | unary `~` | bitwise NOT |
-| `+= -= *= /= //= %= ^=` | compound assignment |
+| `+= -= *= /= //= %= ^= ..=` | compound assignment (`/=` and `^=` widen the target to float, `..=` to string) |
 
 Numeric comparisons may mix int and float. String ordering and equality are
-content-based. `nil == nil` is true.
+content-based. `nil == nil` is true. Shifts use Lua rules: negative counts
+reverse direction and counts ≥ 64 produce 0. Dynamic bitwise operations on
+`Any` values are boxed/unboxed safely. Ordering comparisons accept dynamic
+`Any` operands against numbers or strings. Arithmetic and comparisons evaluate
+operands and call arguments left-to-right, snapshotting each value before
+later side effects.
 
 ## Control flow
 
@@ -91,11 +100,19 @@ break
 continue
 ```
 
-- `break` and `continue` work in all loops.
-- Numeric `for` bounds/step are evaluated once. Loop variables are scoped to
-  the loop body.
-- `pairs` skips nil holes in the array part and iterates live hash entries.
+- `break` and `continue` work in all loops of the same function (`break`/
+  `continue` inside a nested function literal are rejected even when the
+  literal appears inside a loop).
+- Numeric `for` bounds/step are evaluated once, left-to-right. The internal
+  counter is separate from the loop variable, so assigning the loop variable
+  does not affect iteration; integer loops stop without wrapping at
+  `math.maxinteger`/`math.mininteger`; a zero step raises
+  `runtime error: for step is zero`.
+- `pairs` skips nil holes in the array part and iterates live hash entries
+  (`t.k = nil` deletes hash entries).
 - `ipairs` iterates array indices `1..#t`.
+- Both iterate a snapshot of the table expression, so reassigning the variable
+  inside the loop does not change the iterated table.
 
 ## Functions and closures
 
@@ -118,11 +135,23 @@ function t:method(x) return x + self.bias end  -- self inserted
 print(t:method(5))
 ```
 
-- All functions are first-class closures.
-- Captured variables are mutable and shared between closures.
+- All functions are first-class closures. Each closure evaluation creates a
+  distinct closure identity (`make() == make()` is false), even for
+  non-capturing function literals.
+- Captured variables are mutable and shared between closures. Locals (and
+  loop variables) declared inside a loop body get a fresh binding per
+  iteration, so closures created in different iterations capture separate
+  cells; outer captured variables remain shared.
+- Captured parameters/locals can be reassigned after closure creation and all
+  closures observing that variable see the update.
 - Every function has a single inferred signature. Passing a function where a
-  different signature is expected makes the call dynamic.
-- Assignment/return without a value returns `nil` implicitly.
+  different signature is expected makes the call dynamic. Unconstrained
+  parameters default to dynamic `Any`; missing arguments are `nil` for
+  dynamic/boxed parameters and a clean runtime error for statically typed
+  parameters.
+- Assignment/return without a value returns `nil` implicitly. If any path can
+  fall through, the function's return type is widened to include `nil`
+  (boxed `Val`) and the implicit return yields `nil`.
 - **Multiple return values are not implemented.** Only the first expression
   in `return a, b` and `local a, b = f()` is used.
 - **Varargs:** `...` expands to the first extra argument (typed/boxed as
@@ -152,30 +181,50 @@ d[string.lower("K")] = 1
   extend the array and leave `nil` holes; larger jumps go to the hash part.
 - Array growth doubles capacity; GC-managed memory is used for arrays/hash
   entries.
-- `pairs` iterates the array part first, then hash entries.
+- `pairs` iterates the array part first, then hash entries. Assigning `nil`
+  to a hash key deletes that entry.
 - Table keys use value equality for strings and numbers, identity for
-  tables/functions.
+  tables/functions/handles/pointers. `t[nil] = v` and NaN keys raise clean
+  runtime errors (`table index is nil` / `table index is NaN`).
+- `table.insert(t, pos, v)` and `table.remove(t, pos)` validate position
+  bounds (see `STDLIB.md`).
 
 ## Comments and literals
 
 - Single-line comments: `-- ...`
-- Long comments: `--[[ ... ]]` and `--[=[ ... ]=]` (arbitrary `=` count)
+- Long comments: `--[[ ... ]]` and `--[=[ ... ]=]` (arbitrary `=` count);
+  unterminated long comments are a lex error.
 - Single or double quoted strings with escapes:
-  `\n \t \r \a \b \f \v \0 \\ \" \' \xHH`, and backslash-newline continuation.
-- Numbers: decimal integers, `0x` hex integers, floats with `.`/exponent.
-- Statement separators: newline or `;`; newlines are ignored inside table
-  constructors and function call argument lists.
+  `\n \t \r \a \b \f \v \0 \\ \" \' \xHH`, and backslash-newline
+  continuation (LF, CRLF, or lone CR). Strings are raw byte strings: invalid
+  UTF-8 bytes are preserved.
+- Source may start with a UTF-8 BOM. Embedded NUL bytes are rejected as lex
+  errors instead of truncating the file.
+- Numbers: decimal integers (including `-9223372036854775808` as an integer),
+  `0x` hex integers, floats with `.`/exponent. Overflowing float literals such
+  as `1e999` become `+inf`. Malformed numeric literals (`12abc`, `1_000`,
+  `0x1G`, `1.5.5`, incomplete exponents) are lex errors.
+- Statement separators: newline or `;`. Newlines are treated as whitespace
+  inside `(...)`, `[...]`, and `{...}`, after unary operators, before
+  `then`/`do`, after `until`, around comma-separated names/parameters, and
+  before `:`/`.` in a chained postfix expression.
+- Table constructors accept both `,` and `;` as field separators.
+- Only function/method calls are valid expression statements; parenthesized
+  expressions like `(x) = 1` are not assignable.
 
 ## Known limitations
 
 - No multiple returns / multiple assignment from calls (see above).
 - No user-defined metatables or operator overloading.
 - No modules/`require`/`import`; a program is a single source file.
-- Standard library omissions: `string.format`, `table.sort`, `string.gsub`,
-  `pcall`/`xpcall`, coroutines, `goto`.
+- Standard library omissions: `table.unpack`, `select`, `string.gsub`,
+  pattern matching, `pcall`/`xpcall`, coroutines, `goto`.
 - Runtime type errors inside dynamic operations terminate the process with
   `runtime error: ...`; there is no exception handling.
 - Native compilation is host-only and requires a host C compiler
   (`gcc`, `cc`, or `clang`).
-- Memory safety is not guaranteed (nullable/internal pointers, unchecked
-  allocation sizes, no stack-overflow guards); see `GC_AND_RUNTIME.md`.
+- Memory safety is hardened for language operations (bounds/overflow checked
+  string/table/IO/FFI handles, checked size arithmetic, no NULL dereferences
+  on nil values), but unsafe host operations (`ffi.*`, `os.execute`,
+  `os.remove`, `os.rename`) intentionally expose native functionality and
+  must only be used with trusted input. See `GC_AND_RUNTIME.md`.

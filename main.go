@@ -133,7 +133,7 @@ func runCmd(args []string) {
 	}
 	if err := runProgram(prog, t); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
-			os.Exit(ee.ExitCode())
+			os.Exit(exitCodeFromExitError(ee))
 		}
 		fatal(err)
 	}
@@ -234,7 +234,7 @@ func runBytecodeCmd(args []string) {
 
 	if err := runProgram(prog, t); err != nil {
 		if ee, ok := err.(*exec.ExitError); ok {
-			os.Exit(ee.ExitCode())
+			os.Exit(exitCodeFromExitError(ee))
 		}
 		fatal(err)
 	}
@@ -324,9 +324,10 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 			}
 			errs = append(errs, fmt.Sprintf("%v\n%s", err, string(out)))
 		}
-		return fmt.Errorf("C compiler %s failed:\n%s", cc, strings.Join(errs, "\n"))
+		lastErr = fmt.Errorf("C compiler %s failed:\n%s", cc, strings.Join(errs, "\n"))
+		continue
 	}
-	return fmt.Errorf("no C compiler found (tried gcc, cc, clang): %v", lastErr)
+	return fmt.Errorf("all C compilers failed: %v", lastErr)
 }
 
 // compilerEnv returns the current environment with the compiler's own
@@ -461,49 +462,6 @@ func runProgram(prog *ir.Program, target string) error {
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
-}
-
-// runTempBinary writes bin to a temporary executable, runs it with inherited stdio,
-// then deletes it after execution.
-func runTempBinary(bin []byte, target string) error {
-	pattern := "lucc-*"
-	if target == "windows" {
-		pattern = "lucc-*.exe"
-	} else {
-		pattern = "lucc-*.out"
-	}
-
-	f, err := os.CreateTemp("", pattern)
-	if err != nil {
-		return err
-	}
-	tmpPath := f.Name()
-
-	// Ensure cleanup (Windows can't delete while process is running, so we remove after run)
-	defer func() {
-		_ = os.Remove(tmpPath)
-	}()
-
-	if _, err := f.Write(bin); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-
-	if target != "windows" {
-		if err := os.Chmod(tmpPath, 0o755); err != nil {
-			return err
-		}
-	}
-
-	cmd := exec.Command(tmpPath)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
 	return cmd.Run()
 }
 

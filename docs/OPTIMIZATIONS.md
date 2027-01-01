@@ -18,12 +18,15 @@ that every item is a separate standalone compiler pass.
    `Val` boxing.
 7. **Direct typed calls** — calls with a known `FuncInfo` signature compile to
    direct C function calls instead of indirect closure dispatch.
-8. **Static closure singletons** — non-capturing functions use static
-   `Clo` objects and avoid `rt_clo_new` allocation.
+8. **Fresh closure identity** — each closure evaluation allocates a small
+   `Clo` (no shared static singleton), preserving Lua closure identity and
+   table-key semantics; direct calls still bypass `rt_clo_new` entirely.
 9. **Environment allocation elision** — leaf functions/closures that only read
    ancestor captures reuse `parent_env` instead of allocating an env per call.
-10. **Captured-variable environment packing** — captured variables live in
-    typed env structs rather than boxed cell objects.
+10. **Captured-variable cell snapshots** — captured variables live in typed
+    heap cells; closure creation copies the current env struct by value so
+    loop-local captures are fresh per iteration while outer captures share
+    mutation.
 11. **Flat global slots** — globals are emitted as typed static C variables and
     registered once as GC roots.
 12. **String literal interning** — duplicate string literals share one static
@@ -93,8 +96,9 @@ that every item is a separate standalone compiler pass.
 46. **Fast integer formatting** — integer-to-string conversion (including the
     fixed `.000000` suffix) uses a specialized decimal loop instead of
     `snprintf`; floats use `%.6f`.
-47. **Static reference-count-free closures** — closures without captured values
-    skip heap allocation entirely.
+47. **Snapshot materialization** — each evaluated operand/argument/RHS/target
+    is copied into a C temporary in source order; gcc's SSA optimizer coalesces
+    the copies while preserving left-to-right side-effect semantics.
 
 ## Lu-specific loop optimization
 
@@ -163,7 +167,8 @@ that every item is a separate standalone compiler pass.
 77. **Segregated free lists** — freed objects up to 512 bytes are recycled via
     32 size classes.
 78. **Non-moving collector** — pointers never need updating on collection.
-79. **16-byte GC headers** — magic/size/state allow O(1) pointer validation.
+79. **16-byte GC headers** — magic/size/state validate candidate pointers
+    (chunk lookup is a linear scan over the chunk list).
 80. **Conservative stack/register scanning** — `setjmp` spills registers and the
     GC scans the C stack base.
 81. **Static root registration** — globals and string literal slots are
@@ -179,10 +184,11 @@ that every item is a separate standalone compiler pass.
 
 86. **Direct nil/boolean/strict tag checks** — `rt_truthy` special-cases nil and
     false before generic truth tests.
-87. **Direct integer division/modulo** — typed integer `//` and `%` emit inline
-    C loops with floor/modulo correction instead of runtime calls.
-88. **Direct shift masking** — generated shifts mask counts with `& 63` and use
-    unsigned bit patterns for logical right shift.
+87. **Direct integer division/modulo helpers** — typed integer `//` and `%`
+    call always-inlineable `rt_idiv_i`/`rt_mod_i` with floor/modulo correction
+    and `INT64_MIN / -1` special cases.
+88. **Lua shift semantics helpers** — `rt_shl`/`rt_shr` implement negative-count
+    direction reversal and zero for counts ≥ 64 using unsigned bit patterns.
 89. **Direct integer comparison** — both-int comparisons emit raw C operators.
 90. **Direct float comparison** — both-float comparisons emit raw C operators.
 91. **Fast `type()` names** — `rt_type` returns literals instead of formatting.
@@ -211,3 +217,40 @@ that every item is a separate standalone compiler pass.
      even when not on the user's PATH.
 102. **Explicit plugin override / disable** — `LU_PLUGIN=` forces a plugin,
      `LU_NO_PLUGIN=1` disables it, and explicit failures are reported.
+
+## Safety-hardened fast paths and new features (post-audit)
+
+103. **Overflow-safe numeric-for induction** — the internal counter is separate
+     from the user variable; constant steps use tighter overflow thresholds and
+     dynamic steps use guarded add/compare, rejecting zero steps at runtime.
+104. **128-bit affine-loop counters** — full-range int64 loop counts/indices in
+     the 64-way affine transform use `__int128`, eliminating signed-overflow UB.
+105. **Native dynamic math helpers** — `rt_floor_val`/`rt_ceil_val`/
+     `rt_round_val`/`rt_sign_val`/`rt_tointeger` return native integers directly
+     for dynamic `Any` inputs instead of boxing through `Val`.
+106. **Checked float-to-int casts** — `rt_floor_i`/`rt_ceil_i`/`rt_round_i`
+     raise clean runtime errors for NaN/inf/out-of-range results.
+107. **Handle cells with invalidation** — file and FFI library handles are
+     stored in GC cells cleared in place on close; closed handles compare as
+     `nil` and reject later use cleanly.
+108. **Hash deletion rebuild** — assigning `nil` to a hash key removes it and
+     rebuilds the open-addressing probe table (no ghost keys in `pairs`).
+109. **Compact-aware positional table mutations** — `table.remove(t, pos)` and
+     `table.insert(t, pos, v)` shift through compact-aware array accessors with
+     exact bounds checks; `table.clear` releases array/hash storage.
+110. **Bounded string builder for `string.format`** — formatting appends into a
+     64 MB-capped growable buffer with bounded width/precision and manual
+     `%s`/`%q` byte handling (no format-string injection).
+111. **Iterative heapsort for `table.sort`** — O(n log n) worst-case in-place
+     array sort (no recursion stack) with default numeric/string order or a Lu
+     comparator closure.
+112. **Fresh-cell loop variable assignment** — numeric-for, for-in and local
+     declarations in loop bodies allocate new captured cells each iteration,
+     while env snapshots share cells for variables declared outside the loop.
+113. **Immutable snapshot elision** — literal constants, interned string
+     slots and single-assignment temporaries skip redundant copy temporaries
+     while mutable variables/operands are still snapshotted for eval order.
+114. **Self-recursion environment reuse** — a direct recursive call to the
+     current function passes `parent_env` directly instead of reloading the
+     captured closure cell; calls to pure (env-free) functions skip closure
+     loads entirely. Cuts `fib(40)` from 143 ms to ~124 ms.

@@ -87,6 +87,10 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   output, and runs `TestLoop10MPerformance` on `tests/perf/loop10m.lu` (set
   `LU_MAX_LOOP10M_MS` to enforce a bound). Other perf microbenchmarks live in
   `tests/perf/`; `examples/` holds standalone demos.
+- `regression_test.go`, `lexer/lexer_test.go` and `ir/codec_test.go` add
+  compile-error, runtime-error, lexer/parser, bytecode-codec and
+  safety/RCE-hardening regressions covering the audit findings.
+- The project is public domain under the Unlicense (`LICENSE`).
 - Note: `go test` removes `lucc.exe` afterwards via `defer os.Remove`; rebuild
   it after testing if you want to use the CLI.
 
@@ -145,7 +149,9 @@ See `bench/README.md` for the complete command list.
 
 ```
 .
+├── LICENSE                      Unlicense (public domain)
 ├── main.go, main_test.go        CLI driver and Go tests
+├── regression_test.go           bug-report/security/safety regression tests
 ├── lexer/, parser/, ast/        front-end
 ├── ir/                          bytecode source container (LUBC)
 ├── codegen/                     resolver/type inference + typed C emitter

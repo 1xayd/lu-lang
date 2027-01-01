@@ -6,6 +6,12 @@ typed code to optimized C, which the host C compiler (gcc/cc/clang, `-O3
 -march=native -fwrapv`) turns into a small native executable. `lucc` also keeps
 a portable `.lubc` bytecode container (`build` / `runbytecode`).
 
+## License
+
+Lu is released into the **public domain** under the [Unlicense](LICENSE).
+You may use, modify, distribute, sell, embed, or relicense it for any purpose,
+commercial or non-commercial, with no attribution or other conditions.
+
 ## Documentation
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — full language reference (types,
   operators, control flow, functions/closures, tables, limitations).
@@ -18,12 +24,13 @@ a portable `.lubc` bytecode container (`build` / `runbytecode`).
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — numbered catalog of the
-  compiler, runtime, table, GC and GCC-plugin optimizations (100+ items).
+  compiler, runtime, table, GC and GCC-plugin optimizations (114 items).
 - [plugin/README.md](plugin/README.md) — Lu-specific GCC plugin
   (`lu_optimize` attribute + GIMPLE loop-hint pass), build/usage/status notes.
 
 ## Repository layout
 ```
+LICENSE                 Unlicense (public domain)
 lexer/ parser/ ast/     front-end (tokens, AST, parser)
 ir/                     portable LUBC bytecode container
 codegen/                resolver/type inference + typed C emitter + runtime
@@ -33,6 +40,7 @@ bench/                  benchmarks grouped by language (lu/, c/, zig/, go/)
 docs/                   language, stdlib, runtime, build and GitHub guides
 legacy/assembler/       old unused x86-64 assembler / ELF64 / PE64 code
 main.go, main_test.go   lucc CLI driver and tests
+regression_test.go      bug-report, security/safety and CLI regression tests
 ```
 
 ## Language
@@ -72,6 +80,7 @@ do local scoped = 1 end
 break
 continue
 local y = 5; y += 2; y *= 3                -- compound assignment
+local s = "a"; s ..= "b"                   -- compound concatenation
 ```
 
 ### Functions and closures
@@ -91,11 +100,13 @@ method sugar (`self` is inserted as the first parameter).
 - `print(...)` (tab-separated arguments, newline), `type`, `tostring`,
   `tonumber`, `assert`, `error`.
 - `math`: `abs floor ceil sqrt sin cos tan asin acos atan exp log min max pow
-  fmod sign round deg rad`, constants `math.pi`, `math.huge`,
-  `math.maxinteger`, `math.mininteger`.
-- `string`: `len sub upper lower rep reverse byte char find` (callable as
-  `string.f(s, ...)` or method `s:f(...)`).
-- `table`: `insert remove concat clear` (also as methods).
+  fmod sign round deg rad tointeger type ult`, constants `math.pi`,
+  `math.huge`, `math.maxinteger`, `math.mininteger`.
+- `string`: `len sub upper lower rep reverse byte char find format` (callable
+  as `string.f(s, ...)` or method `s:f(...)`; `string.char` accepts multiple
+  byte arguments and `string.format` supports bounded C-style formatting).
+- `table`: `insert remove concat clear sort` (also as methods; `sort` is an
+  in-place heapsort with optional comparator closure).
 - `io`: `open(path, mode)` (returns a file handle), `read(f, fmt)` (`"l"` line,
   `"a"` all, or a byte count), `write(f, ...)`, `flush(f)`, `close(f)`, plus
   convenience `readfile(path)` / `writefile(path, data)`.
@@ -134,10 +145,10 @@ host-only (the target platform must match the host).
   stack-machine or interpreter overhead.
 - There is no embedded 1 MB static pool: strings/tables/closures use a fast
   conservative mark-sweep GC (bump-pointer allocation, segregated size-class
-  free lists, non-moving, O(1) pointer validation, `setjmp` register + stack
-  scanning, static root registration). Generated executables are typically
-  ~20 KB stripped (versus ~860 KB for an equivalent Zig ReleaseFast
-  executable).
+  free lists, non-moving, header magic/state/alignment validation with linear
+  chunk lookup, `setjmp` register + stack scanning, static root registration).
+  Generated executables are typically ~20 KB stripped (versus ~860 KB for an
+  equivalent Zig ReleaseFast executable).
 - Lu-specific optimizer pass: numeric `for` loops whose single assignment is
   a masked affine recurrence `acc = (A*acc + B*i + C) & (2^k-1)` are unrolled
   by 64 iterations into a precomputed closed-form chunk transform. This cuts
@@ -153,23 +164,26 @@ go test ./...
 ```
 Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 10M-loop performance smoke test on `tests/perf/loop10m.lu`
-(`LU_MAX_LOOP10M_MS` can enforce a bound). See `tests/README.md` and
-`examples/README.md`.
+(`LU_MAX_LOOP10M_MS` can enforce a bound). `regression_test.go`,
+`lexer/lexer_test.go` and `ir/codec_test.go` cover the audit bug report,
+malformed-input/codec safety, RCE-hardening and CLI regressions. See
+`tests/README.md` and `examples/README.md`.
 
 ## Benchmarks
-`bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best of 5 runs
-on Windows x64 (Lu: MSYS2 UCRT64 gcc 16.2 + `lu_opt` plugin default; C:
-gcc 16.2 `-O2 -fwrapv -s`; Zig 0.17.1 `-O ReleaseFast`; Go 1.25.4):
+`bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on
+Windows x64 (Lu: MSYS2 UCRT64 gcc 16.2 + `lu_opt` plugin default, re-measured
+after the audit/perf pass; C: gcc 16.2 `-O2 -fwrapv -s`; Zig 0.17.1
+`-O ReleaseFast`; Go 1.25.4):
 
 | Benchmark | Lu + plugin | C (gcc -O2) | Zig (ReleaseFast) | Go 1.25 |
 |---|---:|---:|---:|---:|
-| `fib(40)` recursive | 143.4 ms | **135.6 ms** | 230.7 ms | 405.9 ms |
-| `while` sum loop (1e9 iters) | **5.8 ms** | 6.4 ms | 6.2 ms | 452.7 ms |
-| masked LCG loop (2e8 iters) | **8.9 ms** | 137.6 ms | 15.0 ms | 184.8 ms |
-| Mandelbrot 1000x1000, 100 iters | **65.9 ms** | 76.8 ms | 73.6 ms | 82.3 ms |
-| Sieve 10M (sparse integer table) | 74.5 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
-| Sieve 10M (array-preallocated table) | 104.2 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
-| Lu numeric `for` sum (1e9 iters) | 6.0 ms | — | — | — |
+| `fib(40)` recursive | **124.0 ms** | 135.6 ms | 230.7 ms | 405.9 ms |
+| `while` sum loop (1e9 iters) | **5.9 ms** | 6.4 ms | 6.2 ms | 452.7 ms |
+| masked LCG loop (2e8 iters) | **9.1 ms** | 137.6 ms | 15.0 ms | 184.8 ms |
+| Mandelbrot 1000x1000, 100 iters | **66.4 ms** | 76.8 ms | 73.6 ms | 82.3 ms |
+| Sieve 10M (sparse integer table) | 74.4 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
+| Sieve 10M (array-preallocated table) | 101.5 ms | **25.7 ms** | 30.1 ms | 38.0 ms (slice) |
+| Lu numeric `for` sum (1e9 iters) | 6.1 ms | — | — | — |
 | Go sieve using `map` | — | — | — | 4004.5 ms |
 
 Notes:
@@ -177,12 +191,17 @@ Notes:
   the loop. It mostly measures process startup on the optimized side.
 - The masked LCG is optimized by the Lu-specific affine loop transform
   (64-way closed-form chunking), much faster than generic C/Zig/Go.
-- Sieve tables now use **compact bool/nil array storage** (1 byte per boolean
+- Sieve tables use **compact bool/nil array storage** (1 byte per boolean
   slot instead of a 16-byte `Val`), transparent widening for non-boolean
   values, boolean-literal store fast paths and direct truthiness reads.
-  This cut the sparse 10M sieve from 297 ms to **74.5 ms** (and from 1286 ms
-  before table fast paths) — ~4× faster than the previous Lu result and ~54×
-  faster than Go's `map`, though still ~3× slower than a raw byte array in C.
+  This cut the sparse 10M sieve from 297 ms to **74.4 ms** (and from 1286 ms
+  before table fast paths) — ~54× faster than Go's `map`, though still ~3×
+  slower than a raw byte array in C.
+- The audit/perf pass additionally optimized self-recursive direct calls
+  (reuse `parent_env` instead of reloading the captured closure), elides
+  snapshots of immutable literals/temps, and keeps the 64-way affine loop
+  transform overflow-safe with `__int128` counters. `fib(40)` dropped from
+  143.4 ms to **124.0 ms** and is now faster than the C baseline.
 - Benchmark sources are grouped by language: `bench/lu/*.lu`, `bench/c/*.c`,
   `bench/zig/*.zig`, and `bench/go/*.go`. See `bench/README.md` for rebuild
   commands.

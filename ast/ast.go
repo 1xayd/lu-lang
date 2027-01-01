@@ -147,6 +147,15 @@ type NilLit struct{ Line int }
 
 func (*NilLit) exprNode() {}
 
+// ParenExpr preserves parentheses so they are rejected as assignment targets
+// while remaining transparent for evaluation and typing.
+type ParenExpr struct {
+	Line int
+	X    Expr
+}
+
+func (*ParenExpr) exprNode() {}
+
 type Var struct {
 	Line int
 	Name string
@@ -177,9 +186,9 @@ func (*CallExpr) exprNode() {}
 // MethodCallExpr is obj:name(args). It desugars to obj.name(obj, args) at
 // runtime but keeps the receiver evaluation single.
 type MethodCallExpr struct {
-	X      Expr
-	Name   string
-	Args   []Expr
+	X    Expr
+	Name string
+	Args []Expr
 }
 
 func (*MethodCallExpr) exprNode() {}
