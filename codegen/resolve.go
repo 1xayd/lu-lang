@@ -2513,7 +2513,7 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		if err := str(0); err != nil {
 			return err
 		}
-		if n > 1 {
+		if n > 1 && ts[1].K != KNil {
 			return str(1)
 		}
 		return nil
@@ -2703,11 +2703,8 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		}
 		return num(0)
 	case "thread.channel":
-		if err := arity(0, 1); err != nil {
-			return err
-		}
-		if n == 1 {
-			return num(0)
+		if n != 0 {
+			return fmt.Errorf("type error: thread.channel does not take arguments (channels are unbounded)")
 		}
 		return nil
 	case "thread.send":

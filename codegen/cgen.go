@@ -141,6 +141,7 @@ typedef struct RtMutex {
 #else
     pthread_mutex_t mu;
 #endif
+    int64_t owner;
 } RtMutex;
 typedef struct ThreadObj {
     int started, joined, detached, done;
@@ -162,8 +163,8 @@ typedef struct ChannelObj {
 #else
     pthread_cond_t cv;
 #endif
-    Tbl* q;
-    int64_t head;
+    Val* items;
+    int64_t cap, head, count;
     bool closed;
 } ChannelObj;
 
@@ -190,6 +191,7 @@ static int gc_enabled = 1;
 static int gc_paused = 0;
 static size_t gc_ncollections = 0;
 static int gc_threads_started = 0;
+static int gc_lock_always = 0;
 static volatile int gc_active_threads = 0;
 #ifdef _WIN32
 static CRITICAL_SECTION gc_mu;
@@ -220,7 +222,7 @@ static void* gc_alloc_raw(size_t data_size) {
         fprintf(stderr, "runtime error: allocation too large\n");
         exit(1);
     }
-    if (gc_threads_started) gc_lock();
+    if (gc_threads_started || gc_lock_always) gc_lock();
     size_t sz = (data_size + 15) & ~(size_t)15;
     if (!sz) sz = 16;
     GCHdr* h = NULL;
@@ -253,7 +255,7 @@ static void* gc_alloc_raw(size_t data_size) {
     void* p = (void*)(h + 1);
     memset(p, 0, sz);
     gc_alloc_since += sz; gc_live_bytes += sz;
-    if (gc_threads_started) gc_unlock();
+    if (gc_threads_started || gc_lock_always) gc_unlock();
     return p;
 }
 static void gc_collect(void);
@@ -339,17 +341,22 @@ static void gc_collect(void) {
     if (gc_threshold < (4u << 20)) gc_threshold = 4u << 20;
     gc_collecting = 0;
 }
-static void rt_gc_disable(void) { gc_enabled = 0; }
+static void rt_gc_disable(void) { gc_enabled = 0; gc_lock_always = 1; }
 static void rt_gc_enable(void) { gc_enabled = 1; }
 static int rt_gc_is_enabled(void) { return gc_enabled; }
 
 /* ---------------- debugger / line reporting ---------------- */
 typedef struct DbgFrame { const char* fn; const char* file; int line; struct DbgFrame* prev; } DbgFrame;
-static DbgFrame* rt_dbg_top = NULL;
-static int rt_dbg_active = 0;
+#if defined(_MSC_VER)
+#define RT_THREAD_LOCAL __declspec(thread)
+#else
+#define RT_THREAD_LOCAL _Thread_local
+#endif
+static RT_THREAD_LOCAL DbgFrame* rt_dbg_top = NULL;
+static volatile int rt_dbg_active = 0;
 static int rt_dbg_trace_on = 0;
 static int rt_dbg_interactive = 0;
-static int rt_dbg_step = 0;
+static RT_THREAD_LOCAL int rt_dbg_step = 0;
 typedef struct { const char* file; int line; } DbgBreak;
 static DbgBreak rt_dbg_breaks[128];
 static int rt_dbg_nbreaks = 0;
@@ -361,7 +368,9 @@ static void rt_dbg_refresh_active(void) { rt_dbg_active = rt_dbg_trace_on || rt_
 static void rt_dbg_set_trace(int on) { rt_dbg_trace_on = on; rt_dbg_refresh_active(); }
 static void rt_dbg_set_interactive(int on) { rt_dbg_interactive = on; rt_dbg_refresh_active(); }
 static void rt_dbg_add_breakpoint(const char* file, int line) {
+    gc_lock();
     if (rt_dbg_nbreaks < 128) { rt_dbg_breaks[rt_dbg_nbreaks].file = file; rt_dbg_breaks[rt_dbg_nbreaks].line = line; rt_dbg_nbreaks++; }
+    gc_unlock();
     rt_dbg_refresh_active();
 }
 static void rt_dbg_print_stack(void) {
@@ -373,10 +382,14 @@ static void rt_dbg_print_stack(void) {
 }
 static const char* rt_dbg_current_file(void) { return (rt_dbg_top && rt_dbg_top->file) ? rt_dbg_top->file : "main.lu"; }
 static int rt_dbg_is_break(const char* file, int line) {
+    if (rt_dbg_nbreaks <= 0) return 0;
+    gc_lock();
+    int hit = 0;
     for (int i = 0; i < rt_dbg_nbreaks; i++) {
-        if (rt_dbg_breaks[i].line == line && rt_dbg_breaks[i].file && strcmp(rt_dbg_breaks[i].file, file) == 0) return 1;
+        if (rt_dbg_breaks[i].line == line && rt_dbg_breaks[i].file && strcmp(rt_dbg_breaks[i].file, file) == 0) { hit = 1; break; }
     }
-    return 0;
+    gc_unlock();
+    return hit;
 }
 static void rt_dbg_pause(const char* file, int line) {
     if (!rt_dbg_interactive) {
@@ -673,6 +686,7 @@ static int rt_key_eq(Val a, Val b) {
     case T_TABLE: return a.u.t == b.u.t;
     case T_FUNC: return a.u.fn == b.u.fn;
     case T_PTR: case T_FILE: case T_LIB: return a.u.p == b.u.p;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: return a.u.p == b.u.p;
     }
     return 0;
 }
@@ -685,6 +699,7 @@ static uint64_t rt_key_hash(Val k) {
     case T_TABLE: return ((uint64_t)(uintptr_t)k.u.t) >> 3;
     case T_FUNC: return ((uint64_t)(uintptr_t)k.u.fn) >> 3;
     case T_PTR: case T_FILE: case T_LIB: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
     default: return 1;
     }
 }
@@ -887,8 +902,32 @@ static void rt_tbl_set(Tbl* t, Val k, Val v) {
     t->hash[idx].key = k; t->hash[idx].val = v;
     t->hcount++;
 }
+static Val rt_tbl_get_i_slow(Tbl* t, int64_t k) {
+    for (Tbl* cur = t; cur; cur = cur->proto) {
+        if (k >= 1 && k <= cur->arrlen) {
+            Val v = rt_tbl_arr_get(cur, k - 1);
+            if (v.tag != T_NIL) return v;
+            continue;
+        }
+        if (cur->hcap) {
+            uint64_t h = (uint64_t)k * 11400714819323198485ull;
+            int64_t mask = cur->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
+            for (int64_t c = 0; c < cur->hcap; c++) {
+                Entry* e = &cur->hash[idx];
+                if (e->key.tag == T_NIL) break;
+                if (e->key.tag == T_INT && e->key.u.i == k) return e->val;
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+    return rt_nil();
+}
 static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k) {
-    if (k >= 1 && k <= t->arrlen) return rt_tbl_arr_get(t, k - 1);
+    if (k >= 1 && k <= t->arrlen) {
+        Val v = rt_tbl_arr_get(t, k - 1);
+        if (v.tag != T_NIL || !t->proto) return v;
+        return rt_tbl_get_i_slow(t->proto, k);
+    }
     if (t->hcap) {
         uint64_t h = (uint64_t)k * 11400714819323198485ull;
         int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
@@ -899,13 +938,20 @@ static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k)
             idx = (idx + 1) & mask;
         }
     }
-    if (t->proto) return rt_tbl_get_i(t->proto, k);
+    if (t->proto) return rt_tbl_get_i_slow(t->proto, k);
     return rt_nil();
 }
 static inline __attribute__((always_inline)) bool rt_tbl_truthy_i(Tbl* t, int64_t k) {
     if (k >= 1 && k <= t->arrlen) {
-        if (t->arrkind == LU_ARR_BOOL) return t->barr[k - 1] == 2;
-        return rt_truthy(t->arr[k - 1]);
+        if (t->arrkind == LU_ARR_BOOL) {
+            uint8_t b = t->barr[k - 1];
+            if (b == 2) return true;
+            if (b == 1) return false;
+            return t->proto ? rt_truthy(rt_tbl_get_i_slow(t->proto, k)) : false;
+        }
+        Val v = t->arr[k - 1];
+        if (v.tag != T_NIL) return rt_truthy(v);
+        return t->proto ? rt_truthy(rt_tbl_get_i_slow(t->proto, k)) : false;
     }
     return rt_truthy(rt_tbl_get_i(t, k));
 }
@@ -943,7 +989,11 @@ static void rt_tbl_setproto(Tbl* t, Tbl* p) {
     }
     t->proto = p;
 }
-static void rt_tbl_insert(Tbl* t, Val v) { rt_tbl_set(t, rt_box_int(t->arrlen + 1), v); }
+static void rt_tbl_insert(Tbl* t, Val v) {
+    int64_t n = t->arrlen;
+    rt_tbl_set_i(t, n + 1, rt_box_bool(false));
+    rt_tbl_arr_set(t, n, v);
+}
 static void rt_tbl_insert_at(Tbl* t, Val v, int64_t pos) {
     int64_t n = t->arrlen;
     if (pos < 1 || pos > n + 1) rt_die_msg("position out of bounds");
@@ -996,7 +1046,7 @@ static Val rt_index_get(Val x, Val k) {
     if (x.tag == T_STR) { return rt_box_str(rt_str_char(x.u.s, rt_unbox_i(k))); }
     if (x.tag == T_BUFFER) {
         Buf* b = (Buf*)x.u.p;
-        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "buffer index must be an integer") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
+        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "number has no integer representation") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
         if (i < 0 || i >= b->len) rt_die_msg("buffer access out of bounds");
         return rt_box_int((int64_t)b->data[i]);
     }
@@ -1006,8 +1056,8 @@ static void rt_index_set(Val x, Val k, Val v) {
     if (x.tag == T_TABLE) { rt_tbl_set(x.u.t, k, v); return; }
     if (x.tag == T_BUFFER) {
         Buf* b = (Buf*)x.u.p;
-        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "buffer index must be an integer") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
-        int64_t n = (v.tag == T_INT) ? v.u.i : (v.tag == T_FLOAT ? rt_double_to_int_checked(v.u.f, "buffer value must be an integer") : (rt_die_msg("buffer value must be a number"), (int64_t)0));
+        int64_t i = (k.tag == T_INT) ? k.u.i : (k.tag == T_FLOAT ? rt_double_to_int_checked(k.u.f, "number has no integer representation") : (rt_die_msg("buffer index must be a number"), (int64_t)0));
+        int64_t n = (v.tag == T_INT) ? v.u.i : (v.tag == T_FLOAT ? rt_double_to_int_checked(v.u.f, "number has no integer representation") : (rt_die_msg("buffer value must be a number"), (int64_t)0));
         if (i < 0 || i >= b->len) rt_die_msg("buffer access out of bounds");
         b->data[i] = (unsigned char)(n & 0xff);
         return;
@@ -1017,7 +1067,7 @@ static void rt_index_set(Val x, Val k, Val v) {
 /* ---------------- byte buffers ---------------- */
 static int64_t rt_buf_i64(Val v, const char* what) {
     if (v.tag == T_INT) return v.u.i;
-    if (v.tag == T_FLOAT) return rt_double_to_int_checked(v.u.f, what);
+    if (v.tag == T_FLOAT) return rt_double_to_int_checked(v.u.f, "number has no integer representation");
     rt_die_msg(what);
     return 0;
 }
@@ -1251,9 +1301,12 @@ static Ret rt_ret_from_tbl(Tbl* t) {
 static Ret rt_tbl_unpack_ret(Tbl* t, int64_t i, int64_t j) {
     if (!t) rt_die_msg("table.unpack expects a table");
     Ret r; r.n = 0;
-    if (i > j) return r;
-    for (int64_t k = i; k <= j; k++) {
-        if (r.n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+    if (j < i) return r;
+    uint64_t span = (uint64_t)j - (uint64_t)i;
+    if (span >= (uint64_t)RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+    int64_t n = (int64_t)span + 1;
+    for (int64_t d = 0; d < n; d++) {
+        int64_t k = (int64_t)((uint64_t)i + (uint64_t)d);
         r.v[r.n++] = rt_tbl_get_i(t, k);
     }
     return r;
@@ -1293,7 +1346,7 @@ static Ret rt_select_ret(Val idx, int argc, Val* argv) {
     else rt_die_msg("select index must be a number");
     Ret r; r.n = 0;
     if (n < 0) n = (int64_t)argc + n + 1;
-    if (n < 1) n = 1;
+    if (n < 1) rt_die_msg("select index out of range");
     for (int64_t i = n - 1; i < argc; i++) {
         if (r.n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
         r.v[r.n++] = argv[i];
@@ -1326,14 +1379,20 @@ static bool rt_str_has_char(const Str* chars, unsigned char c) {
 }
 static Str* rt_str_trim(Str* s, Str* chars) {
     int64_t a = 0, b = s->len;
-    if (chars->len == 0) {
+    if (!chars) {
         while (a < b && rt_is_space(s->data[a])) a++;
         while (b > a && rt_is_space(s->data[b - 1])) b--;
-    } else {
+    } else if (chars->len > 0) {
         while (a < b && rt_str_has_char(chars, s->data[a])) a++;
         while (b > a && rt_str_has_char(chars, s->data[b - 1])) b--;
     }
     return rt_str_lit((const char*)s->data + a, b - a);
+}
+static Str* rt_str_trim_opt(Str* s, Val chars) {
+    if (chars.tag == T_NIL) return rt_str_trim(s, NULL);
+    if (chars.tag == T_STR) return rt_str_trim(s, chars.u.s ? chars.u.s : rt_str_lit("", 0));
+    rt_die_msg("string.trim chars must be a string");
+    return NULL;
 }
 static bool rt_str_starts(Str* s, Str* p) {
     return p->len <= s->len && (p->len == 0 || memcmp(s->data, p->data, (size_t)p->len) == 0);
@@ -1412,11 +1471,27 @@ static Tbl* rt_tbl_clone(Tbl* t) {
     if (!t) rt_die_msg("table.clone expects a table");
     Tbl* n = rt_tbl_new();
     n->proto = t->proto;
-    for (int64_t i = 0; i < t->arrlen; i++) rt_tbl_set_i(n, i + 1, rt_tbl_arr_get(t, i));
+    if (t->arrkind != 0 && t->arrlen > 0) {
+        n->arrkind = t->arrkind;
+        n->arrlen = t->arrlen;
+        n->arrcap = t->arrlen;
+        if (t->arrkind == LU_ARR_BOOL) {
+            n->barr = (uint8_t*)gc_calloc((size_t)n->arrcap, 1);
+            memcpy(n->barr, t->barr, (size_t)t->arrlen);
+        } else {
+            n->arr = (Val*)gc_calloc((size_t)n->arrcap, sizeof(Val));
+            memcpy(n->arr, t->arr, (size_t)t->arrlen * sizeof(Val));
+        }
+    }
     if (t->hcap) {
+        n->hash = (Entry*)gc_calloc((size_t)t->hcap, sizeof(Entry));
+        n->hcap = t->hcap;
         for (int64_t i = 0; i < t->hcap; i++) {
-            Entry* e = &t->hash[i];
-            if (e->key.tag != T_NIL && e->key.tag != T_DEAD && e->val.tag != T_NIL) rt_tbl_set(n, e->key, e->val);
+            Entry e = t->hash[i];
+            if (e.key.tag == T_NIL) continue;
+            n->hash[i] = e;
+            if (e.key.tag == T_DEAD) n->hdel++;
+            else n->hcount++;
         }
     }
     return n;
@@ -1576,8 +1651,13 @@ static Val rt_io_size(Val path) {
     Str* p = rt_tostr(path);
     FILE* f = fopen((const char*)p->data, "rb");
     if (!f) return rt_nil();
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return rt_nil(); }
-    long n = ftell(f);
+#ifdef _WIN32
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return rt_nil(); }
+    long long n = _ftelli64(f);
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { fclose(f); return rt_nil(); }
+    off_t n = ftello(f);
+#endif
     fclose(f);
     if (n < 0) return rt_nil();
     return rt_box_int((int64_t)n);
@@ -1757,7 +1837,10 @@ static Val rt_os_execute(Val cmd) {
 }
 static Val rt_os_remove(Val path) { Str* s = rt_unbox_s(path); return rt_box_bool(remove((const char*)s->data) == 0); }
 static Val rt_os_rename(Val a, Val b) { Str* x = rt_unbox_s(a); Str* y = rt_unbox_s(b); return rt_box_bool(rename((const char*)x->data, (const char*)y->data) == 0); }
-static Val rt_os_sleep(Val sec) { double d = rt_num_d(sec); if (d < 0) d = 0; 
+static Val rt_os_sleep(Val sec) { double d = rt_num_d(sec);
+    if (!isfinite(d)) rt_die_msg("os.sleep duration must be finite");
+    if (d < 0) d = 0;
+    if (d > 2147483.0) d = 2147483.0;
 #ifdef _WIN32
     Sleep((DWORD)(d * 1000.0));
 #else
@@ -1961,21 +2044,34 @@ static Val rt_dll_require_host(const char* name, int64_t n) {
     return initfn();
 }
 /* ---------------- threads / synchronization ---------------- */
+static int64_t rt_current_tid(void) {
+#ifdef _WIN32
+    return (int64_t)GetCurrentThreadId();
+#else
+    return (int64_t)(uintptr_t)pthread_self();
+#endif
+}
 static void rt_mu_init(RtMutex* m) {
 #ifdef _WIN32
     InitializeCriticalSection(&m->cs);
 #else
     pthread_mutex_init(&m->mu, NULL);
 #endif
+    m->owner = 0;
 }
 static void rt_mu_lock(RtMutex* m) {
+    int64_t tid = rt_current_tid();
+    if (__atomic_load_n(&m->owner, __ATOMIC_ACQUIRE) == tid)
+        rt_die_msg("thread.lock: mutex is not reentrant (already locked by this thread)");
 #ifdef _WIN32
     EnterCriticalSection(&m->cs);
 #else
     pthread_mutex_lock(&m->mu);
 #endif
+    __atomic_store_n(&m->owner, tid, __ATOMIC_RELEASE);
 }
 static void rt_mu_unlock(RtMutex* m) {
+    __atomic_store_n(&m->owner, 0, __ATOMIC_RELEASE);
 #ifdef _WIN32
     LeaveCriticalSection(&m->cs);
 #else
@@ -2091,6 +2187,7 @@ static Val rt_thread_yield(void) {
 }
 static Val rt_thread_sleep_ms(Val ms) {
     double d = rt_num_d(ms);
+    if (!isfinite(d)) rt_die_msg("thread.sleep duration must be finite");
     if (d < 0) d = 0;
     if (d > 2147483647.0) d = 2147483647.0;
 #ifdef _WIN32
@@ -2101,11 +2198,7 @@ static Val rt_thread_sleep_ms(Val ms) {
     return rt_nil();
 }
 static Val rt_thread_id(void) {
-#ifdef _WIN32
-    return rt_box_int((int64_t)GetCurrentThreadId());
-#else
-    return rt_box_int((int64_t)(uintptr_t)pthread_self());
-#endif
+    return rt_box_int(rt_current_tid());
 }
 static Val rt_thread_count(void) {
     gc_lock();
@@ -2121,6 +2214,7 @@ static Val rt_thread_mutex_new(void) {
 static Val rt_thread_lock(Val mv) { rt_mu_lock(rt_unbox_mutex(mv)); return rt_nil(); }
 static Val rt_thread_unlock(Val mv) { rt_mu_unlock(rt_unbox_mutex(mv)); return rt_nil(); }
 static Val rt_channel_new(Val capv) {
+    if (capv.tag != T_NIL) rt_die_msg("thread.channel does not take arguments (channels are unbounded)");
     ChannelObj* ch = (ChannelObj*)gc_calloc(1, sizeof(ChannelObj));
     rt_mu_init(&ch->mu);
 #ifdef _WIN32
@@ -2128,17 +2222,29 @@ static Val rt_channel_new(Val capv) {
 #else
     pthread_cond_init(&ch->cv, NULL);
 #endif
-    ch->q = rt_tbl_new();
+    ch->items = NULL;
+    ch->cap = 0;
     ch->head = 0;
+    ch->count = 0;
     ch->closed = false;
-    (void)capv;
     return rt_box_channel(ch);
+}
+static void rt_channel_grow(ChannelObj* ch) {
+    int64_t nc = ch->cap ? ch->cap * 2 : 8;
+    Val* ni = (Val*)gc_calloc((size_t)nc, sizeof(Val));
+    for (int64_t i = 0; i < ch->count; i++) ni[i] = ch->items[(ch->head + i) % ch->cap];
+    ch->items = ni;
+    ch->cap = nc;
+    ch->head = 0;
 }
 static Val rt_channel_send(Val cv, Val v) {
     ChannelObj* ch = rt_unbox_channel(cv);
     rt_mu_lock(&ch->mu);
     if (ch->closed) { rt_mu_unlock(&ch->mu); rt_die_msg("channel is closed"); }
-    rt_tbl_set_i(ch->q, ch->q->arrlen + 1, v);
+    if (ch->count == ch->cap) rt_channel_grow(ch);
+    int64_t tail = (ch->head + ch->count) % ch->cap;
+    ch->items[tail] = v;
+    ch->count++;
     rt_cv_wake_all(ch);
     rt_mu_unlock(&ch->mu);
     return rt_nil();
@@ -2146,19 +2252,25 @@ static Val rt_channel_send(Val cv, Val v) {
 static Val rt_channel_recv(Val cv) {
     ChannelObj* ch = rt_unbox_channel(cv);
     rt_mu_lock(&ch->mu);
-    while (ch->head >= ch->q->arrlen && !ch->closed) rt_cv_wait(ch);
-    if (ch->head >= ch->q->arrlen) { rt_mu_unlock(&ch->mu); return rt_nil(); }
-    ch->head++;
-    Val v = rt_tbl_get_i(ch->q, ch->head);
+    while (ch->count == 0 && !ch->closed) rt_cv_wait(ch);
+    if (ch->count == 0) { rt_mu_unlock(&ch->mu); return rt_nil(); }
+    Val v = ch->items[ch->head];
+    ch->items[ch->head] = rt_nil();
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    if (ch->count == 0) ch->head = 0;
     rt_mu_unlock(&ch->mu);
     return v;
 }
 static Val rt_channel_try_recv(Val cv) {
     ChannelObj* ch = rt_unbox_channel(cv);
     rt_mu_lock(&ch->mu);
-    if (ch->head >= ch->q->arrlen) { rt_mu_unlock(&ch->mu); return rt_nil(); }
-    ch->head++;
-    Val v = rt_tbl_get_i(ch->q, ch->head);
+    if (ch->count == 0) { rt_mu_unlock(&ch->mu); return rt_nil(); }
+    Val v = ch->items[ch->head];
+    ch->items[ch->head] = rt_nil();
+    ch->head = (ch->head + 1) % ch->cap;
+    ch->count--;
+    if (ch->count == 0) ch->head = 0;
     rt_mu_unlock(&ch->mu);
     return v;
 }
@@ -2683,8 +2795,8 @@ static Ret rt_dyn_string_method(Val recv, const char* name, int argc, Val* argv)
     }
     if (!strcmp(name, "trim")) {
         if (n > 1) rt_die_msg("string.trim expects 1..2 arguments");
-        Str* chars = n == 1 ? rt_unbox_s(argv[1]) : rt_str_lit("", 0);
-        return rt_ret1(rt_box_str(rt_str_trim(s, chars)));
+        if (n == 0) return rt_ret1(rt_box_str(rt_str_trim(s, NULL)));
+        return rt_ret1(rt_box_str(rt_str_trim_opt(s, argv[1])));
     }
     if (!strcmp(name, "starts_with")) {
         if (n != 1) rt_die_msg("string.starts_with expects 2 arguments");
@@ -2751,7 +2863,10 @@ static Str* rt_debug_traceback_str(void) {
     rt_sb_append(&out, &len, &cap, "stack traceback:", 16);
     for (DbgFrame* f = rt_dbg_top; f; f = f->prev) {
         int n = snprintf(tmp, sizeof(tmp), "\n  at %s (%s:%d)", f->fn ? f->fn : "?", f->file ? f->file : "?", f->line);
-        if (n > 0) rt_sb_append(&out, &len, &cap, tmp, (size_t)n);
+        if (n > 0) {
+            size_t keep = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+            rt_sb_append(&out, &len, &cap, tmp, keep);
+        }
     }
     if (!out) { out = (char*)malloc(1); if (!out) rt_die_msg("out of memory"); out[0] = 0; }
     Str* r = rt_str_lit(out, (int64_t)len);
@@ -2791,10 +2906,11 @@ static Val rt_ffi_call_generic(Val fn, Val sigv, int argc, Val* argv) {
     char ret = (char)sig->data[0];
     int n = (int)sig->len - 1;
     if (argc != n) rt_die_msg("ffi.call argument count does not match signature");
-    int mask = 0;
+    if (n > 8) rt_die_msg("ffi.call supports at most 4 mixed arguments (8 integer or 6 double)");
+    unsigned mask = 0;
     for (int i = 0; i < n; i++) {
         char c = (char)sig->data[i + 1];
-        if (c == 'd') mask |= 1 << i;
+        if (c == 'd') mask |= 1u << i;
         else if (c != 'i' && c != 'p' && c != 's' && c != 'u') rt_die_msg("ffi.call signature types are i, p, s, u (integer) and d (double)");
     }
     if (ret != 'i' && ret != 'p' && ret != 's' && ret != 'd' && ret != 'v' && ret != 'u') rt_die_msg("ffi.call return type must be i, p, s, d, u or v");
@@ -2810,7 +2926,7 @@ static Val rt_ffi_call_generic(Val fn, Val sigv, int argc, Val* argv) {
             if (ret == 's') return rt_ffi_cstr_val((const char*)(intptr_t)r);
             return rt_box_int(r);
         }
-        if (mask == ((1 << n) - 1) && n <= 6) {
+        if (n <= 6 && mask == ((1u << n) - 1u)) {
             if (ret != 'd' && ret != 'v') rt_die_msg("ffi.call: integer/pointer return with more than 4 all-double arguments is not supported");
             double a[6] = {0};
             for (int i = 0; i < n; i++) a[i] = rt_num_d(argv[i]);
@@ -6168,16 +6284,24 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		s0 := g.coerce(sv, st, Type{K: KString})
-		chars := g.strLit("")
+		res := g.newTemp("Str*")
 		if len(allArgs) > 1 {
 			cv, ct, err := eval(1)
 			if err != nil {
 				return "", Type{}, err
 			}
-			chars = g.coerce(cv, ct, Type{K: KString})
+			if ct.K == KNil {
+				g.line("%s = rt_str_trim(%s, NULL);", res, s0)
+			} else if ct.K == KString {
+				chars := g.coerce(cv, ct, Type{K: KString})
+				g.line("%s = rt_str_trim(%s, %s);", res, s0, chars)
+			} else {
+				chars := g.coerce(cv, ct, Type{K: KAny})
+				g.line("%s = rt_str_trim_opt(%s, %s);", res, s0, chars)
+			}
+		} else {
+			g.line("%s = rt_str_trim(%s, NULL);", res, s0)
 		}
-		res := g.newTemp("Str*")
-		g.line("%s = rt_str_trim(%s, %s);", res, s0, chars)
 		return res, Type{K: KString}, nil
 	case "string.starts_with", "string.ends_with", "string.contains":
 		av, at, err := eval(0)
@@ -7947,7 +8071,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 			g.assignLoopVar(syms[0], idx, Type{K: KInt})
 		}
 		val := g.newTemp("Val")
-		g.line("%s = rt_tbl_get_i(%s, %s);", val, tbl, idx)
+		g.line("%s = rt_tbl_arr_get(%s, %s - 1);", val, tbl, idx)
 		if len(syms) > 1 {
 			g.assignLoopVar(syms[1], val, Type{K: KAny})
 		}
@@ -7982,7 +8106,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	key := g.newTemp("Val")
 	g.line("%s = rt_box_int(%s + 1);", key, idx)
 	val := g.newTemp("Val")
-	g.line("%s = rt_tbl_get_i(%s, %s + 1);", val, tbl, idx)
+	g.line("%s = rt_tbl_arr_get(%s, %s);", val, tbl, idx)
 	// pairs() skips nil holes created by sparse integer-key arrays
 	g.line("if (%s.tag == T_NIL) goto L%d;", val, stepL)
 	if len(syms) > 0 {
