@@ -115,11 +115,11 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 
 ## Benchmarks
 
-Benchmark sources live in `bench/`:
-- `*.lu` — Lu versions
-- `*.c` — C versions (gcc -O2 -fwrapv -s)
-- `*.zig` — Zig versions (ReleaseFast)
-- `gobench/*_go.go` — Go versions (Go 1.25, built into `bench/*_go.exe`)
+Benchmark sources live under `bench/`, grouped by language:
+- `bench/lu/*.lu` — Lu versions
+- `bench/c/*.c` — C versions (gcc -O2 -fwrapv -s)
+- `bench/zig/*.zig` — Zig versions (ReleaseFast)
+- `bench/go/*.go` — Go versions (Go 1.25)
 
 See `README.md` for the results table and notes on measurement caveats
 (closed-form-optimized sum loop, boxed tables in sieve, etc.).

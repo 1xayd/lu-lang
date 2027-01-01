@@ -18,6 +18,19 @@ a portable `.lubc` bytecode container (`build` / `runbytecode`).
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
 
+## Repository layout
+```
+lexer/ parser/ ast/     front-end (tokens, AST, parser)
+ir/                     portable LUBC bytecode container
+codegen/                resolver/type inference + typed C emitter + runtime
+tests/                  language tests (-- EXPECT:) and tests/perf/ microbenchmarks
+examples/               small standalone demo programs
+bench/                  benchmarks grouped by language (lu/, c/, zig/, go/)
+docs/                   language, stdlib, runtime, build and GitHub guides
+legacy/assembler/       old unused x86-64 assembler / ELF64 / PE64 code
+main.go, main_test.go   lucc CLI driver and tests
+```
+
 ## Language
 
 ### Values and types
@@ -135,7 +148,9 @@ host-only (the target platform must match the host).
 go test ./...
 ```
 Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
-10M-loop performance smoke test (`LU_MAX_LOOP10M_MS` can enforce a bound).
+10M-loop performance smoke test on `tests/perf/loop10m.lu`
+(`LU_MAX_LOOP10M_MS` can enforce a bound). See `tests/README.md` and
+`examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best of 3 runs
@@ -163,9 +178,10 @@ Go ~2.35 MB. Best of 3 runs on Windows x64. Notes:
   10M sieve from 1286 ms down to ~297 ms. That is ~12–14x slower than a byte
   array in C/Zig/Go (16-byte boxed `Val` cells dominate), and still ~12.5x
   faster than Go's `map` in this test. Array-preallocated sieve is ~289 ms.
-- Benchmark sources: `bench/*.lu`, `bench/*.c`, `bench/*.zig`, and
-  `bench/gobench/*_go.go` (C uses `-O2 -fwrapv -s`, Zig `-O ReleaseFast`,
-  Go built with Go 1.25.4). See `docs/BUILDING.md` for rebuild commands.
+- Benchmark sources are grouped by language: `bench/lu/*.lu`, `bench/c/*.c`,
+  `bench/zig/*.zig`, and `bench/go/*.go` (C uses `-O2 -fwrapv -s`, Zig
+  `-O ReleaseFast`, Go built with Go 1.25.4). See `bench/README.md` for
+  rebuild commands.
 - `lucc` does not ship a forked GCC; it is a Lu-specific optimizing
   front-end/compiler driver that lowers optimized C to the host gcc/clang.
   A GCC plugin was prototyped but cannot be loaded on this Windows/MinGW

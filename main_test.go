@@ -82,7 +82,7 @@ func TestLoop10MPerformance(t *testing.T) {
 	defer os.Remove("lucc.exe")
 
 	start := time.Now()
-	runCmd := exec.Command(".\\lucc.exe", "run", "perf.lu")
+	runCmd := exec.Command(".\\lucc.exe", "run", "tests/perf/loop10m.lu")
 	var out bytes.Buffer
 	var stderr bytes.Buffer
 	runCmd.Stdout = &out
@@ -118,7 +118,7 @@ func BenchmarkLoop10M(b *testing.B) {
 	defer os.Remove("lucc.exe")
 
 	for i := 0; i < b.N; i++ {
-		runCmd := exec.Command(".\\lucc.exe", "run", "perf.lu")
+		runCmd := exec.Command(".\\lucc.exe", "run", "tests/perf/loop10m.lu")
 		if out, err := runCmd.CombinedOutput(); err != nil {
 			b.Fatalf("perf run failed: %v\n%s", err, string(out))
 		}

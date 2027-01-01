@@ -1,8 +1,12 @@
 # Uploading Lu to GitHub and Letting an Agent Update It
 
-This workspace is not currently a git repository, and neither `git` nor `gh`
-(GitHub CLI) was on `PATH` when checked. Follow these steps once on this
-machine.
+**Current status:** this checkout is already a git repository, published at
+https://github.com/1xayd/lu-lang (public, default branch `main`). Git and
+GitHub CLI are installed on this machine (Git is in
+`C:\Program Files\Git\cmd`, GitHub CLI in `C:\Program Files\GitHub CLI`), and
+`gh` is authenticated as `1xayd`. Open a new terminal so both are on `PATH`.
+
+The steps below are kept for a fresh machine or a new checkout.
 
 ## 1. Install Git and GitHub CLI (Windows)
 
