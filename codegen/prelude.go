@@ -179,8 +179,8 @@ function mat4.rotate_x(a)
   local s = math.sin(a)
   local m = mat4.identity()
   m[6] = c
-  m[7] = s
-  m[10] = -s
+  m[7] = -s
+  m[10] = s
   m[11] = c
   return m
 end
@@ -189,8 +189,8 @@ function mat4.rotate_y(a)
   local s = math.sin(a)
   local m = mat4.identity()
   m[1] = c
-  m[3] = -s
-  m[9] = s
+  m[3] = s
+  m[9] = -s
   m[11] = c
   return m
 end
@@ -199,8 +199,8 @@ function mat4.rotate_z(a)
   local s = math.sin(a)
   local m = mat4.identity()
   m[1] = c
-  m[2] = s
-  m[5] = -s
+  m[2] = -s
+  m[5] = s
   m[6] = c
   return m
 end
