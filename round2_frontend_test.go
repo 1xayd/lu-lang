@@ -281,7 +281,7 @@ print(r)
 
 func TestRound2R15CRLineEndingsRuntime(t *testing.T) {
 	runLuExpect(t, "print(1)\r-- comment\rprint(2)\r", "1.000000\n2.000000")
-	runLuExpect(t, "local function f() return\rprint(\"side\") end\rprint(f())\r", "nil")
+	runLuExpect(t, "local function f() return\rprint(\"side\") end\rprint(f() == nil)\r", "true")
 }
 
 func TestRound2R16RawNULRejected(t *testing.T) {

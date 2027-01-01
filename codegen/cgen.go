@@ -127,9 +127,21 @@ typedef struct Val {
 typedef struct Entry { Val key; Val val; } Entry;
 struct Tbl { Val* arr; uint8_t* barr; int64_t arrlen, arrcap; int arrkind; Entry* hash; int64_t hcap, hcount, hdel; struct Tbl* proto; };
 #define RT_MAX_RET 64
+#define RT_RET_INLINE 4
 typedef Val (*WrapFn)(void*, int, Val*);
-typedef struct Ret { int32_t n; Val v[RT_MAX_RET]; } Ret;
+/* Small inline multi-return buffer with a heap spill above RT_RET_INLINE
+ * values. Keeping the by-value struct small avoids exhausting the C stack
+ * for recursive multi-return functions. */
+typedef struct Ret { int32_t n; int32_t pad; Val* big; Val v[RT_RET_INLINE]; } Ret;
 typedef Ret (*WrapFnRet)(void*, int, Val*);
+/* Guards deep recursion through multi-return functions so excessive depth
+ * raises a clean runtime error instead of exhausting the C stack. */
+#define RT_MAX_MRET_DEPTH 4096
+#ifdef _WIN32
+static __declspec(thread) int rt_mret_depth = 0;
+#else
+static _Thread_local int rt_mret_depth = 0;
+#endif
 typedef Val (*LuHostRequireFn)(const char*, int64_t);
 struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
 enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
@@ -1274,8 +1286,25 @@ static int rt_le(Val a, Val b) {
 static int64_t rt_len(Val v) { if (v.tag==T_STR && v.u.s) return v.u.s->len; if (v.tag==T_TABLE && v.u.t) return v.u.t->arrlen; if (v.tag==T_BUFFER && v.u.p) return ((Buf*)v.u.p)->len; rt_die_msg("bad length"); return 0; }
 static int64_t rt_len_str(Str* s) { if (!s) rt_die_msg("bad length"); return s->len; }
 static int64_t rt_len_tbl(Tbl* t) { if (!t) rt_die_msg("bad length"); return t->arrlen; }
-static inline Val rt_ret_at(Ret* r, int i) { if (i < 0 || i >= r->n) return rt_nil(); return r->v[i]; }
-static Ret rt_ret1(Val v) { Ret r; r.n = 1; r.v[0] = v; return r; }
+static inline Ret rt_ret_empty(void) { Ret r; r.n = 0; r.pad = 0; r.big = NULL; return r; }
+static inline void rt_ret_push(Ret* r, Val v) {
+    if (r->n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+    int i = r->n++;
+    if (i < RT_RET_INLINE) {
+        r->v[i] = v;
+    } else {
+        if (!r->big) r->big = (Val*)gc_alloc(sizeof(Val) * RT_MAX_RET);
+        r->big[i] = v;
+    }
+}
+static inline Val rt_ret_get(Ret* r, int i) {
+    if (!r || i < 0 || i >= r->n) return rt_nil();
+    if (i < RT_RET_INLINE) return r->v[i];
+    return r->big ? r->big[i] : rt_nil();
+}
+static inline Val rt_ret_at(Ret* r, int i) { return rt_ret_get(r, i); }
+static inline Val rt_ret_first(Ret* r) { return r && r->n > 0 ? rt_ret_get(r, 0) : rt_nil(); }
+static Ret rt_ret1(Val v) { Ret r = rt_ret_empty(); rt_ret_push(&r, v); return r; }
 static Ret rt_call_multi(Val f, int argc, Val* argv) {
     if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function");
     if (f.u.fn->mfn) return f.u.fn->mfn(f.u.fn->env, argc, argv);
@@ -1283,7 +1312,7 @@ static Ret rt_call_multi(Val f, int argc, Val* argv) {
 }
 static Val rt_call(Val f, int argc, Val* argv) {
     if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function");
-    if (f.u.fn->mfn) { Ret r = f.u.fn->mfn(f.u.fn->env, argc, argv); return r.n > 0 ? r.v[0] : rt_nil(); }
+    if (f.u.fn->mfn) { Ret r = f.u.fn->mfn(f.u.fn->env, argc, argv); return rt_ret_first(&r); }
     return f.u.fn->fn(f.u.fn->env, argc, argv);
 }
 /* Tables used as vararg lists and multi-return expansion. */
@@ -1293,21 +1322,22 @@ static Tbl* rt_tbl_from_args(int n, Val* args) {
     return t;
 }
 static Ret rt_ret_from_tbl(Tbl* t) {
-    Ret r; r.n = 0;
+    Ret r = rt_ret_empty();
     if (!t) return r;
-    for (int64_t i = 1; i <= t->arrlen && r.n < RT_MAX_RET; i++) r.v[r.n++] = rt_tbl_arr_get(t, i - 1);
+    if (t->arrlen > RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
+    for (int64_t i = 1; i <= t->arrlen; i++) rt_ret_push(&r, rt_tbl_arr_get(t, i - 1));
     return r;
 }
 static Ret rt_tbl_unpack_ret(Tbl* t, int64_t i, int64_t j) {
     if (!t) rt_die_msg("table.unpack expects a table");
-    Ret r; r.n = 0;
+    Ret r = rt_ret_empty();
     if (j < i) return r;
     uint64_t span = (uint64_t)j - (uint64_t)i;
     if (span >= (uint64_t)RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
     int64_t n = (int64_t)span + 1;
     for (int64_t d = 0; d < n; d++) {
         int64_t k = (int64_t)((uint64_t)i + (uint64_t)d);
-        r.v[r.n++] = rt_tbl_get_i(t, k);
+        rt_ret_push(&r, rt_tbl_get_i(t, k));
     }
     return r;
 }
@@ -1336,7 +1366,7 @@ static Tbl* rt_tbl_pack(int argc, Val* argv) {
 static Tbl* rt_tbl_from_ret(Ret* r, int start) {
     Tbl* t = rt_tbl_new();
     int64_t k = 1;
-    for (int i = start; i < r->n; i++) rt_tbl_set_i(t, k++, r->v[i]);
+    for (int i = start; i < r->n; i++) rt_tbl_set_i(t, k++, rt_ret_get(r, i));
     return t;
 }
 static Ret rt_select_ret(Val idx, int argc, Val* argv) {
@@ -1344,12 +1374,12 @@ static Ret rt_select_ret(Val idx, int argc, Val* argv) {
     if (idx.tag == T_INT) n = idx.u.i;
     else if (idx.tag == T_FLOAT) n = rt_double_to_int_checked(idx.u.f, "select index must be an integer");
     else rt_die_msg("select index must be a number");
-    Ret r; r.n = 0;
+    Ret r = rt_ret_empty();
     if (n < 0) n = (int64_t)argc + n + 1;
     if (n < 1) rt_die_msg("select index out of range");
     for (int64_t i = n - 1; i < argc; i++) {
         if (r.n >= RT_MAX_RET) rt_die_msg("too many return values (limit 64)");
-        r.v[r.n++] = argv[i];
+        rt_ret_push(&r, argv[i]);
     }
     return r;
 }
@@ -2086,7 +2116,7 @@ static unsigned __stdcall rt_thread_tramp(void* arg) {
     Ret r = rt_call_multi(th->fn, th->argc, th->args);
     gc_lock();
     th->ret = r;
-    th->result = r.n > 0 ? r.v[0] : rt_nil();
+    th->result = rt_ret_first(&r);
     th->done = 1;
     gc_active_threads--;
     gc_unlock();
@@ -2100,7 +2130,7 @@ static void* rt_thread_tramp(void* arg) {
     Ret r = rt_call_multi(th->fn, th->argc, th->args);
     gc_lock();
     th->ret = r;
-    th->result = r.n > 0 ? r.v[0] : rt_nil();
+    th->result = rt_ret_first(&r);
     th->done = 1;
     gc_active_threads--;
     gc_unlock();
@@ -2156,7 +2186,7 @@ static Ret rt_thread_join_ret(Val tv) {
     gc_unlock();
     return r;
 }
-static Val rt_thread_join_first(Val tv) { Ret r = rt_thread_join_ret(tv); return r.n > 0 ? r.v[0] : rt_nil(); }
+static Val rt_thread_join_first(Val tv) { Ret r = rt_thread_join_ret(tv); return rt_ret_first(&r); }
 static Val rt_thread_detach(Val tv) {
     ThreadObj* th = rt_unbox_thread(tv);
     gc_lock();
@@ -2289,13 +2319,17 @@ static Val rt_channel_is_closed(Val cv) {
     rt_mu_unlock(&ch->mu);
     return rt_box_bool(c);
 }
-static Val rt_thread_with(Val mv, Val fn, int argc, Val* argv) {
+static Ret rt_thread_with_ret(Val mv, Val fn, int argc, Val* argv) {
     if (fn.tag != T_FUNC || !fn.u.fn) rt_die_msg("thread.with expects a function");
     RtMutex* m = rt_unbox_mutex(mv);
     rt_mu_lock(m);
-    Val r = rt_call(fn, argc, argv);
+    Ret r = rt_call_multi(fn, argc, argv);
     rt_mu_unlock(m);
     return r;
+}
+static Val rt_thread_with(Val mv, Val fn, int argc, Val* argv) {
+    Ret r = rt_thread_with_ret(mv, fn, argc, argv);
+    return rt_ret_first(&r);
 }
 static Val rt_ffi_load(Val name) {
     Str* s = rt_unbox_s(name);
@@ -2741,7 +2775,7 @@ static Val rt_tbl_get_raw(Tbl* t, Val k);
 static Ret rt_dyn_string_method(Val recv, const char* name, int argc, Val* argv) {
     if (rt_is_closed_handle(recv)) recv = rt_nil();
     if (recv.tag == T_TABLE && recv.u.t) {
-        Val fld = rt_tbl_get_raw(recv.u.t, rt_box_str(rt_str_lit(name, (int64_t)strlen(name))));
+        Val fld = rt_tbl_get(recv.u.t, rt_box_str(rt_str_lit(name, (int64_t)strlen(name))));
         if (rt_is_closed_handle(fld)) fld = rt_nil();
         if (fld.tag == T_FUNC && fld.u.fn) return rt_call_multi(fld, argc, argv);
         if (fld.tag != T_NIL) rt_die_msg("attempt to call non-function");
@@ -3288,6 +3322,9 @@ func (g *cgen) emitRet(expr string) {
 	if g.opts.Debug {
 		g.line("rt_dbg_pop(&__df);")
 	}
+	if g.curFn != nil && g.curFn.Multi {
+		g.line("rt_mret_depth--;")
+	}
 	g.line("return %s;", expr)
 }
 
@@ -3603,10 +3640,16 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 		g.captureParams(fn)
 	}
 	g.line("(void)parent_env;")
+	if fn.Multi {
+		g.line("if (++rt_mret_depth > RT_MAX_MRET_DEPTH) rt_die_msg(\"stack overflow\");")
+	}
 	if g.opts.Debug {
 		fnName := fn.Name
 		if fnName == "" {
 			fnName = "anonymous"
+		}
+		if strings.HasPrefix(fnName, "__lu_module_") && fn.Lit != nil && fn.Lit.ModuleID != "" {
+			fnName = "module " + fn.Lit.ModuleID
 		}
 		file := g.opts.File
 		startLine := 1
@@ -3641,7 +3684,8 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 		// Frame already popped above before the implicit fallthrough return.
 	}
 	if fn.Multi {
-		g.line("Ret __r; __r.n = 0; return __r;")
+		g.line("rt_mret_depth--;")
+		g.line("Ret __r = rt_ret_empty(); return __r;")
 	} else if fn.ReturnType.K == KNil || fn.ReturnType.K == KAny || fn.ReturnType.K == KUnknown {
 		g.line("return rt_nil();")
 	} else {
@@ -3683,6 +3727,7 @@ func (g *cgen) genWrapper(fn *FuncInfo, out *strings.Builder) {
 		} else {
 			fmt.Fprintf(out, "static Val wrap_%d(void* penv, int argc, Val* argv) {\n", fn.ID)
 		}
+		g.line("if (argc > RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\");")
 		nfixed := len(fn.Params)
 		var args []string
 		for i := 0; i < nfixed; i++ {
@@ -4214,7 +4259,7 @@ func (g *cgen) emitTableLit(x *ast.TableLit) (string, Type, error) {
 			if err != nil {
 				return "", Type{}, err
 			}
-			g.line("for (int __ti = 0; __ti < %s.n; __ti++) rt_tbl_set_i(%s, %d + __ti, %s.v[__ti]);", ret, tbl, arrIdx, ret)
+			g.line("for (int __ti = 0; __ti < %s.n; __ti++) rt_tbl_set_i(%s, %d + __ti, rt_ret_get(&%s, __ti));", ret, tbl, arrIdx, ret)
 			arrIdx++
 			continue
 		}
@@ -4862,7 +4907,7 @@ func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
 	case *ast.CallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
 			switch name {
-			case "table.unpack", "thread.join":
+			case "table.unpack", "thread.join", "thread.with":
 				return nil, maxReturnValues, true
 			case "select":
 				if len(x.Args) > 0 {
@@ -4916,7 +4961,20 @@ func (g *cgen) multiCapable(e ast.Expr) bool {
 		return false
 	}
 	_, maxN, unbounded := g.retShape(e)
-	return unbounded || maxN > 1
+	if unbounded || maxN > 1 {
+		return true
+	}
+	// Functions that may return zero values expand the argument list to zero
+	// entries rather than a single nil.
+	if cx, ok := e.(*ast.CallExpr); ok {
+		if g.r.builtinCallName(g.curFn, cx) == "" {
+			ct := g.r.exprType(g.curFn, cx.Callee)
+			if ct.K == KFunc && ct.Fn != nil && ct.Fn.CanReturnZero {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // retTypeAt returns the static type at position k of a multi-value result.
@@ -4946,9 +5004,19 @@ func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (st
 	expand := expandLast && len(args) > 0 && g.multiCapable(args[len(args)-1])
 	arr := g.newArray("Val", maxReturnValues)
 	pos := 0
-	for _, l := range lead {
-		g.line("%s[%d] = %s;", arr, pos, l)
+	store := func(expr string) {
+		if pos >= maxReturnValues {
+			// Every argument expression has already been evaluated eagerly
+			// into its temporary above; raise the documented clean error
+			// instead of writing past the fixed-size argument array.
+			g.line("rt_die_msg(\"too many arguments (limit 64)\");")
+		} else {
+			g.line("%s[%d] = %s;", arr, pos, expr)
+		}
 		pos++
+	}
+	for _, l := range lead {
+		store(l)
 	}
 	if !expand {
 		for _, a := range args {
@@ -4956,8 +5024,7 @@ func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (st
 			if err != nil {
 				return "", "", err
 			}
-			g.line("%s[%d] = %s;", arr, pos, g.coerce(av, at, Type{K: KAny}))
-			pos++
+			store(g.coerce(av, at, Type{K: KAny}))
 		}
 		return arr, strconv.Itoa(pos), nil
 	}
@@ -4967,8 +5034,7 @@ func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (st
 		if err != nil {
 			return "", "", err
 		}
-		g.line("%s[%d] = %s;", arr, pos, g.coerce(av, at, Type{K: KAny}))
-		pos++
+		store(g.coerce(av, at, Type{K: KAny}))
 	}
 	ret, _, err := g.emitMultiValues(args[last])
 	if err != nil {
@@ -4976,7 +5042,7 @@ func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (st
 	}
 	cnt := g.newTemp("int")
 	g.line("%s = %d;", cnt, pos)
-	g.line("for (int __ri = 0; __ri < %s.n; __ri++) { if (%s >= RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\"); %s[%s++] = %s.v[__ri]; }", ret, cnt, arr, cnt, ret)
+	g.line("for (int __ri = 0; __ri < %s.n; __ri++) { if (%s >= RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\"); %s[%s++] = rt_ret_get(&%s, __ri); }", ret, cnt, arr, cnt, ret)
 	return arr, cnt, nil
 }
 
@@ -4990,8 +5056,8 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 			return "", nil, err
 		}
 		ret := g.newTemp("Ret")
-		g.line("%s.n = 1;", ret)
-		g.line("%s.v[0] = %s;", ret, g.coerce(v, t, Type{K: KAny}))
+		g.line("%s = rt_ret_empty();", ret)
+		g.line("rt_ret_push(&%s, %s);", ret, g.coerce(v, t, Type{K: KAny}))
 		return ret, []Type{t}, nil
 	}
 	switch x := e.(type) {
@@ -5041,6 +5107,31 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 				ta := g.coerce(tv, tt, Type{K: KAny})
 				ret := g.newTemp("Ret")
 				g.line("%s = rt_thread_join_ret(%s);", ret, ta)
+				return ret, nil, nil
+			case "thread.with":
+				if len(x.Args) < 2 {
+					return "", nil, fmt.Errorf("type error: thread.with expects at least 2 arguments")
+				}
+				mv, mt, err := g.emitExpr(x.Args[0])
+				if err != nil {
+					return "", nil, err
+				}
+				ma := g.snap(g.coerce(mv, mt, Type{K: KAny}), Type{K: KAny})
+				fv, ft, err := g.emitExpr(x.Args[1])
+				if err != nil {
+					return "", nil, err
+				}
+				fa := g.snap(g.coerce(fv, ft, Type{K: KAny}), Type{K: KAny})
+				var rest []ast.Expr
+				if len(x.Args) > 2 {
+					rest = x.Args[2:]
+				}
+				arr, cnt, err := g.packCallArgs(nil, rest, true)
+				if err != nil {
+					return "", nil, err
+				}
+				ret := g.newTemp("Ret")
+				g.line("%s = rt_thread_with_ret(%s, %s, (int)(%s), %s);", ret, ma, fa, cnt, arr)
 				return ret, nil, nil
 			case "select":
 				if len(x.Args) == 0 {
@@ -5196,7 +5287,7 @@ func (g *cgen) isDynStrMethod(m *ast.MethodCallExpr) bool {
 		return false
 	}
 	k := g.r.exprType(g.curFn, m.X).K
-	return k == KAny || k == KUnknown
+	return k == KTable || k == KAny || k == KUnknown
 }
 
 // emitDynStrMethodRet evaluates a string-method-named call on a dynamic
@@ -5343,7 +5434,7 @@ func (g *cgen) evalDirectArgs(target *FuncInfo, argExprs []ast.Expr) ([]string, 
 			if lastIdx < nfixed {
 				start = nfixed - lastIdx
 			}
-			g.line("for (int __vi = %d; __vi < %s.n; __vi++) rt_tbl_set_i(%s, %s++, %s.v[__vi]);", start, ret, vt, k, ret)
+			g.line("for (int __vi = %d; __vi < %s.n; __vi++) rt_tbl_set_i(%s, %s++, rt_ret_get(&%s, __vi));", start, ret, vt, k, ret)
 			argVals[nfixed] = vt
 		}
 	} else {
@@ -5449,9 +5540,59 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		allArgs = append(allArgs, receiver)
 	}
 	allArgs = append(allArgs, args...)
-	// evaluate arguments in order lazily per builtin; every result is
-	// snapshotted immediately so later argument side effects cannot change it.
+	// Builtins that already pack their own argument list through packCallArgs.
+	selfPacking := false
+	switch name {
+	case "print", "select", "table.pack", "string.format", "thread.spawn", "thread.with", "ffi.call":
+		selfPacking = true
+	}
+	// When the last argument can expand to multiple values, evaluate every
+	// argument eagerly left-to-right once and expose the expanded values
+	// through rt_ret_get. Fixed builtins read required positions from the
+	// expansion, optional positions use opt(), and variadic builtins pack the
+	// whole runtime argument list via packArgs().
+	expanded := !selfPacking && len(allArgs) > 0 && g.multiCapable(allArgs[len(allArgs)-1])
+	preLast := 0
+	var preVals []string
+	var preTypes []Type
+	preRet := ""
+	if expanded {
+		preLast = len(allArgs) - 1
+		preVals = make([]string, preLast)
+		preTypes = make([]Type, preLast)
+		for i := 0; i < preLast; i++ {
+			v, t, err := g.emitExpr(allArgs[i])
+			if err != nil {
+				return "", Type{}, err
+			}
+			preVals[i] = g.snap(v, t)
+			preTypes[i] = t
+		}
+		var err error
+		preRet, _, err = g.emitMultiValues(allArgs[preLast])
+		if err != nil {
+			return "", Type{}, err
+		}
+	}
+	retTemps := map[int]string{}
+	retArg := func(idx int) string {
+		if v, ok := retTemps[idx]; ok {
+			return v
+		}
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, %d);", v, preRet, idx)
+		retTemps[idx] = v
+		return v
+	}
+	// evaluate arguments in order eagerly; every result is snapshotted
+	// immediately so later argument side effects cannot change it.
 	eval := func(i int) (string, Type, error) {
+		if expanded {
+			if i < preLast {
+				return preVals[i], preTypes[i], nil
+			}
+			return retArg(i - preLast), Type{K: KAny}, nil
+		}
 		if i >= len(allArgs) {
 			return "", Type{}, fmt.Errorf("type error: %s() missing argument", name)
 		}
@@ -5460,6 +5601,58 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		return g.snap(v, t), t, nil
+	}
+	// opt evaluates optional argument i, falling back to def when it is
+	// absent. Expanded calls check the runtime return count at position i.
+	opt := func(i int, def string, target Type) (string, error) {
+		if !expanded {
+			if i < len(allArgs) {
+				v, t, err := eval(i)
+				if err != nil {
+					return "", err
+				}
+				return g.coerce(v, t, target), nil
+			}
+			return def, nil
+		}
+		if i < preLast {
+			return g.coerce(preVals[i], preTypes[i], target), nil
+		}
+		idx := i - preLast
+		raw := retArg(idx)
+		cv := g.coerce(raw, Type{K: KAny}, target)
+		res := g.newTemp(cType(target))
+		g.line("%s = (%s.n > %d) ? %s : %s;", res, preRet, idx, cv, def)
+		return res, nil
+	}
+	hasArg := func(i int) (bool, string) {
+		if !expanded {
+			return i < len(allArgs), ""
+		}
+		if i < preLast {
+			return true, ""
+		}
+		return false, fmt.Sprintf("%s.n > %d", preRet, i-preLast)
+	}
+	// packArgs builds a bounded Val array of argument values from position
+	// from onward (expanding the last argument when applicable).
+	packArgs := func(from int) (string, string, error) {
+		if !expanded {
+			return g.packCallArgs(nil, allArgs[from:], true)
+		}
+		arr := g.newArray("Val", maxReturnValues)
+		cnt := g.newTemp("int")
+		g.line("%s = 0;", cnt)
+		for i := from; i < preLast; i++ {
+			g.line("if (%s >= RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\");", cnt)
+			g.line("%s[%s++] = %s;", arr, cnt, g.coerce(preVals[i], preTypes[i], Type{K: KAny}))
+		}
+		retStart := 0
+		if from > preLast {
+			retStart = from - preLast
+		}
+		g.line("for (int __ri = %d; __ri < %s.n; __ri++) { if (%s >= RT_MAX_RET) rt_die_msg(\"too many arguments (limit 64)\"); %s[%s++] = rt_ret_get(&%s, __ri); }", retStart, preRet, cnt, arr, cnt, preRet)
+		return arr, cnt, nil
 	}
 	nilVal := func() (string, Type, error) { return "rt_nil()", Type{K: KNil}, nil }
 	switch name {
@@ -5526,14 +5719,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		return v, Type{K: KAny}, nil
 	case "table.unpack":
 		evalDef := func(i int) (string, error) {
-			if i >= len(allArgs) {
-				return "rt_nil()", nil
-			}
-			v, t, err := eval(i)
-			if err != nil {
-				return "", err
-			}
-			return g.coerce(v, t, Type{K: KAny}), nil
+			return opt(i, "rt_nil()", Type{K: KAny})
 		}
 		a0, err := evalDef(0)
 		if err != nil {
@@ -5609,12 +5795,28 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		// Evaluate the message eagerly (left-to-right) before branching on the
 		// condition, matching call argument evaluation semantics.
 		msg := ""
-		if len(allArgs) > 1 {
+		hasMsg := false
+		if expanded {
+			always, cond := hasArg(1)
+			if always {
+				mv, mt, err := eval(1)
+				if err != nil {
+					return "", Type{}, err
+				}
+				msg = g.snap(g.coerce(mv, mt, Type{K: KAny}), Type{K: KAny})
+			} else {
+				mv := g.newTemp("Val")
+				g.line("%s = (%s) ? rt_ret_at(&%s, %d) : rt_box_str(rt_str_lit(\"assertion failed\", 16));", mv, cond, preRet, 1-preLast)
+				msg = mv
+			}
+			hasMsg = true
+		} else if len(allArgs) > 1 {
 			mv, mt, err := eval(1)
 			if err != nil {
 				return "", Type{}, err
 			}
 			msg = g.snap(g.coerce(mv, mt, Type{K: KAny}), Type{K: KAny})
+			hasMsg = true
 		}
 		c, err := g.condC(v, t)
 		if err != nil {
@@ -5622,7 +5824,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		okL := g.newLabel()
 		g.line("if (%s) goto L%d;", c, okL)
-		if len(allArgs) > 1 {
+		if hasMsg {
 			g.line("rt_error(%s);", msg)
 		} else {
 			g.line("rt_error(rt_box_str(rt_str_lit(\"assertion failed\", 16)));")
@@ -5667,15 +5869,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		i := g.coerce(iv, it, Type{K: KInt})
-		var j string
-		if len(allArgs) > 2 {
-			jv, jt, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			j = g.coerce(jv, jt, Type{K: KInt})
-		} else {
-			j = fmt.Sprintf("rt_len_str(%s)", s)
+		j, err := opt(2, fmt.Sprintf("rt_len_str(%s)", s), Type{K: KInt})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Str*")
 		g.line("%s = rt_str_sub(%s, %s, %s);", res, s, i, j)
@@ -5710,19 +5906,24 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		s := g.coerce(sv, st, Type{K: KString})
+		i, err := opt(1, "1", Type{K: KInt})
+		if err != nil {
+			return "", Type{}, err
+		}
 		res := g.newTemp("int64_t")
-		if len(allArgs) > 1 {
-			iv, it, err := eval(1)
+		g.line("%s = rt_str_byte(%s, %s);", res, s, i)
+		return res, Type{K: KInt}, nil
+	case "string.char":
+		if expanded {
+			arr, cnt, err := packArgs(0)
 			if err != nil {
 				return "", Type{}, err
 			}
-			i := g.coerce(iv, it, Type{K: KInt})
-			g.line("%s = rt_str_byte(%s, %s);", res, s, i)
-		} else {
-			g.line("%s = rt_str_byte(%s, 1);", res, s)
+			res := g.newTemp("Str*")
+			g.line("%s = rt_str_lit(\"\", 0);", res)
+			g.line("for (int __ci = 0; __ci < %s; __ci++) { Str* __cb = rt_str_from_byte(rt_unbox_i(%s[__ci])); %s = rt_str_concat(%s, __cb); }", cnt, arr, res, res)
+			return res, Type{K: KString}, nil
 		}
-		return res, Type{K: KInt}, nil
-	case "string.char":
 		// Evaluate every argument left-to-right and snapshot before any range
 		// validation or string building can raise an error.
 		vals := make([]string, len(allArgs))
@@ -5840,6 +6041,31 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		g.line("%s = %s(%s, %s);", res, cname, d1, d2)
 		return res, Type{K: KFloat}, nil
 	case "math.min", "math.max":
+		if expanded {
+			arr, cnt, err := packArgs(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			g.line("if (%s < 1) rt_die_msg(\"%s expects arguments\");", cnt, name)
+			acc := g.newTemp("Val")
+			g.line("%s = %s[0];", acc, arr)
+			wantMin := "false"
+			if name == "math.min" {
+				wantMin = "true"
+			}
+			g.line("for (int __mi = 1; __mi < %s; __mi++) %s = rt_minmax_checked(%s, %s[__mi], %s, \"%s expects number\");", cnt, acc, acc, arr, wantMin, name)
+			ts := make([]Type, len(allArgs))
+			for i, a := range allArgs {
+				ts[i] = g.r.exprType(g.curFn, a)
+			}
+			rt := builtinReturn(name, ts)
+			if rt.K == KAny || rt.K == KUnknown || rt.K == KNil {
+				return acc, Type{K: KAny}, nil
+			}
+			ct := g.newTemp(cType(rt))
+			g.line("%s = %s;", ct, g.coerce(acc, Type{K: KAny}, rt))
+			return ct, rt, nil
+		}
 		if len(allArgs) == 0 {
 			return "", Type{}, fmt.Errorf("type error: %s expects arguments", name)
 		}
@@ -5963,13 +6189,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
-		comp := "rt_nil()"
-		if len(allArgs) > 1 {
-			cv, ct, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			comp = g.coerce(cv, ct, Type{K: KAny})
+		comp, err := opt(1, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		g.line("rt_tbl_sort(%s, %s);", tbl, comp)
 		return nilVal()
@@ -5996,6 +6218,16 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
+		if expanded {
+			arr, cnt, err := packArgs(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			g.line("if (%s == 1) rt_tbl_insert(%s, %s[0]);", cnt, tbl, arr)
+			g.line("else if (%s == 2) rt_tbl_insert_at(%s, %s[1], rt_unbox_i(%s[0]));", cnt, tbl, arr, arr)
+			g.line("else rt_die_msg(\"table.insert expects 2..3 arguments\");")
+			return nilVal()
+		}
 		if len(allArgs) > 2 {
 			pv, pt, err := eval(1)
 			if err != nil {
@@ -6024,6 +6256,19 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
 		res := g.newTemp("Val")
+		if expanded {
+			always, cond := hasArg(1)
+			if always {
+				pos, err := opt(1, "1", Type{K: KInt})
+				if err != nil {
+					return "", Type{}, err
+				}
+				g.line("%s = rt_tbl_remove_at(%s, %s);", res, tbl, pos)
+			} else {
+				g.line("if (%s) %s = rt_tbl_remove_at(%s, rt_unbox_i(%s)); else %s = rt_tbl_remove(%s);", cond, res, tbl, retArg(1-preLast), res, tbl)
+			}
+			return res, Type{K: KAny}, nil
+		}
 		if len(allArgs) > 1 {
 			pv, pt, err := eval(1)
 			if err != nil {
@@ -6049,6 +6294,15 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
+		if expanded {
+			sep, err := opt(1, "rt_nil()", Type{K: KAny})
+			if err != nil {
+				return "", Type{}, err
+			}
+			res := g.newTemp("Str*")
+			g.line("%s = rt_tbl_concat_opt(%s, %s);", res, tbl, sep)
+			return res, Type{K: KString}, nil
+		}
 		if len(allArgs) > 1 {
 			sv, st, err := eval(1)
 			if err != nil {
@@ -6129,18 +6383,31 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		x0 := g.coerce(a0, t0, Type{K: KAny})
-		x1 := "rt_nil()"
-		if len(allArgs) > 1 {
-			a1, t1, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			x1 = g.coerce(a1, t1, Type{K: KAny})
+		x1, err := opt(1, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_io_read(%s, %s);", res, x0, x1)
 		return res, Type{K: KAny}, nil
 	case "io.write":
+		if expanded {
+			a0, t0, err := eval(0)
+			if err != nil {
+				return "", Type{}, err
+			}
+			fh := g.snap(g.coerce(a0, t0, Type{K: KAny}), Type{K: KAny})
+			arr, cnt, err := packArgs(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			last := g.newTemp("Val")
+			g.line("%s = rt_box_bool(true);", last)
+			g.line("for (int __wi = 0; __wi < %s; __wi++) { %s = rt_io_writestr(%s, %s[__wi]); }", cnt, last, fh, arr)
+			bres := g.newTemp("bool")
+			g.line("%s = rt_unbox_b(%s);", bres, last)
+			return bres, Type{K: KBool}, nil
+		}
 		// Evaluate and snapshot the handle and every value before writing.
 		a0, t0, err := eval(0)
 		if err != nil {
@@ -6194,13 +6461,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		return vres, Type{K: KAny}, nil
 	case "os.exit":
-		x0 := "rt_nil()"
-		if len(allArgs) > 0 {
-			a0, t0, err := eval(0)
-			if err != nil {
-				return "", Type{}, err
-			}
-			x0 = g.coerce(a0, t0, Type{K: KAny})
+		x0, err := opt(0, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		g.line("rt_os_exit(%s);", x0)
 		return "rt_nil()", Type{K: KNil}, nil
@@ -6210,6 +6473,19 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		fnAny := g.coerce(fnVal, fnT, Type{K: KAny})
+		if expanded {
+			arr, cnt, err := packArgs(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			res := g.newTemp("Val")
+			cname := "rt_ffi_call_i"
+			if name == "ffi.call_d" {
+				cname = "rt_ffi_call_d"
+			}
+			g.line("%s = %s(%s, (int)(%s), %s);", res, cname, fnAny, cnt, arr)
+			return res, Type{K: KAny}, nil
+		}
 		n := len(allArgs) - 1
 		var arr string
 		if n > 0 {
@@ -6285,7 +6561,17 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		s0 := g.coerce(sv, st, Type{K: KString})
 		res := g.newTemp("Str*")
-		if len(allArgs) > 1 {
+		has, cond := hasArg(1)
+		if !has {
+			g.line("%s = rt_str_trim(%s, NULL);", res, s0)
+		} else if cond != "" {
+			cv, _, err := eval(1)
+			if err != nil {
+				return "", Type{}, err
+			}
+			chars := g.coerce(cv, Type{K: KAny}, Type{K: KAny})
+			g.line("%s = rt_str_trim_opt(%s, %s);", res, s0, chars)
+		} else {
 			cv, ct, err := eval(1)
 			if err != nil {
 				return "", Type{}, err
@@ -6299,8 +6585,6 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 				chars := g.coerce(cv, ct, Type{K: KAny})
 				g.line("%s = rt_str_trim_opt(%s, %s);", res, s0, chars)
 			}
-		} else {
-			g.line("%s = rt_str_trim(%s, NULL);", res, s0)
 		}
 		return res, Type{K: KString}, nil
 	case "string.starts_with", "string.ends_with", "string.contains":
@@ -6341,13 +6625,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		width := g.toInt64(wv, wt)
-		pad := g.strLit("")
-		if len(allArgs) > 2 {
-			pv, pt, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			pad = g.coerce(pv, pt, Type{K: KString})
+		pad, err := opt(2, g.strLit(""), Type{K: KString})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Str*")
 		left := "true"
@@ -6488,20 +6768,13 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		tbl := g.coerce(tv, tt, Type{K: KTable})
-		iv, jv := "rt_nil()", "rt_nil()"
-		if len(allArgs) > 1 {
-			v, t, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			iv = g.coerce(v, t, Type{K: KAny})
+		iv, err := opt(1, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
-		if len(allArgs) > 2 {
-			v, t, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			jv = g.coerce(v, t, Type{K: KAny})
+		jv, err := opt(2, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Tbl*")
 		g.line("%s = rt_tbl_slice(%s, %s, %s);", res, tbl, iv, jv)
@@ -6535,13 +6808,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			return "", Type{}, err
 		}
 		fnVal := g.coerce(fv, ft, Type{K: KAny})
-		initVal := "rt_nil()"
-		if len(allArgs) > 2 {
-			v, t, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			initVal = g.coerce(v, t, Type{K: KAny})
+		initVal, err := opt(2, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_tbl_reduce(%s, %s, %s);", res, tbl, fnVal, initVal)
@@ -6598,12 +6867,12 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 	case "gc.collect", "gc.step", "gc.count", "gc.stats", "gc.pause", "gc.resume", "gc.is_paused", "gc.threshold":
 		op := strings.TrimPrefix(name, "gc.")
 		arg := "rt_nil()"
-		if name == "gc.threshold" && len(allArgs) > 0 {
-			v, t, err := eval(0)
+		if name == "gc.threshold" {
+			v, err := opt(0, "rt_nil()", Type{K: KAny})
 			if err != nil {
 				return "", Type{}, err
 			}
-			arg = g.coerce(v, t, Type{K: KAny})
+			arg = v
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_gc_api(rt_box_str(%s), %s);", res, g.strLit(op), arg)
@@ -6627,18 +6896,14 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			res := g.newTemp("Val")
 			fn := map[string]string{"buffer.new": "rt_buffer_new", "buffer.from_string": "rt_buffer_from_string", "buffer.slice": "rt_buffer_slice"}[name]
 			if name == "buffer.new" {
-				fill := "rt_nil()"
 				v0, t0, err := eval(0)
 				if err != nil {
 					return "", Type{}, err
 				}
 				a0 := g.coerce(v0, t0, Type{K: KAny})
-				if len(allArgs) > 1 {
-					v1, t1, err := eval(1)
-					if err != nil {
-						return "", Type{}, err
-					}
-					fill = g.coerce(v1, t1, Type{K: KAny})
+				fill, err := opt(1, "rt_nil()", Type{K: KAny})
+				if err != nil {
+					return "", Type{}, err
 				}
 				g.line("%s = %s(%s, %s);", res, fn, a0, fill)
 			} else if name == "buffer.from_string" {
@@ -6652,20 +6917,13 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 				if err != nil {
 					return "", Type{}, err
 				}
-				off, ln := "rt_nil()", "rt_nil()"
-				if len(allArgs) > 1 {
-					v, t, err := eval(1)
-					if err != nil {
-						return "", Type{}, err
-					}
-					off = g.coerce(v, t, Type{K: KAny})
+				off, err := opt(1, "rt_nil()", Type{K: KAny})
+				if err != nil {
+					return "", Type{}, err
 				}
-				if len(allArgs) > 2 {
-					v, t, err := eval(2)
-					if err != nil {
-						return "", Type{}, err
-					}
-					ln = g.coerce(v, t, Type{K: KAny})
+				ln, err := opt(2, "rt_nil()", Type{K: KAny})
+				if err != nil {
+					return "", Type{}, err
 				}
 				g.line("%s = %s(%s, %s, %s);", res, fn, g.coerce(v0, t0, Type{K: KAny}), off, ln)
 			}
@@ -6677,20 +6935,13 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if err != nil {
 			return "", Type{}, err
 		}
-		off, ln := "rt_nil()", "rt_nil()"
-		if len(allArgs) > 1 {
-			v, t, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			off = g.coerce(v, t, Type{K: KAny})
+		off, err := opt(1, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
-		if len(allArgs) > 2 {
-			v, t, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			ln = g.coerce(v, t, Type{K: KAny})
+		ln, err := opt(2, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_buffer_to_string(%s, %s, %s);", res, g.coerce(bv, bt, Type{K: KAny}), off, ln)
@@ -6715,20 +6966,13 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if err != nil {
 			return "", Type{}, err
 		}
-		off, ln := "rt_nil()", "rt_nil()"
-		if len(allArgs) > 2 {
-			v, t, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			off = g.coerce(v, t, Type{K: KAny})
+		off, err := opt(2, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
-		if len(allArgs) > 3 {
-			v, t, err := eval(3)
-			if err != nil {
-				return "", Type{}, err
-			}
-			ln = g.coerce(v, t, Type{K: KAny})
+		ln, err := opt(3, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		g.line("rt_buffer_fill(%s, %s, %s, %s);", g.coerce(bv, bt, Type{K: KAny}), g.coerce(vv, vt, Type{K: KAny}), off, ln)
 		return nilVal()
@@ -6844,13 +7088,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			g.line("%s = rt_thread_mutex_new();", d)
 			return d, Type{K: KAny}, nil
 		case "thread.channel":
-			capv := "rt_nil()"
-			if len(allArgs) > 0 {
-				v, t, err := eval(0)
-				if err != nil {
-					return "", Type{}, err
-				}
-				capv = g.coerce(v, t, Type{K: KAny})
+			capv, err := opt(0, "rt_nil()", Type{K: KAny})
+			if err != nil {
+				return "", Type{}, err
 			}
 			d := g.newTemp("Val")
 			g.line("%s = rt_channel_new(%s);", d, capv)
@@ -6881,13 +7121,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		g.line("%s = rt_debug_traceback_str();", res)
 		return res, Type{K: KString}, nil
 	case "debug.getinfo":
-		lv := "rt_box_int(1)"
-		if len(allArgs) > 0 {
-			v, t, err := eval(0)
-			if err != nil {
-				return "", Type{}, err
-			}
-			lv = g.coerce(v, t, Type{K: KAny})
+		lv, err := opt(0, "rt_box_int(1)", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_debug_getinfo(%s);", res, lv)
@@ -6963,13 +7199,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 			if err != nil {
 				return "", Type{}, err
 			}
-			ln := "rt_nil()"
-			if len(allArgs) > 1 {
-				v2, t2, err := eval(1)
-				if err != nil {
-					return "", Type{}, err
-				}
-				ln = g.coerce(v2, t2, Type{K: KAny})
+			ln, err := opt(1, "rt_nil()", Type{K: KAny})
+			if err != nil {
+				return "", Type{}, err
 			}
 			res := g.newTemp("Val")
 			g.line("%s = rt_ffi_string(%s, %s);", res, g.coerce(v, t, Type{K: KAny}), ln)
@@ -6982,13 +7214,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if err != nil {
 			return "", Type{}, err
 		}
-		off := "rt_nil()"
-		if len(allArgs) > 1 {
-			v, t, err := eval(1)
-			if err != nil {
-				return "", Type{}, err
-			}
-			off = g.coerce(v, t, Type{K: KAny})
+		off, err := opt(1, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		res := g.newTemp("Val")
 		g.line("%s = rt_ffi_read(%s, %s, %d);", res, g.coerce(pv, pt, Type{K: KAny}), off, kind)
@@ -7004,13 +7232,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if err != nil {
 			return "", Type{}, err
 		}
-		off := "rt_nil()"
-		if len(allArgs) > 2 {
-			v, t, err := eval(2)
-			if err != nil {
-				return "", Type{}, err
-			}
-			off = g.coerce(v, t, Type{K: KAny})
+		off, err := opt(2, "rt_nil()", Type{K: KAny})
+		if err != nil {
+			return "", Type{}, err
 		}
 		g.line("rt_ffi_write(%s, %s, %s, %d);", g.coerce(pv, pt, Type{K: KAny}), g.coerce(vv, vt, Type{K: KAny}), off, kind)
 		return nilVal()
@@ -7177,21 +7401,20 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 	case *ast.ReturnStmt:
 		if g.curFn.Multi {
 			ret := g.newTemp("Ret")
-			g.line("%s.n = 0;", ret)
+			g.line("%s = rt_ret_empty();", ret)
 			for i, ve := range s.Values {
 				if i == len(s.Values)-1 && g.multiCapable(ve) {
 					r2, _, err := g.emitMultiValues(ve)
 					if err != nil {
 						return err
 					}
-					g.line("for (int __ri = 0; __ri < %s.n; __ri++) { if (%s.n >= RT_MAX_RET) rt_die_msg(\"too many return values (limit 64)\"); %s.v[%s.n++] = %s.v[__ri]; }", r2, ret, ret, ret, r2)
+					g.line("for (int __ri = 0; __ri < %s.n; __ri++) rt_ret_push(&%s, rt_ret_get(&%s, __ri));", r2, ret, r2)
 				} else {
 					v, t, err := g.emitExpr(ve)
 					if err != nil {
 						return err
 					}
-					g.line("if (%s.n >= RT_MAX_RET) rt_die_msg(\"too many return values (limit 64)\");", ret)
-					g.line("%s.v[%s.n++] = %s;", ret, ret, g.coerce(v, t, Type{K: KAny}))
+					g.line("rt_ret_push(&%s, %s);", ret, g.coerce(v, t, Type{K: KAny}))
 				}
 			}
 			g.emitRet(ret)
