@@ -153,8 +153,16 @@ See `bench/README.md` for the complete command list.
 ├── examples/                    standalone demo programs
 ├── bench/                       benchmark sources grouped by language
 ├── docs/                        language, stdlib, runtime, build, GitHub guides
+├── plugin/                      Lu-specific GCC plugin prototype (GIMPLE pass)
 └── legacy/assembler/            old unused x86-64 assembler/ELF/PE code
 ```
+
+### Optional GCC plugin
+
+`lucc` builds fine without it. On a GCC that supports plugins (normal Linux
+GCC), build `plugin/lu_opt.so` with `make -C plugin`; `lucc` then auto-detects
+it. On Windows/MinGW GCC 16.2 only `make -C plugin check-object` is possible
+because `cc1.exe` exports no symbols to plugins. See `plugin/README.md`.
 
 ## Repository housekeeping
 

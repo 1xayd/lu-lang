@@ -56,6 +56,13 @@ const cRuntime = `
 #include <unistd.h>
 #endif
 
+/* Set by lucc when compiling with the lu_opt GCC plugin. */
+#ifdef LU_PLUGIN
+#define LU_OPT_ATTR __attribute__((lu_optimize))
+#else
+#define LU_OPT_ATTR
+#endif
+
 typedef struct Str { int64_t len; unsigned char data[]; } Str;
 typedef struct Tbl Tbl;
 typedef struct Clo Clo;
@@ -1051,7 +1058,7 @@ func (g *cgen) cFuncSignature(fn *FuncInfo) string {
 	if fn.ReturnType.K == KNil || fn.ReturnType.K == KUnknown {
 		ret = "Val"
 	}
-	return fmt.Sprintf("static %s fn_%d(%s)", ret, fn.ID, strings.Join(params, ", "))
+	return fmt.Sprintf("static %s LU_OPT_ATTR fn_%d(%s)", ret, fn.ID, strings.Join(params, ", "))
 }
 
 func (g *cgen) cWrapProto(fn *FuncInfo) {
@@ -1628,15 +1635,21 @@ func (g *cgen) emitCompareValue(op string, lv string, lt Type, rv string, rt2 Ty
 		}
 		return res, Type{K: KBool}, nil
 	}
+	// Numeric comparisons are emitted as raw C operators; Lu spells
+	// inequality "~=", while C uses "!=".
+	cop := op
+	if cop == "~=" {
+		cop = "!="
+	}
 	if lt.K == KFloat || rt2.K == KFloat {
 		l := g.coerce(lv, lt, Type{K: KFloat})
 		r := g.coerce(rv, rt2, Type{K: KFloat})
-		g.line("%s = (%s %s %s);", res, l, op, r)
+		g.line("%s = (%s %s %s);", res, l, cop, r)
 		return res, Type{K: KBool}, nil
 	}
 	l := g.coerce(lv, lt, Type{K: KInt})
 	r := g.coerce(rv, rt2, Type{K: KInt})
-	g.line("%s = (%s %s %s);", res, l, op, r)
+	g.line("%s = (%s %s %s);", res, l, cop, r)
 	return res, Type{K: KBool}, nil
 }
 
@@ -2398,7 +2411,15 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		}
 		return nil
 	case *ast.IfStmt:
-		for i, cl := range s.Clauses {
+		if len(s.Clauses) == 0 {
+			return nil
+		}
+		// Each elseif condition is evaluated inside the else block of the
+		// previous clause. That keeps any temporaries declared while emitting
+		// the condition in the right C scope and preserves lazy evaluation.
+		var genClause func(i int) error
+		genClause = func(i int) error {
+			cl := s.Clauses[i]
 			cv, ct, err := g.emitExpr(cl.Cond)
 			if err != nil {
 				return err
@@ -2407,11 +2428,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 			if err != nil {
 				return err
 			}
-			if i == 0 {
-				g.line("if (%s) {", cc)
-			} else {
-				g.line("} else if (%s) {", cc)
-			}
+			g.line("if (%s) {", cc)
 			g.indent++
 			for _, b := range cl.Body {
 				if err := g.genStmt(b); err != nil {
@@ -2419,19 +2436,30 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 				}
 			}
 			g.indent--
-		}
-		if len(s.Else) > 0 {
-			g.line("} else {")
-			g.indent++
-			for _, b := range s.Else {
-				if err := g.genStmt(b); err != nil {
+			if i+1 < len(s.Clauses) {
+				g.line("} else {")
+				g.indent++
+				if err := genClause(i + 1); err != nil {
 					return err
 				}
+				g.indent--
+				g.line("}")
+			} else if len(s.Else) > 0 {
+				g.line("} else {")
+				g.indent++
+				for _, b := range s.Else {
+					if err := g.genStmt(b); err != nil {
+						return err
+					}
+				}
+				g.indent--
+				g.line("}")
+			} else {
+				g.line("}")
 			}
-			g.indent--
+			return nil
 		}
-		g.line("}")
-		return nil
+		return genClause(0)
 	case *ast.WhileStmt:
 		contL := g.newLabel()
 		breakL := g.newLabel()

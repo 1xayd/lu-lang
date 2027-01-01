@@ -17,6 +17,8 @@ a portable `.lubc` bytecode container (`build` / `runbytecode`).
   rebuilding benchmark binaries.
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
+- [plugin/README.md](plugin/README.md) — prototype Lu-specific GCC plugin
+  (`lu_optimize` attribute + GIMPLE loop-hint pass) and its build/status notes.
 
 ## Repository layout
 ```
@@ -184,6 +186,9 @@ Go ~2.35 MB. Best of 3 runs on Windows x64. Notes:
   rebuild commands.
 - `lucc` does not ship a forked GCC; it is a Lu-specific optimizing
   front-end/compiler driver that lowers optimized C to the host gcc/clang.
-  A GCC plugin was prototyped but cannot be loaded on this Windows/MinGW
-  toolchain because cc1.exe exports no symbols for plugins to resolve; it
-  would need a GCC rebuild/fork with exported plugin symbols or a Linux GCC.
+  A proper GCC plugin prototype lives in `plugin/`: it registers the
+  `lu_optimize` attribute emitted by Lu codegen and adds a GIMPLE pass that
+  feeds GCC loop-unroll/vectorization hints for Lu functions. It compiles
+  against GCC 16.2 plugin headers, but cannot be executed by MinGW's
+  `cc1.exe` because that binary exports no symbols for plugins to resolve;
+  run it with a Linux/plugin-capable GCC (see `plugin/README.md`).

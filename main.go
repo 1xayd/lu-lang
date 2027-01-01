@@ -272,14 +272,19 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 			lastErr = err
 			continue
 		}
-		args := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s", cpath, "-o", outPath, "-lm"}
+		pluginArgs := luPluginFlags()
+		args := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s"}
+		args = append(args, pluginArgs...)
+		args = append(args, cpath, "-o", outPath, "-lm")
 		cmd := exec.Command(cc, args...)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
 			return nil
 		}
 		// retry with a more conservative flag set (older compilers / architectures)
-		args = []string{"-O2", "-fwrapv", "-std=gnu11", cpath, "-o", outPath, "-lm"}
+		args = []string{"-O2", "-fwrapv", "-std=gnu11"}
+		args = append(args, pluginArgs...)
+		args = append(args, cpath, "-o", outPath, "-lm")
 		cmd = exec.Command(cc, args...)
 		out2, err2 := cmd.CombinedOutput()
 		if err2 == nil {
@@ -288,6 +293,41 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		return fmt.Errorf("C compiler %s failed: %v\n%s\n%s", cc, err, string(out), string(out2))
 	}
 	return fmt.Errorf("no C compiler found (tried gcc, cc, clang): %v", lastErr)
+}
+
+// luPluginFlags returns the compiler flags needed to load the optional
+// Lu-specific GCC plugin. Set LU_PLUGIN=/path/to/lu_opt.so (or .dll) to use a
+// specific build, or place lu_opt.so in plugin/ next to lucc (Unix-like hosts
+// only; Windows/MinGW cc1.exe cannot load API-calling GCC plugins). Set
+// LU_NO_PLUGIN=1 to disable plugin loading explicitly.
+func luPluginFlags() []string {
+	if os.Getenv("LU_NO_PLUGIN") != "" {
+		return nil
+	}
+	path := os.Getenv("LU_PLUGIN")
+	if path == "" {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		var candidates []string
+		if exe, err := os.Executable(); err == nil {
+			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "plugin", "lu_opt.so"))
+		}
+		candidates = append(candidates, filepath.Join("plugin", "lu_opt.so"))
+		for _, c := range candidates {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				path = c
+				break
+			}
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return []string{"-DLU_PLUGIN=1", "-fplugin=" + path}
 }
 
 func runProgram(prog *ir.Program, target string) error {

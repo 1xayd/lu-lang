@@ -106,12 +106,16 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 
 - Flags: `-O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11
   -fno-ident -s` (fallback `-O2 -fwrapv`).
-- A GCC plugin prototype was attempted. On this Windows MinGW GCC 16.2
-  toolchain, `cc1.exe` has no export table, so plugin DLLs cannot resolve GCC
-  internal symbols (`register_callback`, pass APIs). GCC plugin support would
-  require a GCC rebuild/fork with exported plugin symbols or a Linux GCC
-  toolchain. The compiler therefore relies on Lu-level optimizations + host C
-  compiler flags.
+- A proper GCC plugin prototype lives in `plugin/` (`lu_opt_plugin.cc`):
+  it registers the `lu_optimize` attribute emitted on Lu-generated functions
+  when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after `loopinit`
+  that sets unroll/vectorization hints on small innermost loops of marked
+  functions. `lucc` auto-loads `plugin/lu_opt.so` on Unix-like hosts (or via
+  `LU_PLUGIN=`). On this Windows MinGW GCC 16.2 toolchain, `cc1.exe` has no
+  PE export table, so the plugin can be compile-checked against the headers
+  (`make -C plugin check-object`) but cannot be loaded by `cc1.exe`; run it
+  with a Linux/plugin-capable GCC or a GCC rebuilt with exported symbols.
+  See `plugin/README.md`.
 
 ## Benchmarks
 
