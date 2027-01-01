@@ -88,7 +88,7 @@ local buf = buffer.new(4)
 buffer.set_i32(buf, 0, 777)
 print("buf", buffer.get_i32(buf, 0), #buf)
 `)
-	want := "geo\t3.000000\t12.000000\t1.000000\t10.000000\nutil\t2.000000\t20.000000\nbuf\t777.000000\t4.000000"
+	want := "geo\t3.741657\t12.000000\t1.000000\t10.000000\nutil\t2.000000\t20.000000\nbuf\t777.000000\t4.000000"
 
 	out, errb, err := runCaptured(t, "", lucc, "", "run", dir)
 	if err != nil {

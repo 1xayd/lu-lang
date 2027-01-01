@@ -2,8 +2,11 @@ package codegen
 
 import (
 	"fmt"
+	"hash/fnv"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -24,10 +27,17 @@ type Project struct {
 	MainFile     string
 	MainRequires map[string]string
 	Modules      []ModuleSource
+	RootDir      string // absolute directory containing the entry file
 	Debug        bool
 	Trace        bool
 	Interactive  bool
 	Breakpoints  []DebugBreakpoint
+}
+
+// foldModuleCase reports whether file identities and module IDs for goos must
+// be compared case-insensitively (Windows and macOS default filesystems).
+func foldModuleCase(goos string) bool {
+	return goos == "windows" || goos == "darwin"
 }
 
 // ResolveEntryPath accepts a .lu file or a directory containing main.lu.
@@ -48,13 +58,25 @@ func ResolveEntryPath(path string) (string, error) {
 
 type moduleLoader struct {
 	rootDir string
+	fold    bool
 	byPath  map[string]*ModuleSource
 	seen    map[string]bool
 	loading map[string]bool
 	order   []string
 }
 
-func (ml *moduleLoader) resolveName(raw, fromDir string) (path string, id string, err error) {
+// key canonicalises a file path for identity/caching on case-insensitive
+// filesystems (Windows/macOS), so require("X") and require("x") resolve to the
+// same module and execute it once.
+func (ml *moduleLoader) key(absPath string) string {
+	k := filepath.Clean(absPath)
+	if ml.fold {
+		k = strings.ToLower(k)
+	}
+	return k
+}
+
+func (ml *moduleLoader) resolveName(raw, fromDir string) (string, string, error) {
 	if raw == "" {
 		return "", "", fmt.Errorf("empty module name")
 	}
@@ -68,20 +90,26 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (path string, id string
 		}
 	}
 	slashRaw := filepath.FromSlash(raw)
+	dotted := ""
+	hasDotted := strings.Contains(raw, ".") && !strings.HasSuffix(strings.ToLower(raw), ".lu")
+	if hasDotted {
+		// Lua-style dotted module names -> nested paths.
+		dotted = filepath.FromSlash(strings.ReplaceAll(raw, ".", "/"))
+	}
+	rawNoExt := strings.TrimSuffix(slashRaw, ".lu")
+	// Resolution order (relative to the requiring file's directory first, then
+	// the project root): 1. name.lu, 2. dotted name as nested path,
+	// 3. name/init.lu.
 	addBase(filepath.Join(fromDir, slashRaw))
-	addBase(filepath.Join(ml.rootDir, slashRaw))
-	// Lua-style dotted module names -> nested paths.
-	if strings.Contains(raw, ".") && !strings.HasSuffix(strings.ToLower(raw), ".lu") {
-		dotted := filepath.FromSlash(strings.ReplaceAll(raw, ".", "/"))
+	if hasDotted {
 		addBase(filepath.Join(fromDir, dotted))
+	}
+	cands = append(cands, filepath.Join(fromDir, rawNoExt, "init.lu"))
+	addBase(filepath.Join(ml.rootDir, slashRaw))
+	if hasDotted {
 		addBase(filepath.Join(ml.rootDir, dotted))
 	}
-	// folder/init.lu fallback
-	rawNoExt := strings.TrimSuffix(slashRaw, ".lu")
-	cands = append(cands,
-		filepath.Join(fromDir, rawNoExt, "init.lu"),
-		filepath.Join(ml.rootDir, rawNoExt, "init.lu"),
-	)
+	cands = append(cands, filepath.Join(ml.rootDir, rawNoExt, "init.lu"))
 	for _, c := range cands {
 		st, serr := os.Stat(c)
 		if serr == nil && !st.IsDir() {
@@ -95,6 +123,9 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (path string, id string
 			}
 			rel = filepath.ToSlash(rel)
 			rel = strings.TrimSuffix(rel, ".lu")
+			if ml.fold {
+				rel = strings.ToLower(rel)
+			}
 			return abs, rel, nil
 		}
 	}
@@ -102,22 +133,23 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (path string, id string
 }
 
 func (ml *moduleLoader) loadFile(absPath, id string) error {
-	if ml.seen[absPath] {
+	k := ml.key(absPath)
+	if ml.seen[k] {
 		return nil
 	}
-	if ml.loading[absPath] {
+	if ml.loading[k] {
 		return nil // circular references are caught at runtime
 	}
-	ml.loading[absPath] = true
+	ml.loading[k] = true
 	srcBytes, err := os.ReadFile(absPath)
 	if err != nil {
-		ml.loading[absPath] = false
+		ml.loading[k] = false
 		return err
 	}
 	src := string(srcBytes)
 	prog, err := ParseSource(src)
 	if err != nil {
-		ml.loading[absPath] = false
+		ml.loading[k] = false
 		return fmt.Errorf("%s: %w", absPath, err)
 	}
 	reqs := map[string]string{}
@@ -125,19 +157,19 @@ func (ml *moduleLoader) loadFile(absPath, id string) error {
 	for _, raw := range names {
 		p, depID, err := ml.resolveName(raw, filepath.Dir(absPath))
 		if err != nil {
-			ml.loading[absPath] = false
+			ml.loading[k] = false
 			return fmt.Errorf("%s: %w", absPath, err)
 		}
 		reqs[raw] = depID
 		if err := ml.loadFile(p, depID); err != nil {
-			ml.loading[absPath] = false
+			ml.loading[k] = false
 			return err
 		}
 	}
-	ml.byPath[absPath] = &ModuleSource{ID: id, Src: src, Requires: reqs}
-	ml.seen[absPath] = true
-	ml.loading[absPath] = false
-	ml.order = append(ml.order, absPath)
+	ml.byPath[k] = &ModuleSource{ID: id, Src: src, Requires: reqs}
+	ml.seen[k] = true
+	ml.loading[k] = false
+	ml.order = append(ml.order, k)
 	return nil
 }
 
@@ -159,6 +191,7 @@ func LoadProject(entryPath string) (*Project, error) {
 	rootDir := filepath.Dir(absEntry)
 	ml := &moduleLoader{
 		rootDir: rootDir,
+		fold:    foldModuleCase(runtime.GOOS),
 		byPath:  map[string]*ModuleSource{},
 		seen:    map[string]bool{},
 		loading: map[string]bool{},
@@ -166,7 +199,7 @@ func LoadProject(entryPath string) (*Project, error) {
 	// Discovery on the main source (not stored as a module).
 	mainProg, err := ParseSource(string(srcBytes))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", absEntry, err)
 	}
 	mainReqs := map[string]string{}
 	names := collectRequireNames(mainProg)
@@ -195,6 +228,7 @@ func LoadProject(entryPath string) (*Project, error) {
 		MainFile:     filepath.Base(entry),
 		MainRequires: mainReqs,
 		Modules:      mods,
+		RootDir:      rootDir,
 	}, nil
 }
 
@@ -214,10 +248,11 @@ func LoadProjectSource(src, baseDir string) (*Project, error) {
 	}
 	mainProg, err := ParseSource(src)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("main.lu: %w", err)
 	}
 	ml := &moduleLoader{
 		rootDir: absDir,
+		fold:    foldModuleCase(runtime.GOOS),
 		byPath:  map[string]*ModuleSource{},
 		seen:    map[string]bool{},
 		loading: map[string]bool{},
@@ -244,6 +279,7 @@ func LoadProjectSource(src, baseDir string) (*Project, error) {
 		MainFile:     "main.lu",
 		MainRequires: mainReqs,
 		Modules:      mods,
+		RootDir:      absDir,
 	}, nil
 }
 
@@ -569,30 +605,211 @@ func rewriteRequires(p *ast.Program, mapping map[string]string) error {
 	return nil
 }
 
+// tagModuleFuncs marks every function literal in a module AST (including
+// nested functions and desugared struct constructors) with the module ID so
+// debug frames, tracebacks and breakpoints identify the module source file.
+func tagModuleFuncs(prog *ast.Program, moduleID string) {
+	var walkExpr func(ast.Expr)
+	var walkStmt func(ast.Stmt)
+	var walkList func([]ast.Stmt)
+	walkList = func(stmts []ast.Stmt) {
+		for _, st := range stmts {
+			walkStmt(st)
+		}
+	}
+	walkExpr = func(e ast.Expr) {
+		if e == nil {
+			return
+		}
+		switch x := e.(type) {
+		case *ast.ParenExpr:
+			walkExpr(x.X)
+		case *ast.FuncLit:
+			if moduleID != "" {
+				x.ModuleID = moduleID
+			}
+			walkList(x.Body)
+		case *ast.CallExpr:
+			walkExpr(x.Callee)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *ast.MethodCallExpr:
+			walkExpr(x.X)
+			for _, a := range x.Args {
+				walkExpr(a)
+			}
+		case *ast.UnaryExpr:
+			walkExpr(x.X)
+		case *ast.BinaryExpr:
+			walkExpr(x.Left)
+			walkExpr(x.Right)
+		case *ast.IndexExpr:
+			walkExpr(x.X)
+			walkExpr(x.Index)
+		case *ast.TableLit:
+			for _, f := range x.Fields {
+				walkExpr(f.Key)
+				walkExpr(f.Value)
+			}
+		}
+	}
+	walkStmt = func(st ast.Stmt) {
+		if st == nil {
+			return
+		}
+		switch s := st.(type) {
+		case *ast.LocalStmt:
+			for _, v := range s.Values {
+				walkExpr(v)
+			}
+		case *ast.LocalFuncStmt:
+			walkExpr(s.Func)
+		case *ast.FuncDeclStmt:
+			walkExpr(s.Target)
+			walkExpr(s.Func)
+		case *ast.AssignStmt:
+			for _, t := range s.Targets {
+				walkExpr(t)
+			}
+			for _, v := range s.Values {
+				walkExpr(v)
+			}
+		case *ast.ExprStmt:
+			walkExpr(s.X)
+		case *ast.ReturnStmt:
+			for _, v := range s.Values {
+				walkExpr(v)
+			}
+		case *ast.GroupStmt:
+			walkList(s.Stmts)
+		case *ast.DoStmt:
+			walkList(s.Body)
+		case *ast.WhileStmt:
+			walkExpr(s.Cond)
+			walkList(s.Body)
+		case *ast.RepeatStmt:
+			walkList(s.Body)
+			walkExpr(s.Cond)
+		case *ast.ForNumStmt:
+			walkExpr(s.Start)
+			walkExpr(s.Limit)
+			walkExpr(s.Step)
+			walkList(s.Body)
+		case *ast.ForInStmt:
+			walkExpr(s.Table)
+			walkList(s.Body)
+		case *ast.IfStmt:
+			for _, c := range s.Clauses {
+				walkExpr(c.Cond)
+				walkList(c.Body)
+			}
+			walkList(s.Else)
+		}
+	}
+	walkList(prog.Stmts)
+}
+
+// startsWithPosPrefix reports whether msg begins with "line:col:" so that a
+// file prefix can be glued directly in front of it ("m.lu:6:13: ...").
+func startsWithPosPrefix(msg string) bool {
+	i := 0
+	for i < len(msg) && msg[i] >= '0' && msg[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(msg) || msg[i] != ':' {
+		return false
+	}
+	i++
+	j := i
+	for j < len(msg) && msg[j] >= '0' && msg[j] <= '9' {
+		j++
+	}
+	return j > i && j < len(msg) && msg[j] == ':'
+}
+
+// prefixDiag adds source file context to a diagnostic that lacks it, without
+// duplicating a prefix the resolver already added.
+func prefixDiag(file string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if file == "" {
+		file = "main.lu"
+	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, file+":") {
+		return err
+	}
+	if startsWithPosPrefix(msg) {
+		return fmt.Errorf("%s:%s", file, msg)
+	}
+	return fmt.Errorf("%s: %w", file, err)
+}
+
+func validateMainUnit(file string, prog *ast.Program) error {
+	full, err := withPrelude(prog)
+	if err != nil {
+		return err
+	}
+	if _, err := ResolveProgram(full); err != nil {
+		return prefixDiag(file, err)
+	}
+	return nil
+}
+
+func validateModuleUnit(id string, prog *ast.Program) error {
+	// Modules are executed as a function body in the combined program, so
+	// wrap them the same way (allows top-level `return`).
+	wrap := &ast.Program{Stmts: []ast.Stmt{
+		&ast.LocalFuncStmt{Line: 0, Name: "__lu_validate_module", Func: &ast.FuncLit{Line: 0, Body: prog.Stmts, ModuleID: id}},
+	}}
+	full, err := withPrelude(wrap)
+	if err != nil {
+		return err
+	}
+	if _, err := ResolveProgram(full); err != nil {
+		return prefixDiag(id+".lu", err)
+	}
+	return nil
+}
+
 // combined builds the single AST program (module loader functions first, then
 // main statements) and rewrites require() arguments to canonical module IDs.
 func (p *Project) combined() (*ast.Program, []EmbeddedModuleRef, error) {
+	mainFile := p.MainFile
+	if mainFile == "" {
+		mainFile = "main.lu"
+	}
 	mainProg, err := ParseSource(p.Main)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, prefixDiag(mainFile, err)
 	}
 	if err := rewriteRequires(mainProg, p.MainRequires); err != nil {
+		return nil, nil, prefixDiag(mainFile, err)
+	}
+	if err := validateMainUnit(mainFile, mainProg); err != nil {
 		return nil, nil, err
 	}
 	prog := &ast.Program{}
 	var refs []EmbeddedModuleRef
 	for i, mod := range p.Modules {
+		modFile := mod.ID + ".lu"
 		modProg, err := ParseSource(mod.Src)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", mod.ID, err)
+			return nil, nil, prefixDiag(modFile, err)
 		}
 		if err := rewriteRequires(modProg, mod.Requires); err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", mod.ID, err)
+			return nil, nil, prefixDiag(modFile, err)
 		}
-		fn := &ast.FuncLit{Line: 1, Body: modProg.Stmts, ModuleID: mod.ID}
+		tagModuleFuncs(modProg, mod.ID)
+		if err := validateModuleUnit(mod.ID, modProg); err != nil {
+			return nil, nil, err
+		}
+		fn := &ast.FuncLit{Line: 0, Body: modProg.Stmts, ModuleID: mod.ID}
 		name := fmt.Sprintf("__lu_module_%d", i)
 		prog.Stmts = append(prog.Stmts, &ast.LocalFuncStmt{
-			Line: 1,
+			Line: 0,
 			Name: name,
 			Func: fn,
 		})
@@ -608,8 +825,10 @@ func CheckProject(p *Project) error {
 	if err != nil {
 		return err
 	}
-	_, err = ResolveProgram(prog)
-	return err
+	if _, err := ResolveProgram(prog); err != nil {
+		return prefixDiag(p.MainFile, err)
+	}
+	return nil
 }
 
 // CompileProjectToC compiles a project (main + modules) to a single C file
@@ -619,23 +838,32 @@ func CompileProjectToC(p *Project) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return CompileASTToC(prog, CompileOptions{Debug: p.Debug, File: p.MainFile, EmbeddedModules: refs, Trace: p.Trace, Interactive: p.Interactive, Breakpoints: p.Breakpoints})
+	csrc, err := CompileASTToC(prog, CompileOptions{Debug: p.Debug, File: p.MainFile, EmbeddedModules: refs, Trace: p.Trace, Interactive: p.Interactive, Breakpoints: p.Breakpoints})
+	if err != nil {
+		return "", prefixDiag(p.MainFile, err)
+	}
+	return csrc, nil
 }
 
 // CompileModuleToC compiles one module into a standalone shared-library unit.
 // The resulting C file exports lu_module_init() and lu_module_sethost().
 func CompileModuleToC(mod ModuleSource, opts CompileOptions) (string, error) {
+	modFile := mod.ID + ".lu"
 	modProg, err := ParseSource(mod.Src)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", mod.ID, err)
+		return "", prefixDiag(modFile, err)
 	}
 	if err := rewriteRequires(modProg, mod.Requires); err != nil {
-		return "", fmt.Errorf("%s: %w", mod.ID, err)
+		return "", prefixDiag(modFile, err)
 	}
-	fn := &ast.FuncLit{Line: 1, Body: modProg.Stmts, ModuleID: mod.ID}
-	call := &ast.CallExpr{Line: 1, Callee: fn}
+	tagModuleFuncs(modProg, mod.ID)
+	if err := validateModuleUnit(mod.ID, modProg); err != nil {
+		return "", err
+	}
+	fn := &ast.FuncLit{Line: 0, Body: modProg.Stmts, ModuleID: mod.ID}
+	call := &ast.CallExpr{Line: 0, Callee: fn}
 	prog := &ast.Program{Stmts: []ast.Stmt{
-		&ast.LocalStmt{Line: 1, Names: []string{"__lu_module_result"}, Values: []ast.Expr{call}},
+		&ast.LocalStmt{Line: 0, Names: []string{"__lu_module_result"}, Values: []ast.Expr{call}},
 	}}
 	opts.ModuleMode = true
 	opts.ModuleID = mod.ID
@@ -644,20 +872,31 @@ func CompileModuleToC(mod ModuleSource, opts CompileOptions) (string, error) {
 	if opts.File == "" || opts.File == "main.lu" {
 		opts.File = mod.ID + ".lu"
 	}
-	return CompileASTToC(prog, opts)
+	csrc, err := CompileASTToC(prog, opts)
+	if err != nil {
+		return "", prefixDiag(modFile, err)
+	}
+	return csrc, nil
 }
 
 // CompileProjectMainDLLToC compiles only the main chunk of a project; every
 // require() is routed to the registered module shared libraries.
 func CompileProjectMainDLLToC(p *Project, refs []ModuleDLLRef) (string, error) {
+	mainFile := p.MainFile
+	if mainFile == "" {
+		mainFile = "main.lu"
+	}
 	mainProg, err := ParseSource(p.Main)
 	if err != nil {
-		return "", err
+		return "", prefixDiag(mainFile, err)
 	}
 	if err := rewriteRequires(mainProg, p.MainRequires); err != nil {
+		return "", prefixDiag(mainFile, err)
+	}
+	if err := validateMainUnit(mainFile, mainProg); err != nil {
 		return "", err
 	}
-	return CompileASTToC(mainProg, CompileOptions{
+	csrc, err := CompileASTToC(mainProg, CompileOptions{
 		Debug:       p.Debug,
 		File:        p.MainFile,
 		DLLMode:     true,
@@ -666,10 +905,13 @@ func CompileProjectMainDLLToC(p *Project, refs []ModuleDLLRef) (string, error) {
 		Interactive: p.Interactive,
 		Breakpoints: p.Breakpoints,
 	})
+	if err != nil {
+		return "", prefixDiag(mainFile, err)
+	}
+	return csrc, nil
 }
 
-// ModuleDLLName returns the shared-library file name used for a module ID.
-func ModuleDLLName(id, goos string) string {
+func sanitizeModuleID(id string) string {
 	var sb strings.Builder
 	for _, r := range id {
 		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
@@ -683,14 +925,146 @@ func ModuleDLLName(id, goos string) string {
 	if name == "" {
 		name = "module"
 	}
+	return name
+}
+
+func moduleDLLExt(goos string) string {
 	switch goos {
 	case "windows":
-		return name + ".dll"
+		return ".dll"
 	case "darwin":
-		return name + ".dylib"
+		return ".dylib"
 	default:
-		return name + ".so"
+		return ".so"
 	}
+}
+
+// ModuleDLLName returns the shared-library file name used for a module ID.
+func ModuleDLLName(id, goos string) string {
+	return sanitizeModuleID(id) + moduleDLLExt(goos)
+}
+
+// ModuleDLLFileNames returns one shared-library file name per module in the
+// same order as mods. Lossy sanitisation can map distinct module IDs to the
+// same file name (a/b, a_b and a.b all sanitise to a_b); collisions are
+// detected case-insensitively and resolved deterministically by appending a
+// short FNV-1a hash of the canonical module ID, so distinct modules never
+// overwrite each other's DLL.
+func ModuleDLLFileNames(mods []ModuleSource, goos string) []string {
+	ext := moduleDLLExt(goos)
+	bases := make([]string, len(mods))
+	counts := map[string]int{}
+	for i, mod := range mods {
+		b := sanitizeModuleID(mod.ID)
+		bases[i] = b
+		counts[strings.ToLower(b)]++
+	}
+	names := make([]string, len(mods))
+	used := map[string]bool{}
+	for i, mod := range mods {
+		b := bases[i]
+		name := b
+		if counts[strings.ToLower(b)] > 1 {
+			h := fnv.New32a()
+			_, _ = h.Write([]byte(mod.ID))
+			name = fmt.Sprintf("%s_%08x", b, h.Sum32())
+		}
+		if used[strings.ToLower(name)] {
+			for n := 2; ; n++ {
+				cand := fmt.Sprintf("%s_%d", name, n)
+				if !used[strings.ToLower(cand)] {
+					name = cand
+					break
+				}
+			}
+		}
+		used[strings.ToLower(name)] = true
+		names[i] = name + ext
+	}
+	return names
+}
+
+// ResolveBreakpointFile maps a user-supplied breakpoint file (base name,
+// project-relative path, full path, backslash-separated Windows path, module
+// ID or module ID + ".lu") to the canonical name used by runtime debug frames
+// (the entry file's base name for main, "<module-ID>.lu" for modules).
+func (p *Project) ResolveBreakpointFile(file string) (string, bool) {
+	type knownFile struct {
+		runtime string
+		id      string
+		abs     string
+		base    string
+	}
+	fold := foldModuleCase(runtime.GOOS)
+	norm := func(s string) string {
+		if fold {
+			return strings.ToLower(s)
+		}
+		return s
+	}
+	mainFile := p.MainFile
+	if mainFile == "" {
+		mainFile = "main.lu"
+	}
+	known := []knownFile{{runtime: mainFile, base: path.Base(mainFile)}}
+	if p.RootDir != "" {
+		known[0].abs = filepath.ToSlash(filepath.Clean(filepath.Join(p.RootDir, mainFile)))
+	}
+	for _, m := range p.Modules {
+		rt := m.ID + ".lu"
+		k := knownFile{runtime: rt, id: m.ID, base: path.Base(rt)}
+		if p.RootDir != "" {
+			k.abs = filepath.ToSlash(filepath.Clean(filepath.Join(p.RootDir, filepath.FromSlash(rt))))
+		}
+		known = append(known, k)
+	}
+
+	raw := strings.ReplaceAll(strings.TrimSpace(file), "\\", "/")
+	if raw == "" {
+		return "", false
+	}
+	userClean := path.Clean(raw)
+	userBase := path.Base(userClean)
+	var absForms []string
+	fromSlash := filepath.FromSlash(raw)
+	if a, err := filepath.Abs(fromSlash); err == nil {
+		absForms = append(absForms, filepath.ToSlash(filepath.Clean(a)))
+	}
+	if p.RootDir != "" && !filepath.IsAbs(fromSlash) {
+		if a, err := filepath.Abs(filepath.Join(p.RootDir, fromSlash)); err == nil {
+			absForms = append(absForms, filepath.ToSlash(filepath.Clean(a)))
+		}
+	}
+	baseCount := map[string]int{}
+	for _, k := range known {
+		baseCount[norm(k.base)]++
+	}
+	bestIdx, bestScore := -1, 0
+	for i, k := range known {
+		score := 0
+		if norm(userClean) == norm(k.runtime) || (k.id != "" && norm(userClean) == norm(k.id)) {
+			score = 3
+		}
+		if score < 2 && k.abs != "" {
+			for _, af := range absForms {
+				if norm(af) == norm(k.abs) {
+					score = 2
+					break
+				}
+			}
+		}
+		if score == 0 && baseCount[norm(userBase)] == 1 && norm(userBase) == norm(k.base) {
+			score = 1
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = i
+		}
+	}
+	if bestScore > 0 && bestIdx >= 0 {
+		return known[bestIdx].runtime, true
+	}
+	return "", false
 }
 
 // CompileUnits is the driver/IR entry point.
