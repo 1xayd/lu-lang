@@ -112,15 +112,16 @@ type FuncInfo struct {
 	Body     []ast.Stmt // for main
 	IsMain   bool
 
-	Params      []*Symbol
-	VarargSym   *Symbol
-	Locals      []*Symbol
-	DeclSym     *Symbol // binding of the function's own declaration (for safe self-recursion)
-	DeclAssign  int     // AssignCount at declaration time
-	ReturnType  Type    // first return value
-	ReturnTypes []Type  // inferred type per return position
-	ReturnCount int     // static max number of returned values (>=1 for normal functions)
-	Multi       bool    // true when the function uses the Ret multi-value ABI
+	Params        []*Symbol
+	VarargSym     *Symbol
+	Locals        []*Symbol
+	DeclSym       *Symbol // binding of the function's own declaration (for safe self-recursion)
+	DeclAssign    int     // AssignCount at declaration time
+	ReturnType    Type    // first return value
+	ReturnTypes   []Type  // inferred type per return position
+	ReturnCount   int     // static max number of returned values (>=1 for normal functions)
+	Multi         bool    // true when the function uses the Ret multi-value ABI
+	CanReturnZero bool    // true when the function may return zero values (bare return / fallthrough)
 
 	// Escaped is true when the function value is used outside direct calls
 	// (stored in a table/global, passed as a value, or a literal expression),
@@ -717,6 +718,31 @@ func (r *resolver) resolveFuncLitExpr(lit *ast.FuncLit, name string) *FuncInfo {
 	return r.resolveFunc(lit, name)
 }
 
+// funcTargetName derives a readable display name for `function a.b.c()` and
+// `function T:m()` declarations whose target is not a plain variable.
+func funcTargetName(e ast.Expr) string {
+	switch t := e.(type) {
+	case *ast.Var:
+		return t.Name
+	case *ast.ParenExpr:
+		return funcTargetName(t.X)
+	case *ast.IndexExpr:
+		key := ""
+		if sl, ok := t.Index.(*ast.StringLit); ok {
+			key = sl.Value
+		}
+		base := funcTargetName(t.X)
+		if key == "" {
+			return base
+		}
+		if base == "" {
+			return key
+		}
+		return base + "." + key
+	}
+	return ""
+}
+
 func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 	switch s := st.(type) {
 	case *ast.LocalStmt:
@@ -753,6 +779,8 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		name := ""
 		if sym != nil {
 			name = sym.Name
+		} else {
+			name = funcTargetName(s.Target)
 		}
 		fi := r.resolveFunc(s.Func, name)
 		if fi != nil && sym != nil {
@@ -1016,7 +1044,7 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 	case *ast.CallExpr:
 		if name := r.builtinCallName(fn, x); name != "" {
 			switch name {
-			case "table.unpack", "thread.join":
+			case "table.unpack", "thread.join", "thread.with":
 				return nil, true
 			case "select":
 				if len(x.Args) > 0 {
@@ -1058,6 +1086,56 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 		return nil, true
 	}
 	return []Type{r.inferExpr(fn, e)}, false
+}
+
+// exprCanReturnZero reports whether an expression used directly as a return
+// value (or sole call argument) may produce zero values rather than one nil.
+func (r *resolver) exprCanReturnZero(fn *FuncInfo, e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.ParenExpr:
+		return false
+	case *ast.Vararg:
+		return true
+	case *ast.CallExpr:
+		if name := r.builtinCallName(fn, x); name != "" {
+			switch name {
+			case "table.unpack", "thread.join", "thread.with":
+				return true
+			case "select":
+				if len(x.Args) > 0 {
+					if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+		ct := r.exprType(fn, x.Callee)
+		if ct.K == KFunc && ct.Fn != nil {
+			return ct.Fn.CanReturnZero
+		}
+		return false
+	case *ast.MethodCallExpr:
+		return false
+	}
+	return false
+}
+
+// lastArgExpands reports whether a static call argument list expands its last
+// expression to multiple (or zero) values.
+func (r *resolver) lastArgExpands(fn *FuncInfo, args []ast.Expr) bool {
+	if len(args) == 0 {
+		return false
+	}
+	last := args[len(args)-1]
+	switch last.(type) {
+	case *ast.CallExpr, *ast.MethodCallExpr, *ast.Vararg:
+	default:
+		return false
+	}
+	ts, unbounded := r.inferLastValueTypes(fn, last)
+	return unbounded || len(ts) > 1 || r.exprCanReturnZero(fn, last)
 }
 
 // returnValueShape expands one return expression list into per-position types
@@ -1107,6 +1185,7 @@ func (r *resolver) computeReturnShapes() {
 			n     int
 		}
 		var rets []retInfo
+		zeroRet := false
 		var walkStmt func(st ast.Stmt)
 		var walkList func(stmts []ast.Stmt)
 		walkList = func(stmts []ast.Stmt) {
@@ -1117,6 +1196,9 @@ func (r *resolver) computeReturnShapes() {
 		walkStmt = func(st ast.Stmt) {
 			switch s := st.(type) {
 			case *ast.ReturnStmt:
+				if len(s.Values) == 0 || (len(s.Values) == 1 && r.exprCanReturnZero(fn, s.Values[0])) {
+					zeroRet = true
+				}
 				ts, unbounded := r.returnValueShape(fn, s.Values)
 				if unbounded {
 					rets = append(rets, retInfo{n: maxReturnValues})
@@ -1152,10 +1234,11 @@ func (r *resolver) computeReturnShapes() {
 		walkList(body)
 		falls := blockFallsThrough(body)
 		if falls {
+			zeroRet = true
 			rets = append(rets, retInfo{types: []Type{{K: KNil}}, n: 1})
 		}
 		maxN := 1
-		multi := false
+		multi := zeroRet
 		for _, ri := range rets {
 			if ri.n > maxN {
 				maxN = ri.n
@@ -1196,14 +1279,16 @@ func (r *resolver) computeReturnShapes() {
 			fn.ReturnTypes = types
 			fn.ReturnCount = maxN
 			fn.Multi = multi
+			fn.CanReturnZero = zeroRet
 			fn.ReturnType = types[0]
 			r.changed = true
 			continue
 		}
-		if fn.ReturnCount != maxN || fn.Multi != multi || len(fn.ReturnTypes) != len(types) {
+		if fn.ReturnCount != maxN || fn.Multi != multi || fn.CanReturnZero != zeroRet || len(fn.ReturnTypes) != len(types) {
 			fn.ReturnTypes = types
 			fn.ReturnCount = maxN
 			fn.Multi = multi
+			fn.CanReturnZero = zeroRet
 			fn.ReturnType = types[0]
 			r.changed = true
 			continue
@@ -2214,7 +2299,16 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		ts[i] = r.exprType(fn, a)
 	}
 	n := len(ts)
+	// A multi-value last argument expands to an unknown number of runtime
+	// arguments, so static arity checks only apply to the fixed prefix.
+	expandable := r.lastArgExpands(fn, args)
 	arity := func(lo, hi int) error {
+		if expandable && n > 0 {
+			if hi >= 0 && n-1 > hi {
+				return fmt.Errorf("type error: %s expects at most %d argument(s), got %d", name, hi, n-1)
+			}
+			return nil
+		}
 		if n < lo || (hi >= 0 && n > hi) {
 			if lo == hi {
 				return fmt.Errorf("type error: %s expects %d argument(s), got %d", name, lo, n)
@@ -2227,12 +2321,18 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		return nil
 	}
 	num := func(i int) error {
+		if i >= len(ts) {
+			return nil
+		}
 		if !kindAllowed(ts[i], KInt, KFloat) {
 			return fmt.Errorf("type error: %s argument %d must be a number, got %s", name, i+1, ts[i])
 		}
 		return nil
 	}
 	integer := func(i int) error {
+		if i >= len(ts) {
+			return nil
+		}
 		// Float values are accepted in integer positions when they hold an
 		// exact integral value; the runtime conversion checks integrality and
 		// raises a clean error for fractional values.
@@ -2242,12 +2342,18 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		return nil
 	}
 	str := func(i int) error {
+		if i >= len(ts) {
+			return nil
+		}
 		if !kindAllowed(ts[i], KString) {
 			return fmt.Errorf("type error: %s argument %d must be a string, got %s", name, i+1, ts[i])
 		}
 		return nil
 	}
 	tbl := func(i int) error {
+		if i >= len(ts) {
+			return nil
+		}
 		if !kindAllowed(ts[i], KTable) {
 			return fmt.Errorf("type error: %s argument %d must be a table, got %s", name, i+1, ts[i])
 		}
