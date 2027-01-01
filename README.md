@@ -17,8 +17,8 @@ a portable `.lubc` bytecode container (`build` / `runbytecode`).
   rebuilding benchmark binaries.
 - [docs/GITHUB.md](docs/GITHUB.md) — step-by-step guide to installing Git/gh,
   pushing this repo to GitHub, and letting the agent update it later.
-- [plugin/README.md](plugin/README.md) — prototype Lu-specific GCC plugin
-  (`lu_optimize` attribute + GIMPLE loop-hint pass) and its build/status notes.
+- [plugin/README.md](plugin/README.md) — Lu-specific GCC plugin
+  (`lu_optimize` attribute + GIMPLE loop-hint pass), build/usage/status notes.
 
 ## Repository layout
 ```
@@ -187,8 +187,9 @@ Go ~2.35 MB. Best of 3 runs on Windows x64. Notes:
 - `lucc` does not ship a forked GCC; it is a Lu-specific optimizing
   front-end/compiler driver that lowers optimized C to the host gcc/clang.
   A proper GCC plugin prototype lives in `plugin/`: it registers the
-  `lu_optimize` attribute emitted by Lu codegen and adds a GIMPLE pass that
-  feeds GCC loop-unroll/vectorization hints for Lu functions. It compiles
-  against GCC 16.2 plugin headers, but cannot be executed by MinGW's
-  `cc1.exe` because that binary exports no symbols for plugins to resolve;
-  run it with a Linux/plugin-capable GCC (see `plugin/README.md`).
+  `lu_optimize` attribute emitted by Lu codegen and adds a GIMPLE pass after
+  `loopinit` that feeds GCC loop-unroll/vectorization hints for Lu functions
+  and `main`. It is built and loaded successfully with MSYS2 UCRT64 GCC 16.2
+  on Windows (and works with normal plugin-capable GCC on Unix); plain
+  WinLibs GCC lacks the required `cc1.exe.a`/plugin exports and is
+  auto-detected and skipped. See `plugin/README.md` and `LU_PLUGIN_ARGS`.

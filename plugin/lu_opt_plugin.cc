@@ -7,7 +7,7 @@
  * The pass finds loops in functions marked `lu_optimize` and feeds GCC's
  * loop optimizer Lu-specific hints:
  *   - innermost loops up to a configurable basic-block size get a preferred
- *     unroll factor (default 8, or 0 to leave GCC's heuristic alone);
+ *     unroll factor (default 16, or 0 to leave GCC's heuristic alone);
  *   - loops get force_vectorize so the vectorizer tries harder on Lu loops;
  *   - loops above the size limit are left untouched to avoid code bloat.
  *
@@ -38,13 +38,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int plugin_is_GPL_compatible;
 
 static const char *const lu_plugin_name = "lu_opt";
 
 /* Configurable pass parameters (plugin arguments).  */
 static bool lu_verbose = false;
-static unsigned short lu_unroll = 8;
+static unsigned short lu_unroll = 16;
 static unsigned lu_max_nodes = 8;
 static bool lu_vectorize = true;
 
@@ -202,6 +205,9 @@ parse_bool_arg (const char *value, bool fallback)
   return fallback;
 }
 
+#ifdef _WIN32
+__declspec(dllexport)
+#endif
 int
 plugin_init (struct plugin_name_args *plugin_info,
              struct plugin_gcc_version *version)

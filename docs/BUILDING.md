@@ -153,16 +153,18 @@ See `bench/README.md` for the complete command list.
 ├── examples/                    standalone demo programs
 ├── bench/                       benchmark sources grouped by language
 ├── docs/                        language, stdlib, runtime, build, GitHub guides
-├── plugin/                      Lu-specific GCC plugin prototype (GIMPLE pass)
+├── plugin/                      Lu-specific GCC plugin (attribute + GIMPLE pass)
 └── legacy/assembler/            old unused x86-64 assembler/ELF/PE code
 ```
 
 ### Optional GCC plugin
 
-`lucc` builds fine without it. On a GCC that supports plugins (normal Linux
-GCC), build `plugin/lu_opt.so` with `make -C plugin`; `lucc` then auto-detects
-it. On Windows/MinGW GCC 16.2 only `make -C plugin check-object` is possible
-because `cc1.exe` exports no symbols to plugins. See `plugin/README.md`.
+`lucc` builds fine without it. On plugin-capable GCC (normal Linux GCC, or
+MSYS2 UCRT64 GCC with `mingw-w64-ucrt-x86_64-gcc-plugin`), build
+`plugin/lu_opt.so` / `plugin/lu_opt.dll` with `make -C plugin`; `lucc` then
+auto-detects it (or set `LU_PLUGIN=/path` and `LU_PLUGIN_ARGS=...`).
+Plain WinLibs MinGW lacks `plugin/cc1.exe.a` and exported cc1 symbols; `lucc`
+detects that and compiles without the plugin. See `plugin/README.md`.
 
 ## Repository housekeeping
 

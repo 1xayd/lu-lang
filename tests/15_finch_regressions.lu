@@ -1,0 +1,72 @@
+-- Regression tests for the eight Finch-reported Lu issues.
+
+-- 01: array growth must migrate a hash-stored integer key into the array.
+local t1 = {}
+t1[1025] = "keep"
+t1[1] = "a"
+t1[2] = "b"
+t1[1026] = "c"
+print(t1[1025])
+
+-- 02: migrating/replacing a hash key must not leave a duplicate in pairs().
+local t2 = {}
+t2[1025] = "old"
+t2[1] = "first"
+t2[1025] = "new"
+for k, v in pairs(t2) do
+    if k == 1025 then print(v) end
+end
+
+-- 03: integer key 0 is stored in the hash part and must be readable.
+local t3 = {}
+t3[0] = "zero"
+print(t3[0])
+for k, v in pairs(t3) do print(v) end
+
+-- 04: dynamic numeric comparisons must not lose int64 precision.
+local a = 9007199254740992
+local b = a + 1
+local t4 = {a, b}
+print(a == b, a < b)
+print(t4[1] == t4[2], t4[1] < t4[2])
+
+-- 05: multiple assignment must snapshot all right-hand sides before writing.
+local x, y = 1, 2
+x, y = y, x
+print(x, y)
+
+-- 06: float modulo sign follows the divisor, both statically and dynamically.
+print((-5.5) % 2.0, 5.5 % (-2.0))
+local mt = {-5.5, 2.0}
+print(mt[1] % mt[2], mt[1] % (-2.0))
+
+-- 07: numerically equal int and float keys must address the same entry.
+local t7 = {}
+t7[1] = "one"
+t7[2000] = "two"
+print(1 == 1.0, t7[1.0], t7[2000.0])
+
+-- 08: table constructors follow the same bounded array-extension rule as writes.
+local a8 = {[3] = 9}
+local b8 = {}
+b8[3] = 9
+print(#a8, #b8)
+
+-- 09: boolean vs number equality is false for both literals and dynamic values.
+local t9 = {false, true}
+print(false == 0, true == 1)
+print(t9[1] == 0, t9[2] == 1)
+
+-- EXPECT: keep
+-- EXPECT: new
+-- EXPECT: zero
+-- EXPECT: zero
+-- EXPECT: false	true
+-- EXPECT: false	true
+-- EXPECT: 2.000000	1.000000
+-- EXPECT: 0.500000	-0.500000
+-- EXPECT: 0.500000	-1.500000
+-- EXPECT: true	one	two
+-- EXPECT: 3.000000	3.000000
+-- EXPECT: false	false
+-- EXPECT: false	false

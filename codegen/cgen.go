@@ -315,12 +315,45 @@ static int64_t rt_str_find(Str* h, Str* n) {
     return -1;
 }
 
+static int rt_cmp_if(int64_t i, double f) {
+    if (isnan(f)) return 2;
+    if (f >= 9223372036854775808.0) return -1;
+    if (f < -9223372036854775808.0) return 1;
+    if (f == floor(f)) {
+        int64_t fi = (int64_t)f;
+        return (i > fi) - (i < fi);
+    }
+    if (f > 0.0) {
+        int64_t fi = (int64_t)floor(f);
+        return i <= fi ? -1 : 1;
+    }
+    int64_t fi = (int64_t)ceil(f);
+    return i >= fi ? 1 : -1;
+}
+static int rt_cmp_num(Val a, Val b) {
+    if (a.tag == T_INT && b.tag == T_INT) return (a.u.i > b.u.i) - (a.u.i < b.u.i);
+    if (a.tag == T_FLOAT && b.tag == T_FLOAT) {
+        if (isnan(a.u.f) || isnan(b.u.f)) return 2;
+        return (a.u.f > b.u.f) - (a.u.f < b.u.f);
+    }
+    if (a.tag == T_INT) return rt_cmp_if(a.u.i, b.u.f);
+    int r = rt_cmp_if(b.u.i, a.u.f);
+    return r == 2 ? 2 : -r;
+}
+static Val rt_norm_key(Val k) {
+    if (k.tag == T_FLOAT) {
+        double f = k.u.f;
+        if (isfinite(f) && f == floor(f) && f >= -9223372036854775808.0 && f < 9223372036854775808.0)
+            return rt_box_int((int64_t)f);
+    }
+    return k;
+}
 static int rt_key_eq(Val a, Val b) {
+    if ((a.tag == T_INT || a.tag == T_FLOAT) && (b.tag == T_INT || b.tag == T_FLOAT))
+        return rt_cmp_num(a, b) == 0;
     if (a.tag != b.tag) return 0;
     switch (a.tag) {
     case T_NIL: return 1;
-    case T_INT: return a.u.i == b.u.i;
-    case T_FLOAT: return a.u.f == b.u.f;
     case T_BOOL: return a.u.b == b.u.b;
     case T_STR: return rt_str_eq(a.u.s, b.u.s);
     case T_TABLE: return a.u.t == b.u.t;
@@ -351,38 +384,18 @@ static void rt_tbl_grow_hash(Tbl* t) {
     }
     t->hash = ne; t->hcap = nc;
 }
-static void rt_tbl_set(Tbl* t, Val k, Val v) {
-    if (k.tag == T_INT && k.u.i >= 1) {
-        int64_t kk = k.u.i;
-        if (kk <= t->arrlen) { t->arr[kk-1] = v; return; }
-        if (kk == t->arrlen + 1) {
-            if (t->arrlen == t->arrcap) {
-                int64_t nc = t->arrcap ? t->arrcap * 2 : 8;
-                Val* na = (Val*)gc_realloc(t->arr, (size_t)nc * sizeof(Val));
-                t->arr = na; t->arrcap = nc;
-            }
-            t->arr[t->arrlen++] = v; return;
-        }
+static void rt_tbl_rebuild_hash(Tbl* t) {
+    if (!t->hcap || t->hcount == 0) return;
+    Entry* ne = (Entry*)gc_calloc((size_t)t->hcap, sizeof(Entry));
+    for (int64_t i=0;i<t->hcap;i++) {
+        Entry e = t->hash[i];
+        if (e.key.tag == T_NIL) continue;
+        uint64_t h = rt_key_hash(e.key);
+        int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+        while (ne[idx].key.tag != T_NIL) idx = (idx + 1) & (t->hcap - 1);
+        ne[idx] = e;
     }
-    if (k.tag == T_NIL) return;
-    if (!t->hcap || (t->hcount + 1) * 2 > t->hcap) rt_tbl_grow_hash(t);
-    uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
-    while (t->hash[idx].key.tag != T_NIL) {
-        if (rt_key_eq(t->hash[idx].key, k)) { t->hash[idx].val = v; return; }
-        idx = (idx + 1) & (t->hcap - 1);
-    }
-    t->hash[idx].key = k; t->hash[idx].val = v; t->hcount++;
-}
-static Val rt_tbl_get(Tbl* t, Val k) {
-    if (k.tag == T_INT && k.u.i >= 1 && k.u.i <= t->arrlen) return t->arr[k.u.i - 1];
-    if (k.tag == T_NIL || !t->hcap) return rt_nil();
-    uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
-    for (int64_t c=0;c<t->hcap;c++) {
-        if (t->hash[idx].key.tag == T_NIL) return rt_nil();
-        if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
-        idx = (idx + 1) & (t->hcap - 1);
-    }
-    return rt_nil();
+    t->hash = ne;
 }
 static void rt_tbl_grow_arr(Tbl* t, int64_t need) {
     int64_t nc = t->arrcap ? t->arrcap : 8;
@@ -391,27 +404,34 @@ static void rt_tbl_grow_arr(Tbl* t, int64_t need) {
     if (t->arr && t->arrlen) memcpy(na, t->arr, (size_t)t->arrlen * sizeof(Val));
     t->arr = na; t->arrcap = nc;
 }
-/* Specialized integer-key fast paths used by generated code. */
-static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k) {
-    if (k >= 1 && k <= t->arrlen) return t->arr[k - 1];
-    if (k == 0 || !t->hcap) return rt_nil();
-    uint64_t h = (uint64_t)k * 11400714819323198485ull;
-    int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
-    for (int64_t c = 0; c < t->hcap; c++) {
-        Entry* e = &t->hash[idx];
-        if (e->key.tag == T_NIL) return rt_nil();
-        if (e->key.tag == T_INT && e->key.u.i == k) return e->val;
-        idx = (idx + 1) & mask;
+static void rt_tbl_migrate_hash(Tbl* t, int64_t oldlen, int64_t newlen) {
+    if (t->hcount <= 0 || !t->hcap) return;
+    int moved = 0;
+    for (int64_t i = 0; i < t->hcap; i++) {
+        Entry* e = &t->hash[i];
+        if (e->key.tag == T_INT) {
+            int64_t k = e->key.u.i;
+            if (k > oldlen && k <= newlen) {
+                t->arr[k - 1] = e->val;
+                e->key.tag = T_NIL;
+                t->hcount--;
+                moved = 1;
+            }
+        }
     }
-    return rt_nil();
+    if (moved) rt_tbl_rebuild_hash(t);
 }
+/* Specialized integer-key fast paths used by generated code. */
 static inline __attribute__((always_inline)) void rt_tbl_set_i(Tbl* t, int64_t k, Val v) {
     if (k >= 1) {
         if (k <= t->arrlen) { t->arr[k - 1] = v; return; }
         int64_t gap = k - t->arrlen;
         if (gap <= 1024) {
+            int64_t oldlen = t->arrlen;
             if (k > t->arrcap) rt_tbl_grow_arr(t, k);
-            while (t->arrlen < k) { t->arr[t->arrlen] = rt_nil(); t->arrlen++; }
+            for (int64_t i = oldlen; i < k; i++) t->arr[i] = rt_nil();
+            t->arrlen = k;
+            if (t->hcount > 0) rt_tbl_migrate_hash(t, oldlen, k);
             t->arr[k - 1] = v;
             return;
         }
@@ -427,6 +447,44 @@ static inline __attribute__((always_inline)) void rt_tbl_set_i(Tbl* t, int64_t k
     t->hash[idx].key = rt_box_int(k);
     t->hash[idx].val = v;
     t->hcount++;
+}
+static void rt_tbl_set(Tbl* t, Val k, Val v) {
+    k = rt_norm_key(k);
+    if (k.tag == T_INT) { rt_tbl_set_i(t, k.u.i, v); return; }
+    if (k.tag == T_NIL) return;
+    if (!t->hcap || (t->hcount + 1) * 4 > t->hcap * 3) rt_tbl_grow_hash(t);
+    uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+    while (t->hash[idx].key.tag != T_NIL) {
+        if (rt_key_eq(t->hash[idx].key, k)) { t->hash[idx].val = v; return; }
+        idx = (idx + 1) & (t->hcap - 1);
+    }
+    t->hash[idx].key = k; t->hash[idx].val = v;
+    t->hcount++;
+}
+static inline __attribute__((always_inline)) Val rt_tbl_get_i(Tbl* t, int64_t k) {
+    if (k >= 1 && k <= t->arrlen) return t->arr[k - 1];
+    if (!t->hcap) return rt_nil();
+    uint64_t h = (uint64_t)k * 11400714819323198485ull;
+    int64_t mask = t->hcap - 1, idx = (int64_t)(h & (uint64_t)mask);
+    for (int64_t c = 0; c < t->hcap; c++) {
+        Entry* e = &t->hash[idx];
+        if (e->key.tag == T_NIL) return rt_nil();
+        if (e->key.tag == T_INT && e->key.u.i == k) return e->val;
+        idx = (idx + 1) & mask;
+    }
+    return rt_nil();
+}
+static Val rt_tbl_get(Tbl* t, Val k) {
+    k = rt_norm_key(k);
+    if (k.tag == T_INT) return rt_tbl_get_i(t, k.u.i);
+    if (k.tag == T_NIL || !t->hcap) return rt_nil();
+    uint64_t h = rt_key_hash(k); int64_t idx = (int64_t)(h & (uint64_t)(t->hcap - 1));
+    for (int64_t c=0;c<t->hcap;c++) {
+        if (t->hash[idx].key.tag == T_NIL) return rt_nil();
+        if (rt_key_eq(t->hash[idx].key, k)) return t->hash[idx].val;
+        idx = (idx + 1) & (t->hcap - 1);
+    }
+    return rt_nil();
 }
 static void rt_tbl_insert(Tbl* t, Val v) { rt_tbl_set(t, rt_box_int(t->arrlen + 1), v); }
 static Val rt_tbl_remove(Tbl* t) {
@@ -457,21 +515,27 @@ static Val rt_sub(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) return rt_bo
 static Val rt_mul(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) return rt_box_int(a.u.i * b.u.i); return rt_box_float(rt_num_d(a) * rt_num_d(b)); }
 static Val rt_div(Val a, Val b) { return rt_box_float(rt_num_d(a) / rt_num_d(b)); }
 static Val rt_idiv(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) { int64_t x=a.u.i, y=b.u.i; if (!y) rt_die_msg("division by zero"); int64_t q=x/y; if ((x%y)!=0 && ((x<0)!=(y<0))) q--; return rt_box_int(q); } return rt_box_float(floor(rt_num_d(a)/rt_num_d(b))); }
-static Val rt_mod(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) { int64_t x=a.u.i, y=b.u.i; if (!y) rt_die_msg("division by zero"); int64_t r=x%y; if (r!=0 && ((r<0)!=(y<0))) r+=y; return rt_box_int(r); } return rt_box_float(fmod(rt_num_d(a), rt_num_d(b))); }
+static double rt_fmod(double x, double y) {
+    double r = fmod(x, y);
+    if (r != 0.0 && ((r < 0.0) != (y < 0.0))) r += y;
+    if (r == 0.0) r = 0.0;
+    return r;
+}
+static Val rt_mod(Val a, Val b) { if (a.tag==T_INT && b.tag==T_INT) { int64_t x=a.u.i, y=b.u.i; if (!y) rt_die_msg("division by zero"); int64_t r=x%y; if (r!=0 && ((r<0)!=(y<0))) r+=y; return rt_box_int(r); } return rt_box_float(rt_fmod(rt_num_d(a), rt_num_d(b))); }
 static Val rt_pow(Val a, Val b) { return rt_box_float(pow(rt_num_d(a), rt_num_d(b))); }
 static Val rt_neg(Val a) { if (a.tag==T_INT) return rt_box_int(-a.u.i); return rt_box_float(-rt_num_d(a)); }
 static int rt_eq(Val a, Val b) {
-    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_num_d(a) == rt_num_d(b);
+    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_cmp_num(a, b) == 0;
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_eq(a.u.s, b.u.s);
     return rt_key_eq(a, b);
 }
 static int rt_lt(Val a, Val b) {
-    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_num_d(a) < rt_num_d(b);
+    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_cmp_num(a, b) == -1;
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_cmp(a.u.s, b.u.s) < 0;
     rt_die_msg("comparison error"); return 0;
 }
 static int rt_le(Val a, Val b) {
-    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) return rt_num_d(a) <= rt_num_d(b);
+    if ((a.tag==T_INT||a.tag==T_FLOAT) && (b.tag==T_INT||b.tag==T_FLOAT)) { int c = rt_cmp_num(a, b); return c == -1 || c == 0; }
     if (a.tag==T_STR && b.tag==T_STR) return rt_str_cmp(a.u.s, b.u.s) <= 0;
     rt_die_msg("comparison error"); return 0;
 }
@@ -1023,7 +1087,7 @@ func (g *cgen) generate() (string, error) {
 	out.WriteString(g.funcsB.String())
 	out.WriteString("\n")
 	out.WriteString(wrapsDefs.String())
-	out.WriteString("\nint main(int argc, char** argv) {\n")
+	out.WriteString("\nLU_OPT_ATTR int main(int argc, char** argv) {\n")
 	out.WriteString("    gc_init(__builtin_frame_address(0));\n")
 	out.WriteString("    rt_set_args(argc, argv);\n")
 	// Register all generated static roots (literal pointers + typed globals).
@@ -1554,7 +1618,7 @@ func (g *cgen) emitArith(op string, lv string, lt Type, rv string, rt2 Type, res
 		case "//":
 			g.line("%s = floor(%s / %s);", res, l, r)
 		case "%":
-			g.line("%s = fmod(%s, %s);", res, l, r)
+			g.line("%s = rt_fmod(%s, %s);", res, l, r)
 		case "^":
 			g.line("%s = pow(%s, %s);", res, l, r)
 		}
@@ -1588,68 +1652,67 @@ func (g *cgen) emitArith(op string, lv string, lt Type, rv string, rt2 Type, res
 
 func (g *cgen) emitCompareValue(op string, lv string, lt Type, rv string, rt2 Type) (string, Type, error) {
 	res := g.newTemp("bool")
-	if (lt.K == KString && rt2.K == KString) || lt.K == KAny || rt2.K == KAny || lt.K == KUnknown || rt2.K == KUnknown {
-		// dynamic comparison
-		la := g.coerce(lv, lt, Type{K: KAny})
-		ra := g.coerce(rv, rt2, Type{K: KAny})
-		var fn string
-		var neg bool
+	if lt.K == KInt && rt2.K == KInt {
+		cop := op
+		if cop == "~=" {
+			cop = "!="
+		}
+		g.line("%s = (%s %s %s);", res, lv, cop, rv)
+		return res, Type{K: KBool}, nil
+	}
+	if lt.K == KFloat && rt2.K == KFloat {
+		cop := op
+		if cop == "~=" {
+			cop = "!="
+		}
+		g.line("%s = (%s %s %s);", res, lv, cop, rv)
+		return res, Type{K: KBool}, nil
+	}
+	if lt.K == KString && rt2.K == KString {
 		switch op {
 		case "==":
-			fn = "rt_eq"
+			g.line("%s = rt_str_eq(%s, %s);", res, lv, rv)
 		case "~=":
-			fn = "rt_eq"
-			neg = true
+			g.line("%s = !rt_str_eq(%s, %s);", res, lv, rv)
 		case "<":
-			fn = "rt_lt"
-		case ">":
-			fn = "rt_lt"
-			la, ra = ra, la
+			g.line("%s = rt_str_cmp(%s, %s) < 0;", res, lv, rv)
 		case "<=":
-			fn = "rt_le"
+			g.line("%s = rt_str_cmp(%s, %s) <= 0;", res, lv, rv)
+		case ">":
+			g.line("%s = rt_str_cmp(%s, %s) > 0;", res, lv, rv)
 		case ">=":
-			fn = "rt_le"
-			la, ra = ra, la
-		}
-		if lt.K == KString && rt2.K == KString {
-			switch op {
-			case "==":
-				g.line("%s = rt_str_eq(%s, %s);", res, lv, rv)
-			case "~=":
-				g.line("%s = !rt_str_eq(%s, %s);", res, lv, rv)
-			case "<":
-				g.line("%s = rt_str_cmp(%s, %s) < 0;", res, lv, rv)
-			case "<=":
-				g.line("%s = rt_str_cmp(%s, %s) <= 0;", res, lv, rv)
-			case ">":
-				g.line("%s = rt_str_cmp(%s, %s) > 0;", res, lv, rv)
-			case ">=":
-				g.line("%s = rt_str_cmp(%s, %s) >= 0;", res, lv, rv)
-			}
-			return res, Type{K: KBool}, nil
-		}
-		if neg {
-			g.line("%s = !%s(%s, %s);", res, fn, la, ra)
-		} else {
-			g.line("%s = %s(%s, %s);", res, fn, la, ra)
+			g.line("%s = rt_str_cmp(%s, %s) >= 0;", res, lv, rv)
 		}
 		return res, Type{K: KBool}, nil
 	}
-	// Numeric comparisons are emitted as raw C operators; Lu spells
-	// inequality "~=", while C uses "!=".
-	cop := op
-	if cop == "~=" {
-		cop = "!="
+	// Dynamic path: handles Any/Unknown values, exact mixed int/float
+	// comparisons, and cross-type comparisons (e.g. bool vs number).
+	la := g.coerce(lv, lt, Type{K: KAny})
+	ra := g.coerce(rv, rt2, Type{K: KAny})
+	var fn string
+	var neg bool
+	switch op {
+	case "==":
+		fn = "rt_eq"
+	case "~=":
+		fn = "rt_eq"
+		neg = true
+	case "<":
+		fn = "rt_lt"
+	case ">":
+		fn = "rt_lt"
+		la, ra = ra, la
+	case "<=":
+		fn = "rt_le"
+	case ">=":
+		fn = "rt_le"
+		la, ra = ra, la
 	}
-	if lt.K == KFloat || rt2.K == KFloat {
-		l := g.coerce(lv, lt, Type{K: KFloat})
-		r := g.coerce(rv, rt2, Type{K: KFloat})
-		g.line("%s = (%s %s %s);", res, l, cop, r)
-		return res, Type{K: KBool}, nil
+	if neg {
+		g.line("%s = !%s(%s, %s);", res, fn, la, ra)
+	} else {
+		g.line("%s = %s(%s, %s);", res, fn, la, ra)
 	}
-	l := g.coerce(lv, lt, Type{K: KInt})
-	r := g.coerce(rv, rt2, Type{K: KInt})
-	g.line("%s = (%s %s %s);", res, l, cop, r)
 	return res, Type{K: KBool}, nil
 }
 
@@ -2661,11 +2724,10 @@ func (g *cgen) genAssign(s *ast.AssignStmt) error {
 			return nil
 		}
 	}
-	// Evaluate all RHS first.
-	for _, tgt := range s.Targets {
-		// targets with side effects in Index expressions: Lua evaluates targets after values; skip pre-eval
-		_ = tgt
-	}
+	// Evaluate all RHS first. For multiple targets, snapshot each value in a
+	// temporary so later writes cannot clobber operands still to be read
+	// (e.g. a, b = b, a).
+	needSnap := len(s.Targets) > 1
 	vals := make([]string, len(s.Targets))
 	valTypes := make([]Type, len(s.Targets))
 	// For Variables we know target type; coerce early. For Index targets keep Any.
@@ -2683,10 +2745,21 @@ func (g *cgen) genAssign(s *ast.AssignStmt) error {
 				v = g.coerce(v, t, Type{K: KAny})
 				t = Type{K: KAny}
 			}
+			if needSnap {
+				snap := g.newTemp(cType(t))
+				g.line("%s = %s;", snap, v)
+				v = snap
+			}
 			vals[i] = v
 			valTypes[i] = t
 		} else {
-			vals[i] = "rt_nil()"
+			if needSnap {
+				snap := g.newTemp("Val")
+				g.line("%s = rt_nil();", snap)
+				vals[i] = snap
+			} else {
+				vals[i] = "rt_nil()"
+			}
 			valTypes[i] = Type{K: KNil}
 		}
 	}

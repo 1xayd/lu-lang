@@ -23,8 +23,12 @@ CXXFLAGS := -O2 -fPIC -fno-rtti -fno-exceptions -std=gnu++17 -Wall -Wextra -I$(P
 ifeq ($(OS),Windows_NT)
   PLUGIN_TARGET := lu_opt.dll
   CXXFLAGS += -I stubs
+  # GCC on Windows requires the cc1.exe import library (ships with MSYS2's
+  # mingw-w64-*-gcc-plugin package). Plain WinLibs builds do not provide it.
+  PLUGIN_LIBS := "$(PLUGIN_DIR)/cc1.exe.a" -static-libgcc -static-libstdc++
 else
   PLUGIN_TARGET := lu_opt.so
+  PLUGIN_LIBS :=
 endif
 
 .PHONY: all check-object clean
@@ -32,7 +36,7 @@ endif
 all: $(PLUGIN_TARGET)
 
 $(PLUGIN_TARGET): $(SRC) stubs/gmp.h stubs/mpfr.h stubs/mpc.h
-	$(GXX) $(CXXFLAGS) -shared $(SRC) -o $@
+	$(GXX) $(CXXFLAGS) -shared $(SRC) -o $@ $(PLUGIN_LIBS)
 
 # Compile only (works on Windows/MinGW too; produces lu_opt_plugin.o).
 check-object: $(SRC) stubs/gmp.h stubs/mpfr.h stubs/mpc.h

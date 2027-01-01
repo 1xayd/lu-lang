@@ -266,54 +266,98 @@ func buildNative(prog *ir.Program, target, outPath string) error {
 		return err
 	}
 	ccs := []string{"gcc", "cc", "clang"}
+	if cc := os.Getenv("CC"); cc != "" {
+		ccs = append([]string{cc}, ccs...)
+	}
+	pluginArgs, explicitPlugin := luPluginFlags()
 	var lastErr error
 	for _, cc := range ccs {
 		if _, err := exec.LookPath(cc); err != nil {
 			lastErr = err
 			continue
 		}
-		pluginArgs := luPluginFlags()
-		args := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s"}
-		args = append(args, pluginArgs...)
-		args = append(args, cpath, "-o", outPath, "-lm")
-		cmd := exec.Command(cc, args...)
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			return nil
+		ccPluginArgs := pluginArgs
+		if len(ccPluginArgs) > 0 && !explicitPlugin && runtime.GOOS == "windows" {
+			// MinGW builds without plugin support (e.g. WinLibs) lack the
+			// cc1.exe import library and exported cc1 symbols. Skip the
+			// auto-detected plugin instead of paying for a failed attempt.
+			if !compilerHasPluginImportLib(cc) {
+				ccPluginArgs = nil
+			}
 		}
-		// retry with a more conservative flag set (older compilers / architectures)
-		args = []string{"-O2", "-fwrapv", "-std=gnu11"}
-		args = append(args, pluginArgs...)
-		args = append(args, cpath, "-o", outPath, "-lm")
-		cmd = exec.Command(cc, args...)
-		out2, err2 := cmd.CombinedOutput()
-		if err2 == nil {
-			return nil
+		withFile := func(prefix, extra []string) []string {
+			a := append([]string{}, prefix...)
+			a = append(a, extra...)
+			a = append(a, cpath, "-o", outPath, "-lm")
+			return a
 		}
-		return fmt.Errorf("C compiler %s failed: %v\n%s\n%s", cc, err, string(out), string(out2))
+		o3 := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s"}
+		o2 := []string{"-O2", "-fwrapv", "-std=gnu11"}
+		var attempts [][]string
+		if len(ccPluginArgs) > 0 {
+			attempts = append(attempts, withFile(o3, ccPluginArgs))
+			if explicitPlugin {
+				// An explicitly requested plugin must not be silently skipped.
+				attempts = append(attempts, withFile(o2, ccPluginArgs))
+			} else {
+				// Auto-detected plugin may be incompatible with the host cc1
+				// (e.g. MinGW without exported cc1 symbols): fall back cleanly.
+				attempts = append(attempts, withFile(o3, nil), withFile(o2, nil))
+			}
+		} else {
+			attempts = append(attempts, withFile(o3, nil), withFile(o2, nil))
+		}
+		var errs []string
+		for _, args := range attempts {
+			cmd := exec.Command(cc, args...)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				return nil
+			}
+			errs = append(errs, fmt.Sprintf("%v\n%s", err, string(out)))
+		}
+		return fmt.Errorf("C compiler %s failed:\n%s", cc, strings.Join(errs, "\n"))
 	}
 	return fmt.Errorf("no C compiler found (tried gcc, cc, clang): %v", lastErr)
 }
 
-// luPluginFlags returns the compiler flags needed to load the optional
-// Lu-specific GCC plugin. Set LU_PLUGIN=/path/to/lu_opt.so (or .dll) to use a
-// specific build, or place lu_opt.so in plugin/ next to lucc (Unix-like hosts
-// only; Windows/MinGW cc1.exe cannot load API-calling GCC plugins). Set
-// LU_NO_PLUGIN=1 to disable plugin loading explicitly.
-func luPluginFlags() []string {
+// compilerHasPluginImportLib reports whether cc's GCC plugin directory ships
+// the cc1.exe import library required for Windows GCC plugins.
+func compilerHasPluginImportLib(cc string) bool {
+	out, err := exec.Command(cc, "-print-file-name=plugin").Output()
+	if err != nil {
+		return false
+	}
+	dir := strings.TrimSpace(string(out))
+	if dir == "" || dir == "plugin" {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, "cc1.exe.a"))
+	return err == nil && !st.IsDir()
+}
+
+// luPluginFlags returns compiler flags for the optional Lu-specific GCC
+// plugin, plus whether the plugin was explicitly requested via LU_PLUGIN.
+// Set LU_PLUGIN=/path/to/lu_opt.dll (or .so) to force a specific build, or
+// place the plugin in plugin/ next to lucc or in the current directory.
+// Set LU_NO_PLUGIN=1 to disable plugin loading.
+func luPluginFlags() ([]string, bool) {
 	if os.Getenv("LU_NO_PLUGIN") != "" {
-		return nil
+		return nil, false
 	}
 	path := os.Getenv("LU_PLUGIN")
+	explicit := path != ""
 	if path == "" {
+		ext := "so"
 		if runtime.GOOS == "windows" {
-			return nil
+			ext = "dll"
 		}
+		name := "lu_opt." + ext
 		var candidates []string
 		if exe, err := os.Executable(); err == nil {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "plugin", "lu_opt.so"))
+			candidates = append(candidates, filepath.Join(filepath.Dir(exe), "plugin", name))
 		}
-		candidates = append(candidates, filepath.Join("plugin", "lu_opt.so"))
+		candidates = append(candidates, filepath.Join("plugin", name))
 		for _, c := range candidates {
 			if st, err := os.Stat(c); err == nil && !st.IsDir() {
 				path = c
@@ -322,12 +366,16 @@ func luPluginFlags() []string {
 		}
 	}
 	if path == "" {
-		return nil
+		return nil, false
 	}
 	if abs, err := filepath.Abs(path); err == nil {
 		path = abs
 	}
-	return []string{"-DLU_PLUGIN=1", "-fplugin=" + path}
+	flags := []string{"-DLU_PLUGIN=1", "-fplugin=" + path}
+	if extra := strings.TrimSpace(os.Getenv("LU_PLUGIN_ARGS")); extra != "" {
+		flags = append(flags, strings.Fields(extra)...)
+	}
+	return flags, explicit
 }
 
 func runProgram(prog *ir.Program, target string) error {

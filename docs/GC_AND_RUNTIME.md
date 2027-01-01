@@ -102,20 +102,22 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 - Sequential table-literal fields use `rt_tbl_set_i`.
 - `pairs` array iteration reads via `rt_tbl_get_i` and skips `nil` holes.
 
-### GCC flags and known plugin status
+### GCC flags and GCC plugin
 
 - Flags: `-O3 -march=native -fomit-frame-pointer -fwrapv -std=gnu11
   -fno-ident -s` (fallback `-O2 -fwrapv`).
-- A proper GCC plugin prototype lives in `plugin/` (`lu_opt_plugin.cc`):
+- The Lu-specific GCC plugin lives in `plugin/` (`lu_opt_plugin.cc`):
   it registers the `lu_optimize` attribute emitted on Lu-generated functions
-  when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after `loopinit`
-  that sets unroll/vectorization hints on small innermost loops of marked
-  functions. `lucc` auto-loads `plugin/lu_opt.so` on Unix-like hosts (or via
-  `LU_PLUGIN=`). On this Windows MinGW GCC 16.2 toolchain, `cc1.exe` has no
-  PE export table, so the plugin can be compile-checked against the headers
-  (`make -C plugin check-object`) but cannot be loaded by `cc1.exe`; run it
-  with a Linux/plugin-capable GCC or a GCC rebuilt with exported symbols.
-  See `plugin/README.md`.
+  and `main` when `-DLU_PLUGIN=1` is passed, and installs a GIMPLE pass after
+  `loopinit` that sets unroll/vectorization hints on small innermost loops of
+  marked functions. `lucc` auto-loads `plugin/lu_opt.so` (Unix) or
+  `plugin/lu_opt.dll` (MSYS2 Windows) or uses `LU_PLUGIN=`; extra plugin
+  arguments can be supplied with `LU_PLUGIN_ARGS` and `LU_NO_PLUGIN=1`
+  disables it.
+- On Windows, MSYS2 UCRT64 GCC 16.2 with `mingw-w64-ucrt-x86_64-gcc-plugin`
+  works (it ships `plugin/cc1.exe.a` with exported cc1 symbols); plain WinLibs
+  GCC lacks that import library and is skipped automatically. See
+  `plugin/README.md` for build and verification details.
 
 ## Benchmarks
 
