@@ -190,6 +190,8 @@ type resolver struct {
 	changed   bool
 	err       error
 	validated bool
+
+	file string // fallback source file name for diagnostics
 }
 
 var builtinNames = map[string]bool{
@@ -287,6 +289,14 @@ func isBuiltinMethod(ns, name string) bool {
 	return false
 }
 
+func isBuiltinNamespace(ns string) bool {
+	switch ns {
+	case "math", "string", "table", "os", "io", "ffi", "thread", "gc", "buffer", "debug":
+		return true
+	}
+	return false
+}
+
 func isStringMethod(name string) bool {
 	switch name {
 	case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "find", "format",
@@ -323,8 +333,18 @@ func (r *resolver) internString(s string) int {
 
 // ResolveProgram analyzes the parsed program: name resolution and type inference.
 func ResolveProgram(p *ast.Program) (*resolver, error) {
+	return ResolveProgramWithFile(p, "main.lu")
+}
+
+// ResolveProgramWithFile is like ResolveProgram but uses file as the source
+// file name shown in compile-time diagnostic positions for non-module code.
+func ResolveProgramWithFile(p *ast.Program, file string) (*resolver, error) {
+	if file == "" {
+		file = "main.lu"
+	}
 	r := &resolver{
 		program:      p,
+		file:         file,
 		funcsByLit:   map[*ast.FuncLit]*FuncInfo{},
 		varSym:       map[*ast.Var]*Symbol{},
 		builtinRef:   map[*ast.Var]string{},
@@ -452,6 +472,166 @@ func (r *resolver) errf(format string, args ...any) {
 	}
 }
 
+// posError is a compile-time diagnostic with a source file and line.
+type posError struct {
+	file string
+	line int
+	msg  string
+}
+
+func (e *posError) Error() string {
+	switch {
+	case e.file != "" && e.line > 0:
+		return fmt.Sprintf("%s:%d: %s", e.file, e.line, e.msg)
+	case e.file != "":
+		return fmt.Sprintf("%s: %s", e.file, e.msg)
+	case e.line > 0:
+		return fmt.Sprintf("%d: %s", e.line, e.msg)
+	}
+	return e.msg
+}
+
+// withPos attaches a source position to err unless it already carries one.
+func withPos(err error, file string, line int) error {
+	if err == nil {
+		return nil
+	}
+	if pe, ok := err.(*posError); ok {
+		if pe.line > 0 {
+			return err
+		}
+		if line <= 0 {
+			if pe.file == "" && file != "" {
+				return &posError{file: file, line: pe.line, msg: pe.msg}
+			}
+			return err
+		}
+		f := pe.file
+		if f == "" {
+			f = file
+		}
+		return &posError{file: f, line: line, msg: pe.msg}
+	}
+	if line <= 0 && file == "" {
+		return err
+	}
+	return &posError{file: file, line: line, msg: err.Error()}
+}
+
+func (r *resolver) fileForFunc(fn *FuncInfo) string {
+	for f := fn; f != nil; f = f.Parent {
+		if f.Lit != nil && f.Lit.ModuleID != "" && f.Lit.ModuleID != "prelude" {
+			id := f.Lit.ModuleID
+			if strings.HasSuffix(id, ".lu") {
+				return id
+			}
+			return id + ".lu"
+		}
+	}
+	return r.file
+}
+
+func (r *resolver) errAt(fn *FuncInfo, line int, format string, args ...any) {
+	if r.err != nil {
+		return
+	}
+	err := fmt.Errorf(format, args...)
+	if fn != nil {
+		r.err = withPos(err, r.fileForFunc(fn), line)
+	} else {
+		r.err = err
+	}
+}
+
+func stmtLineOf(st ast.Stmt) int {
+	switch s := st.(type) {
+	case *ast.LocalStmt:
+		return s.Line
+	case *ast.LocalFuncStmt:
+		return s.Line
+	case *ast.AssignStmt:
+		return s.Line
+	case *ast.FuncDeclStmt:
+		return s.Line
+	case *ast.ExprStmt:
+		return s.Line
+	case *ast.ReturnStmt:
+		return s.Line
+	case *ast.BreakStmt:
+		return s.Line
+	case *ast.ContinueStmt:
+		return s.Line
+	case *ast.DoStmt:
+		return s.Line
+	case *ast.WhileStmt:
+		return s.Line
+	case *ast.RepeatStmt:
+		return s.Line
+	case *ast.ForNumStmt:
+		return s.Line
+	case *ast.ForInStmt:
+		return s.Line
+	case *ast.IfStmt:
+		return s.Line
+	}
+	return 0
+}
+
+func exprLineOf(e ast.Expr) int {
+	switch x := e.(type) {
+	case *ast.IntLit:
+		return x.Line
+	case *ast.FloatLit:
+		return x.Line
+	case *ast.StringLit:
+		return x.Line
+	case *ast.BoolLit:
+		return x.Line
+	case *ast.NilLit:
+		return x.Line
+	case *ast.ParenExpr:
+		return x.Line
+	case *ast.Var:
+		return x.Line
+	case *ast.Vararg:
+		return x.Line
+	case *ast.FuncLit:
+		return x.Line
+	case *ast.CallExpr:
+		if x.Line > 0 {
+			return x.Line
+		}
+		return exprLineOf(x.Callee)
+	case *ast.MethodCallExpr:
+		if x.Line > 0 {
+			return x.Line
+		}
+		return exprLineOf(x.X)
+	case *ast.UnaryExpr:
+		return x.Line
+	case *ast.BinaryExpr:
+		return x.Line
+	case *ast.TableLit:
+		if x.Line > 0 {
+			return x.Line
+		}
+		for _, f := range x.Fields {
+			if l := exprLineOf(f.Value); l > 0 {
+				return l
+			}
+			if l := exprLineOf(f.Key); l > 0 {
+				return l
+			}
+		}
+	case *ast.IndexExpr:
+		if l := exprLineOf(x.X); l > 0 {
+			return l
+		}
+		return exprLineOf(x.Index)
+	}
+	return 0
+}
+
 func (r *resolver) pushScope(fn *FuncInfo) {
 	r.scopes = append(r.scopes, map[string]*Symbol{})
 }
@@ -461,10 +641,14 @@ func (r *resolver) popScope() {
 }
 
 func (r *resolver) declare(name string, owner *FuncInfo, typ Type) *Symbol {
+	return r.declareAt(0, name, owner, typ)
+}
+
+func (r *resolver) declareAt(line int, name string, owner *FuncInfo, typ Type) *Symbol {
 	// duplicate in current block?
 	top := r.scopes[len(r.scopes)-1]
 	if _, exists := top[name]; exists {
-		r.errf("semantic error: local %q already declared in this scope", name)
+		r.errAt(owner, line, "semantic error: local %q already declared in this scope", name)
 		return &Symbol{}
 	}
 	s := &Symbol{ID: r.nextSymID, Name: name, Owner: owner, Type: typ, EnvSlot: -1}
@@ -490,6 +674,17 @@ func (r *resolver) global(name string) *Symbol {
 	g := &Symbol{Name: name, IsGlobal: true, Type: Type{K: KUnknown}, EnvSlot: -1}
 	r.globals[name] = g
 	r.globalList = append(r.globalList, g)
+	// A global declaration/assignment shadows a builtin of the same name,
+	// including references resolved earlier in the program.
+	if builtinNames[name] {
+		for v, bn := range r.builtinRef {
+			if bn == name {
+				delete(r.builtinRef, v)
+				r.varSym[v] = g
+				g.UseCount++
+			}
+		}
+	}
 	return g
 }
 
@@ -529,9 +724,17 @@ func (r *resolver) resolveVar(v *ast.Var, isAssign bool) *Symbol {
 		}
 		return sym
 	}
-	if !isAssign && builtinNames[v.Name] {
-		r.builtinRef[v] = v.Name
-		return nil
+	if !isAssign {
+		if existing, ok := r.globals[v.Name]; ok {
+			r.varSym[v] = existing
+			existing.UseCount++
+			existing.Weight += 1 << uint(minInt(r.loopDepth, 6))
+			return existing
+		}
+		if builtinNames[v.Name] {
+			r.builtinRef[v] = v.Name
+			return nil
+		}
 	}
 	g := r.global(v.Name)
 	r.varSym[v] = g
@@ -694,7 +897,7 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	r.loopDepth = 0
 	r.pushScope(fn)
 	for _, p := range lit.Params {
-		s := r.declare(p, fn, Type{K: KUnknown})
+		s := r.declareAt(lit.Line, p, fn, Type{K: KUnknown})
 		s.Param = true
 		fn.Params = append(fn.Params, s)
 	}
@@ -753,17 +956,21 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 		syms := make([]*Symbol, len(s.Names))
 		for i, n := range s.Names {
-			syms[i] = r.declare(n, fn, Type{K: KUnknown})
+			syms[i] = r.declareAt(s.Line, n, fn, Type{K: KUnknown})
 			if i < len(s.Values) {
 				syms[i].HasInit = true
 			}
 		}
 		r.localSyms[s] = syms
 	case *ast.LocalFuncStmt:
-		sym := r.declare(s.Name, fn, Type{K: KUnknown})
+		sym := r.declareAt(s.Line, s.Name, fn, Type{K: KUnknown})
 		sym.HasInit = true
 		r.localFuncSym[s] = sym
-		fi := r.resolveFunc(s.Func, s.Name)
+		display := s.Name
+		if mid := s.Func.ModuleID; mid != "" && mid != "prelude" && strings.HasPrefix(s.Name, "__lu_module_") {
+			display = "module " + mid
+		}
+		fi := r.resolveFunc(s.Func, display)
 		if fi != nil {
 			fi.DeclSym = sym
 			fi.DeclAssign = sym.AssignCount
@@ -776,7 +983,7 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			r.resolveExpr(s.Target)
 		}
 		r.funcDeclSym[s] = sym
-		name := ""
+		name := exprDisplayName(s.Target)
 		if sym != nil {
 			name = sym.Name
 		} else {
@@ -812,11 +1019,11 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 	case *ast.BreakStmt:
 		if len(r.breakDepth) == 0 {
-			r.errf("semantic error: break outside loop")
+			r.errAt(fn, s.Line, "semantic error: break outside loop")
 		}
 	case *ast.ContinueStmt:
 		if len(r.breakDepth) == 0 {
-			r.errf("semantic error: continue outside loop")
+			r.errAt(fn, s.Line, "semantic error: continue outside loop")
 		}
 	case *ast.DoStmt:
 		r.pushScope(fn)
@@ -854,7 +1061,7 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			r.resolveExpr(s.Step)
 		}
 		r.pushScope(fn)
-		v := r.declare(s.Var, fn, Type{K: KUnknown})
+		v := r.declareAt(s.Line, s.Var, fn, Type{K: KUnknown})
 		v.Weight += 64
 		v.HasInit = true
 		lim := &Symbol{ID: r.nextSymID, Name: "__forlimit", Owner: fn, Type: Type{K: KUnknown}, EnvSlot: -1, HasInit: true}
@@ -879,7 +1086,7 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		// type inferred later; key/value are Any for pairs, Int/Any for ipairs
 		var syms []*Symbol
 		for _, n := range s.Names {
-			sym := r.declare(n, fn, Type{K: KUnknown})
+			sym := r.declareAt(s.Line, n, fn, Type{K: KUnknown})
 			sym.Weight += 32
 			sym.HasInit = true
 			syms = append(syms, sym)
@@ -951,6 +1158,26 @@ func (r *resolver) resolveExpr(e ast.Expr) {
 	default:
 		r.errf("internal: unknown expr %T", e)
 	}
+}
+
+// exprDisplayName derives a human-readable function name from a function
+// declaration target (e.g. `function M.f()` -> "M.f", `function Point:sum()`
+// -> "Point.sum").
+func exprDisplayName(e ast.Expr) string {
+	switch x := e.(type) {
+	case *ast.Var:
+		return x.Name
+	case *ast.ParenExpr:
+		return exprDisplayName(x.X)
+	case *ast.IndexExpr:
+		if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
+			if base := exprDisplayName(x.X); base != "" {
+				return base + "." + sl.Value
+			}
+			return sl.Value
+		}
+	}
+	return ""
 }
 
 // ---------------- type inference ----------------
@@ -1823,13 +2050,33 @@ func builtinReturn(name string, ts []Type) Type {
 	case "os.listdir", "debug.getinfo":
 		return Type{K: KAny}
 	case "math.clamp":
-		if first.K == KFloat {
-			return Type{K: KFloat}
-		}
-		if first.K == KAny || first.K == KUnknown {
+		// Runtime returns an integer only when all three arguments are
+		// integers; any float makes the result a float, and any dynamic
+		// argument keeps the result boxed (Any).
+		if len(ts) < 3 {
 			return Type{K: KAny}
 		}
-		return Type{K: KInt}
+		sawFloat := false
+		allInt := true
+		for i := 0; i < 3; i++ {
+			switch ts[i].K {
+			case KAny, KUnknown:
+				return Type{K: KAny}
+			case KFloat:
+				sawFloat = true
+				allInt = false
+			case KInt:
+			default:
+				allInt = false
+			}
+		}
+		if allInt {
+			return Type{K: KInt}
+		}
+		if sawFloat {
+			return Type{K: KFloat}
+		}
+		return Type{K: KAny}
 	case "math.abs":
 		if first.K == KFloat {
 			return Type{K: KFloat}
@@ -2116,6 +2363,13 @@ func (r *resolver) validateFunc(fn *FuncInfo) error {
 }
 
 func (r *resolver) validateStmt(fn *FuncInfo, st ast.Stmt) error {
+	if err := r.validateStmtInner(fn, st); err != nil {
+		return withPos(err, r.fileForFunc(fn), stmtLineOf(st))
+	}
+	return nil
+}
+
+func (r *resolver) validateStmtInner(fn *FuncInfo, st ast.Stmt) error {
 	switch s := st.(type) {
 	case *ast.LocalStmt:
 		for _, v := range s.Values {
@@ -2744,7 +2998,10 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		}
 		return nil
 	case "buffer.from_string":
-		return arity(1, 1)
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return str(0)
 	case "buffer.to_string":
 		if err := arity(1, 3); err != nil {
 			return err
@@ -2892,6 +3149,13 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 }
 
 func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
+	if err := r.validateExprInner(fn, e); err != nil {
+		return withPos(err, r.fileForFunc(fn), exprLineOf(e))
+	}
+	return nil
+}
+
+func (r *resolver) validateExprInner(fn *FuncInfo, e ast.Expr) error {
 	switch x := e.(type) {
 	case *ast.Var:
 		if _, ok := r.varSym[x]; !ok {
@@ -2920,7 +3184,7 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 				if len(x.Args) != 1 {
 					return fmt.Errorf("type error: require expects 1 argument")
 				}
-				if _, ok := x.Args[0].(*ast.StringLit); !ok {
+				if _, ok := unwrapParen(x.Args[0]).(*ast.StringLit); !ok {
 					return fmt.Errorf("type error: require expects a string literal module name")
 				}
 			}
@@ -2959,14 +3223,27 @@ func (r *resolver) validateExpr(fn *FuncInfo, e ast.Expr) error {
 			return r.validateBuiltinArgs(fn, name, full, true)
 		}
 	case *ast.IndexExpr:
-		if v, ok := unwrapParen(x.X).(*ast.Var); ok && r.builtinRef[v] == "math" {
-			if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
-				switch sl.Value {
-				case "pi", "huge", "maxinteger", "mininteger":
-					return nil
+		if v, ok := unwrapParen(x.X).(*ast.Var); ok {
+			if ns, isBuiltin := r.builtinRef[v]; isBuiltin {
+				if ns == "math" {
+					if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
+						switch sl.Value {
+						case "pi", "huge", "maxinteger", "mininteger":
+							return nil
+						}
+					}
+					return fmt.Errorf("semantic error: unsupported math field")
+				}
+				if isBuiltinNamespace(ns) {
+					sl, ok := unwrapParen(x.Index).(*ast.StringLit)
+					if !ok {
+						return fmt.Errorf("semantic error: unsupported %s field", ns)
+					}
+					if !isBuiltinMethod(ns, sl.Value) {
+						return fmt.Errorf("semantic error: unsupported %s field %q", ns, sl.Value)
+					}
 				}
 			}
-			return fmt.Errorf("semantic error: unsupported math field")
 		}
 		if err := r.validateExpr(fn, x.X); err != nil {
 			return err

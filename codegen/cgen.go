@@ -66,7 +66,11 @@ func CompileASTToC(prog *ast.Program, opts CompileOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	r, err := ResolveProgram(prog)
+	diagFile := opts.File
+	if diagFile == "" {
+		diagFile = "main.lu"
+	}
+	r, err := ResolveProgramWithFile(prog, diagFile)
 	if err != nil {
 		return "", err
 	}
@@ -1101,7 +1105,7 @@ static Val rt_buffer_new(Val sizev, Val fillv) {
     return rt_box_buf(b);
 }
 static Val rt_buffer_from_string(Val sv) {
-    Str* s = rt_tostr(sv);
+    Str* s = rt_unbox_s(sv);
     Buf* b = rt_buf_alloc(s->len);
     if (s->len > 0) memcpy(b->data, s->data, (size_t)s->len);
     return rt_box_buf(b);
@@ -5660,7 +5664,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		if len(allArgs) != 1 {
 			return "", Type{}, fmt.Errorf("type error: require expects 1 argument")
 		}
-		sl, ok := allArgs[0].(*ast.StringLit)
+		sl, ok := unwrapParen(allArgs[0]).(*ast.StringLit)
 		if !ok {
 			return "", Type{}, fmt.Errorf("type error: require expects a string literal module name")
 		}
