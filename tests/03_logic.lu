@@ -1,0 +1,25 @@
+-- Logic and checks tests
+local a = 10
+local b = 20
+
+if a < b then
+    print(1) -- 1
+else
+    print(0)
+end
+
+if a == 10 and b == 20 then
+    print(2) -- 2
+end
+
+if a > b or a == 10 then
+    print(3) -- 3
+end
+
+if not (a == b) then
+    print(4) -- 4
+end
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000
+-- EXPECT: 4.000000

@@ -1,0 +1,20 @@
+-- OS, file IO, and native library (DLL/shared object) basics
+print(os.time() > 0)
+print(type(os.clock()))
+print(#os.args() >= 1)
+print(io.writefile("lu_tmp_io_test.txt", "hello io"))
+print(io.readfile("lu_tmp_io_test.txt"))
+local f = io.open("lu_tmp_io_test.txt", "a")
+io.write(f, "!")
+io.close(f)
+print(io.readfile("lu_tmp_io_test.txt"))
+print(os.remove("lu_tmp_io_test.txt"))
+print(os.getenv("PATH") ~= nil)
+-- EXPECT: true
+-- EXPECT: number
+-- EXPECT: true
+-- EXPECT: true
+-- EXPECT: hello io
+-- EXPECT: hello io!
+-- EXPECT: true
+-- EXPECT: true

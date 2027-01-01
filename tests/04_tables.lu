@@ -1,0 +1,17 @@
+-- Tables tests
+local t = {}
+t.a = 100
+t[1] = 200
+
+print(t.a) -- 100
+print(t[1]) -- 200
+
+local t2 = {1, 2, 3}
+print(t2[1]) -- 1
+print(t2[2]) -- 2
+print(t2[3]) -- 3
+-- EXPECT: 100.000000
+-- EXPECT: 200.000000
+-- EXPECT: 1.000000
+-- EXPECT: 2.000000
+-- EXPECT: 3.000000

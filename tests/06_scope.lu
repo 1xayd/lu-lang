@@ -1,0 +1,13 @@
+-- Scope and undeclared-name behavior
+local x = 1
+do
+    local x = 2
+    print(x)
+end
+print(x)
+if not y then
+    print(3)
+end
+-- EXPECT: 2.000000
+-- EXPECT: 1.000000
+-- EXPECT: 3.000000

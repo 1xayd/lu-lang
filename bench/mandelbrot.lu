@@ -1,0 +1,24 @@
+local size = 1000
+local total = 0
+for y = 0, size - 1 do
+    local ci = (y * 2.0) / size - 1.0
+    for x = 0, size - 1 do
+        local cr = (x * 2.0) / size - 2.0
+        local zr = 0.0
+        local zi = 0.0
+        local iter = 0
+        while iter < 100 do
+            local zr2 = zr * zr - zi * zi + cr
+            zi = 2.0 * zr * zi + ci
+            zr = zr2
+            if zr * zr + zi * zi > 4.0 then
+                break
+            end
+            iter = iter + 1
+        end
+        if iter == 100 then
+            total = total + 1
+        end
+    end
+end
+print(total)

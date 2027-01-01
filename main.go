@@ -1,0 +1,391 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"lu/codegen"
+	"lu/ir"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+
+	switch os.Args[1] {
+	case "run":
+		runCmd(os.Args[2:])
+	case "compile":
+		compileCmd(os.Args[2:])
+	case "build":
+		buildCmd(os.Args[2:])
+	case "runbytecode":
+		runBytecodeCmd(os.Args[2:])
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintln(os.Stderr, "error: unknown command:", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprint(os.Stderr, `lucc - Lu compiler
+Usage:
+  lucc run <file.lu> [-target linux|windows]
+  lucc compile <file.lu> [-target linux|windows] [-o output]
+  lucc build <file.lu> [-o output.lubc]
+  lucc runbytecode <file.lubc> [-target linux|windows]
+
+Notes:
+  - Default target is the host (windows on Windows, linux otherwise).
+  - Native compilation uses the host C compiler (gcc/cc/clang) as the
+    optimizing backend, so the target must match the host platform.
+  - Default compile outputs:
+      Windows: <input-base>.exe
+      Linux:   <input-base>.out
+  - Default bytecode output: <input-base>.lubc
+  - run/runbytecode execute via a temporary file and delete it afterwards.
+`)
+}
+
+func hostTarget() string {
+	if runtime.GOOS == "windows" {
+		return "windows"
+	}
+	return "linux"
+}
+
+func defaultExeName(inputPath, target string) string {
+	base := filepath.Base(inputPath)
+	ext := filepath.Ext(base)
+	name := base[:len(base)-len(ext)]
+
+	if target == "windows" {
+		return name + ".exe"
+	}
+	return name + ".out"
+}
+
+func defaultBCName(inputPath string) string {
+	base := filepath.Base(inputPath)
+	ext := filepath.Ext(base)
+	name := base[:len(base)-len(ext)]
+	return name + ".lubc"
+}
+
+// reorderFlags makes flags accepted both before and after positional
+// arguments (Go's flag package stops at the first non-flag by default).
+func reorderFlags(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(a) > 1 && a[0] == '-' {
+			flags = append(flags, a)
+			if !strings.Contains(a, "=") && i+1 < len(args) && (len(args[i+1]) == 0 || args[i+1][0] != '-') {
+				flags = append(flags, args[i+1])
+				i++
+			}
+		} else {
+			pos = append(pos, a)
+		}
+	}
+	return append(flags, pos...)
+}
+
+// ---------------- commands ----------------
+
+func runCmd(args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	target := fs.String("target", "", "target: linux or windows (default: host)")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lucc run <file.lu> [-target linux|windows]")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(reorderFlags(args))
+
+	if fs.NArg() != 1 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	srcPath := fs.Arg(0)
+
+	t := *target
+	if t == "" {
+		t = hostTarget()
+	}
+	// Running requires a host-compatible binary.
+	if t != hostTarget() {
+		fatal(fmt.Errorf("run target %q does not match host %q", t, hostTarget()))
+	}
+
+	prog, err := compileToIR(srcPath)
+	if err != nil {
+		fatal(err)
+	}
+	if err := runProgram(prog, t); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fatal(err)
+	}
+}
+
+func compileCmd(args []string) {
+	fs := flag.NewFlagSet("compile", flag.ExitOnError)
+	target := fs.String("target", "", "target: linux or windows (default: host)")
+	out := fs.String("o", "", "output executable")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu> [-target linux|windows] [-o output]")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(reorderFlags(args))
+
+	if fs.NArg() != 1 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	srcPath := fs.Arg(0)
+
+	t := *target
+	if t == "" {
+		t = hostTarget()
+	}
+
+	if *out == "" {
+		*out = defaultExeName(srcPath, t)
+	}
+
+	prog, err := compileToIR(srcPath)
+	if err != nil {
+		fatal(err)
+	}
+
+	if err := buildNative(prog, t, *out); err != nil {
+		fatal(err)
+	}
+	fmt.Println("wrote", *out)
+}
+
+func buildCmd(args []string) {
+	fs := flag.NewFlagSet("build", flag.ExitOnError)
+	out := fs.String("o", "", "output .lubc bytecode file")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu> [-o output.lubc]")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(reorderFlags(args))
+
+	if fs.NArg() != 1 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	srcPath := fs.Arg(0)
+
+	if *out == "" {
+		*out = defaultBCName(srcPath)
+	}
+
+	prog, err := compileToIR(srcPath)
+	if err != nil {
+		fatal(err)
+	}
+	if err := saveBytecode(*out, prog); err != nil {
+		fatal(err)
+	}
+	fmt.Println("wrote bytecode", *out)
+}
+
+func runBytecodeCmd(args []string) {
+	fs := flag.NewFlagSet("runbytecode", flag.ExitOnError)
+	target := fs.String("target", "", "target: linux or windows (default: host)")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: lucc runbytecode <file.lubc> [-target linux|windows]")
+		fs.PrintDefaults()
+	}
+	_ = fs.Parse(reorderFlags(args))
+
+	if fs.NArg() != 1 {
+		fs.Usage()
+		os.Exit(2)
+	}
+	bcPath := fs.Arg(0)
+
+	t := *target
+	if t == "" {
+		t = hostTarget()
+	}
+	if t != hostTarget() {
+		fatal(fmt.Errorf("runbytecode target %q does not match host %q", t, hostTarget()))
+	}
+
+	prog, err := loadBytecode(bcPath)
+	if err != nil {
+		fatal(err)
+	}
+
+	if err := runProgram(prog, t); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			os.Exit(ee.ExitCode())
+		}
+		fatal(err)
+	}
+}
+
+// ---------------- helpers ----------------
+
+// buildNative lowers Lu to C and compiles it with the host C compiler
+// (gcc/clang/zig cc) at -O2. The generated C is single-assignment and
+// type-specialized, so the C optimizer produces tight native code.
+func buildNative(prog *ir.Program, target, outPath string) error {
+	if target == "" {
+		target = hostTarget()
+	}
+	if target != hostTarget() {
+		return fmt.Errorf("cross-target %q is not available on host %q (use a native compiler on the target platform)", target, hostTarget())
+	}
+	csrc, err := codegen.CompileToC(prog.Source)
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "lucc-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	cpath := filepath.Join(dir, "prog.c")
+	if err := os.WriteFile(cpath, []byte(csrc), 0o644); err != nil {
+		return err
+	}
+	ccs := []string{"gcc", "cc", "clang"}
+	var lastErr error
+	for _, cc := range ccs {
+		if _, err := exec.LookPath(cc); err != nil {
+			lastErr = err
+			continue
+		}
+		args := []string{"-O3", "-march=native", "-fomit-frame-pointer", "-fwrapv", "-std=gnu11", "-fno-ident", "-s", cpath, "-o", outPath, "-lm"}
+		cmd := exec.Command(cc, args...)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		// retry with a more conservative flag set (older compilers / architectures)
+		args = []string{"-O2", "-fwrapv", "-std=gnu11", cpath, "-o", outPath, "-lm"}
+		cmd = exec.Command(cc, args...)
+		out2, err2 := cmd.CombinedOutput()
+		if err2 == nil {
+			return nil
+		}
+		return fmt.Errorf("C compiler %s failed: %v\n%s\n%s", cc, err, string(out), string(out2))
+	}
+	return fmt.Errorf("no C compiler found (tried gcc, cc, clang): %v", lastErr)
+}
+
+func runProgram(prog *ir.Program, target string) error {
+	f, err := os.CreateTemp("", "lucc-run-*")
+	if err != nil {
+		return err
+	}
+	path := f.Name()
+	_ = f.Close()
+	_ = os.Remove(path)
+	if target == "windows" {
+		path += ".exe"
+	}
+	defer os.Remove(path)
+	if err := buildNative(prog, target, path); err != nil {
+		return err
+	}
+	cmd := exec.Command(path)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+// runTempBinary writes bin to a temporary executable, runs it with inherited stdio,
+// then deletes it after execution.
+func runTempBinary(bin []byte, target string) error {
+	pattern := "lucc-*"
+	if target == "windows" {
+		pattern = "lucc-*.exe"
+	} else {
+		pattern = "lucc-*.out"
+	}
+
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+
+	// Ensure cleanup (Windows can't delete while process is running, so we remove after run)
+	defer func() {
+		_ = os.Remove(tmpPath)
+	}()
+
+	if _, err := f.Write(bin); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	if target != "windows" {
+		if err := os.Chmod(tmpPath, 0o755); err != nil {
+			return err
+		}
+	}
+
+	cmd := exec.Command(tmpPath)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	return cmd.Run()
+}
+
+func compileToIR(path string) (*ir.Program, error) {
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	// Validate the front-end eagerly so `build` reports syntax errors now.
+	if _, err := codegen.ParseSource(string(src)); err != nil {
+		return nil, err
+	}
+	return ir.FromSource(string(src)), nil
+}
+
+func loadBytecode(path string) (*ir.Program, error) {
+	b, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer b.Close()
+	return ir.Decode(b)
+}
+
+func saveBytecode(path string, prog *ir.Program) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return ir.Encode(f, prog)
+}
+
+func fatal(err error) {
+	fmt.Fprintln(os.Stderr, "error:", err)
+	os.Exit(1)
+}

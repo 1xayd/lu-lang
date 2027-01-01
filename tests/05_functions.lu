@@ -1,0 +1,15 @@
+-- Functions tests
+local add = function(a, b)
+    return a + b
+end
+
+local res = add(50, 50)
+print(res) -- 100
+
+local mult = function(a, b)
+    return a * b
+end
+
+print(mult(10, 10)) -- 100
+-- EXPECT: 100.000000
+-- EXPECT: 100.000000

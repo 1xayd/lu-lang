@@ -1,0 +1,7 @@
+-- Simple vararg support (one extra argument)
+local f = function(a, ...)
+    return a + ...
+end
+
+print(f(10, 5))
+-- EXPECT: 15.000000

@@ -1,0 +1,5 @@
+local s = 0
+for i = 1, 200000000 do
+    s = (s * 31 + i) & 0xFFFFFFFF
+end
+print(s)

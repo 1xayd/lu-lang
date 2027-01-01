@@ -1,0 +1,34 @@
+-- Control flow: numeric for, continue, repeat/until, break
+local s = 0
+for i = 1, 10 do
+    if i % 2 == 0 then
+        continue
+    end
+    s = s + i
+end
+print(s)
+-- EXPECT: 25.000000
+
+local n = 0
+repeat
+    n = n + 1
+until n >= 5
+print(n)
+-- EXPECT: 5.000000
+
+local k = 0
+while true do
+    k = k + 1
+    if k == 3 then
+        break
+    end
+end
+print(k)
+-- EXPECT: 3.000000
+
+local total = 0
+for i = 10, 1, -2 do
+    total = total + i
+end
+print(total)
+-- EXPECT: 30.000000

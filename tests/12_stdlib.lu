@@ -1,0 +1,36 @@
+-- Small standard library smoke test
+print(string.upper("lu"))
+print(string.sub("abcdef", 2, 4))
+print(string.rep("ab", 3))
+print(string.reverse("xyz"))
+print(math.floor(3.9))
+print(math.ceil(3.1))
+print(math.abs(-7))
+print(math.sqrt(16))
+print(math.max(3, 9, 2))
+
+local t = {"a", "b", "c"}
+table.insert(t, "d")
+print(#t)
+print(t[2])
+print(table.concat(t, ","))
+print(type(1))
+print(type("x"))
+print(type({}))
+print(type(function() end))
+-- EXPECT: LU
+-- EXPECT: bcd
+-- EXPECT: ababab
+-- EXPECT: zyx
+-- EXPECT: 3.000000
+-- EXPECT: 4.000000
+-- EXPECT: 7.000000
+-- EXPECT: 4.000000
+-- EXPECT: 9.000000
+-- EXPECT: 4.000000
+-- EXPECT: b
+-- EXPECT: a,b,c,d
+-- EXPECT: number
+-- EXPECT: string
+-- EXPECT: table
+-- EXPECT: function

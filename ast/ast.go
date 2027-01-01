@@ -1,0 +1,221 @@
+package ast
+
+type Program struct{ Stmts []Stmt }
+
+type Stmt interface{ stmtNode() }
+
+// LocalStmt declares one or more locals: local a, b = 1, 2
+type LocalStmt struct {
+	Line   int
+	Names  []string
+	Values []Expr
+}
+
+func (*LocalStmt) stmtNode() {}
+
+// LocalFuncStmt declares a recursive local function: local function f(...) ... end
+type LocalFuncStmt struct {
+	Line int
+	Name string
+	Func *FuncLit
+}
+
+func (*LocalFuncStmt) stmtNode() {}
+
+// AssignStmt is a (possibly multiple) assignment. Ops[i] is "" for a plain
+// assignment or one of "+", "-", "*", "/", "//", "%", "^", ".." for compound
+// assignments (only valid with a single target).
+type AssignStmt struct {
+	Line    int
+	Targets []Expr
+	Values  []Expr
+	Ops     []string
+}
+
+func (*AssignStmt) stmtNode() {}
+
+// FuncDeclStmt is function name(...) ... end or function a.b(...) ... end.
+type FuncDeclStmt struct {
+	Line   int
+	Target Expr
+	Func   *FuncLit
+}
+
+func (*FuncDeclStmt) stmtNode() {}
+
+type ExprStmt struct{ X Expr }
+
+func (*ExprStmt) stmtNode() {}
+
+type ReturnStmt struct {
+	Line   int
+	Values []Expr
+}
+
+func (*ReturnStmt) stmtNode() {}
+
+type BreakStmt struct{ Line int }
+
+func (*BreakStmt) stmtNode() {}
+
+type ContinueStmt struct{ Line int }
+
+func (*ContinueStmt) stmtNode() {}
+
+type DoStmt struct{ Body []Stmt }
+
+func (*DoStmt) stmtNode() {}
+
+type WhileStmt struct {
+	Cond Expr
+	Body []Stmt
+}
+
+func (*WhileStmt) stmtNode() {}
+
+type RepeatStmt struct {
+	Body []Stmt
+	Cond Expr
+}
+
+func (*RepeatStmt) stmtNode() {}
+
+type ForNumStmt struct {
+	Line  int
+	Var   string
+	Start Expr
+	Limit Expr
+	Step  Expr // nil means 1
+	Body  []Stmt
+}
+
+func (*ForNumStmt) stmtNode() {}
+
+// ForInStmt is for k [, v] in pairs(t)/ipairs(t) do ... end. Kind is "pairs" or "ipairs".
+type ForInStmt struct {
+	Line  int
+	Names []string
+	Kind  string
+	Table Expr
+	Body  []Stmt
+}
+
+func (*ForInStmt) stmtNode() {}
+
+type IfClause struct {
+	Cond Expr
+	Body []Stmt
+}
+type IfStmt struct {
+	Clauses []IfClause
+	Else    []Stmt
+}
+
+func (*IfStmt) stmtNode() {}
+
+type Expr interface{ exprNode() }
+
+type IntLit struct {
+	Line  int
+	Value int64
+}
+
+func (*IntLit) exprNode() {}
+
+type FloatLit struct {
+	Line  int
+	Value float64
+}
+
+func (*FloatLit) exprNode() {}
+
+type StringLit struct {
+	Line  int
+	Value string
+}
+
+func (*StringLit) exprNode() {}
+
+type BoolLit struct {
+	Line  int
+	Value bool
+}
+
+func (*BoolLit) exprNode() {}
+
+type NilLit struct{ Line int }
+
+func (*NilLit) exprNode() {}
+
+type Var struct {
+	Line int
+	Name string
+}
+
+func (*Var) exprNode() {}
+
+type Vararg struct{ Line int }
+
+func (*Vararg) exprNode() {}
+
+type FuncLit struct {
+	Line   int
+	Params []string
+	Vararg bool
+	Body   []Stmt
+}
+
+func (*FuncLit) exprNode() {}
+
+type CallExpr struct {
+	Callee Expr
+	Args   []Expr
+}
+
+func (*CallExpr) exprNode() {}
+
+// MethodCallExpr is obj:name(args). It desugars to obj.name(obj, args) at
+// runtime but keeps the receiver evaluation single.
+type MethodCallExpr struct {
+	X      Expr
+	Name   string
+	Args   []Expr
+}
+
+func (*MethodCallExpr) exprNode() {}
+
+type UnaryExpr struct {
+	Line int
+	Op   string // "-", "not", "#", "~"
+	X    Expr
+}
+
+func (*UnaryExpr) exprNode() {}
+
+type BinaryExpr struct {
+	Line  int
+	Op    string // + - * / // % ^ .. == ~= < <= > >= and or & | ~ << >>
+	Left  Expr
+	Right Expr
+}
+
+func (*BinaryExpr) exprNode() {}
+
+type IndexExpr struct {
+	X     Expr
+	Index Expr
+}
+
+func (*IndexExpr) exprNode() {}
+
+type TableField struct {
+	Key   Expr // nil for positional array fields
+	Value Expr
+}
+
+type TableLit struct {
+	Line   int
+	Fields []TableField
+}
+
+func (*TableLit) exprNode() {}

@@ -1,0 +1,23 @@
+-- Closures and recursive local functions
+local function counter(start)
+    local x = start
+    return function(inc)
+        x = x + inc
+        return x
+    end
+end
+
+local c = counter(10)
+print(c(5))
+print(c(3))
+
+local function fact(n)
+    if n <= 1 then
+        return 1
+    end
+    return n * fact(n - 1)
+end
+print(fact(10))
+-- EXPECT: 15.000000
+-- EXPECT: 18.000000
+-- EXPECT: 3628800.000000

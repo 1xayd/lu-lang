@@ -1,0 +1,7 @@
+local i = 0
+local s = 0
+while i < 1000000000 do
+    i = i + 1
+    s = s + i
+end
+print(s)

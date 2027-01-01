@@ -1,0 +1,88 @@
+local lastString = ""
+
+local floor = function(value)
+    local r = 0
+    while r + 1 <= value do
+        r = r + 1
+    end
+    return r
+end
+
+local tostring = function(value)
+    local num = value
+    local negative = false
+    if num < 0 then
+        negative = true
+        num = -num
+    end
+
+    local wholePart = floor(num)
+    local fracPart = num - wholePart
+
+    local wholeStr = ""
+    if wholePart == 0 then
+        wholeStr = "0"
+    else
+        while wholePart > 0 do
+            local div = floor(wholePart / 10)
+            local digit = wholePart - div * 10
+            local digitStr = "0"
+            if digit == 1 then digitStr = "1" end
+            if digit == 2 then digitStr = "2" end
+            if digit == 3 then digitStr = "3" end
+            if digit == 4 then digitStr = "4" end
+            if digit == 5 then digitStr = "5" end
+            if digit == 6 then digitStr = "6" end
+            if digit == 7 then digitStr = "7" end
+            if digit == 8 then digitStr = "8" end
+            if digit == 9 then digitStr = "9" end
+            wholeStr = digitStr .. wholeStr
+            wholePart = div
+        end
+    end
+
+    local fracStr = ""
+    if fracPart > 0 then
+        local count = 0
+        while fracPart > 0 and count < 6 do
+            fracPart = fracPart * 10
+            local digit = floor(fracPart)
+            fracPart = fracPart - digit
+            local digitStr = "0"
+            if digit == 1 then digitStr = "1" end
+            if digit == 2 then digitStr = "2" end
+            if digit == 3 then digitStr = "3" end
+            if digit == 4 then digitStr = "4" end
+            if digit == 5 then digitStr = "5" end
+            if digit == 6 then digitStr = "6" end
+            if digit == 7 then digitStr = "7" end
+            if digit == 8 then digitStr = "8" end
+            if digit == 9 then digitStr = "9" end
+            fracStr = fracStr .. digitStr
+            count = count + 1
+        end
+        if fracStr == "" then
+            fracStr = "0"
+        end
+        fracStr = "." .. fracStr
+    end
+
+    lastString = wholeStr .. fracStr
+    if negative then
+        lastString = "-" .. lastString
+    end
+
+    return 0
+end
+
+print("LARP WARE ACTIVATED")
+local a = 0
+while a < 101 do
+    tostring(a)
+    local line = "LARPING "
+    line = line .. lastString
+    line = line .. "%"
+    print(line)
+    a = a + 1
+end
+print("WE LARPED BOIII")

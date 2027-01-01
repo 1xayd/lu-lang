@@ -1,0 +1,7 @@
+local a = {}
+a.something = 22
+a["another"] = "hello world"
+print(a.something)
+print(a["another"])
+a.something = "wow"
+print(a.something)

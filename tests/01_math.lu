@@ -1,0 +1,11 @@
+-- Math tests
+print(10 + 20)      -- 30
+print(50 - 15)      -- 35
+print(8 * 4)        -- 32
+print(100 / 2)      -- 50
+print(-5 + 10)      -- 5
+-- EXPECT: 30.000000
+-- EXPECT: 35.000000
+-- EXPECT: 32.000000
+-- EXPECT: 50.000000
+-- EXPECT: 5.000000

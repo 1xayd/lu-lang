@@ -1,0 +1,8 @@
+-- String ops
+local s = "hello"
+print(#s)
+print("a" .. "b")
+print(s[1])
+-- EXPECT: 5.000000
+-- EXPECT: ab
+-- EXPECT: h
