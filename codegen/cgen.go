@@ -141,11 +141,12 @@ typedef Ret (*WrapFnRet)(void*, int, Val*);
 /* Guards deep recursion through multi-return functions so excessive depth
  * raises a clean runtime error instead of exhausting the C stack. */
 #define RT_MAX_MRET_DEPTH 4096
-#ifdef _WIN32
-static __declspec(thread) int rt_mret_depth = 0;
+#if defined(_MSC_VER)
+#define RT_THREAD_LOCAL __declspec(thread)
 #else
-static _Thread_local int rt_mret_depth = 0;
+#define RT_THREAD_LOCAL _Thread_local
 #endif
+static RT_THREAD_LOCAL int rt_mret_depth = 0;
 typedef Val (*LuHostRequireFn)(const char*, int64_t);
 struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
 enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
@@ -363,11 +364,6 @@ static int rt_gc_is_enabled(void) { return gc_enabled; }
 
 /* ---------------- debugger / line reporting ---------------- */
 typedef struct DbgFrame { const char* fn; const char* file; int line; struct DbgFrame* prev; } DbgFrame;
-#if defined(_MSC_VER)
-#define RT_THREAD_LOCAL __declspec(thread)
-#else
-#define RT_THREAD_LOCAL _Thread_local
-#endif
 static RT_THREAD_LOCAL DbgFrame* rt_dbg_top = NULL;
 static volatile int rt_dbg_active = 0;
 static int rt_dbg_trace_on = 0;
@@ -438,7 +434,20 @@ static inline void rt_dbg_tick(int line) {
     if (rt_dbg_is_break(file, line)) rt_dbg_pause(file, line);
 }
 static void rt_dbg_print_stack(void);
-static void rt_die_msg(const char* m) { fprintf(stderr, "runtime error: %s\n", m); rt_dbg_print_stack(); exit(1); }
+/* Thread-local stack of protected-call frames used by pcall/xpcall and by
+ * runtime helpers that must clean up native resources before propagating an
+ * error (e.g. mutexes held across calls). */
+typedef struct RtProtectFrame {
+    jmp_buf jb;
+    struct RtProtectFrame* prev;
+    DbgFrame* dbg_top;
+    int mret_depth;
+    Val err;
+} RtProtectFrame;
+static RT_THREAD_LOCAL RtProtectFrame* rt_protect_top = NULL;
+static void rt_throw_msg(const char* m);
+static void rt_throw_val(Val err);
+static void rt_die_msg(const char* m) { rt_throw_msg(m); }
 static Val rt_nil(void) { Val v; memset(&v, 0, sizeof v); return v; }
 static Val rt_box_int(int64_t x) { Val v = rt_nil(); v.tag = T_INT; v.u.i = x; return v; }
 static Val rt_box_float(double x) { Val v = rt_nil(); v.tag = T_FLOAT; v.u.f = x; return v; }
@@ -461,6 +470,15 @@ static ThreadObj* rt_unbox_thread(Val v) { if (v.tag != T_THREAD || !v.u.p) rt_d
 static RtMutex* rt_unbox_mutex(Val v) { if (v.tag != T_MUTEX || !v.u.p) rt_die_msg("expected mutex"); return (RtMutex*)v.u.p; }
 static ChannelObj* rt_unbox_channel(Val v) { if (v.tag != T_CHANNEL || !v.u.p) rt_die_msg("expected channel"); return (ChannelObj*)v.u.p; }
 static Str* rt_str_lit(const char* p, int64_t n) { if (n < 0 || (uint64_t)n > (uint64_t)UINT32_MAX - sizeof(Str) - 16) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; if (n) memcpy(s->data, p, (size_t)n); s->data[n] = 0; return s; }
+static void rt_throw_msg(const char* m) {
+    if (rt_protect_top) {
+        rt_protect_top->err = rt_box_str(rt_str_lit(m, (int64_t)strlen(m)));
+        longjmp(rt_protect_top->jb, 1);
+    }
+    fprintf(stderr, "runtime error: %s\n", m);
+    rt_dbg_print_stack();
+    exit(1);
+}
 static Str* rt_str_new(int64_t n) { if (n < 0 || (uint64_t)n > (uint64_t)UINT32_MAX - sizeof(Str) - 16) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; s->data[n] = 0; return s; }
 static Clo* rt_clo_new_full(WrapFn f, WrapFnRet mfn, void* env) { Clo* c = (Clo*)gc_alloc(sizeof(Clo)); c->fn = f; c->mfn = mfn; c->env = env; return c; }
 static Clo* rt_clo_new(WrapFn f, void* env) { return rt_clo_new_full(f, NULL, env); }
@@ -536,7 +554,19 @@ static Str* rt_tostr(Val v) {
 static void rt_print_val(Val v) { Str* s = rt_tostr(v); if (s->len) fwrite(s->data, 1, (size_t)s->len, stdout); }
 static void rt_print_tab(void) { fputc('\t', stdout); }
 static void rt_print_nl(void) { fputc('\n', stdout); }
-static void rt_error(Val msg) { Str* s = rt_tostr(msg); fprintf(stderr, "runtime error: "); fwrite(s->data, 1, (size_t)s->len, stderr); fputc('\n', stderr); rt_dbg_print_stack(); exit(1); }
+static void rt_throw_val(Val err) {
+    if (rt_protect_top) {
+        rt_protect_top->err = err;
+        longjmp(rt_protect_top->jb, 1);
+    }
+    Str* s = rt_tostr(err);
+    fprintf(stderr, "runtime error: ");
+    fwrite(s->data, 1, (size_t)s->len, stderr);
+    fputc('\n', stderr);
+    rt_dbg_print_stack();
+    exit(1);
+}
+static void rt_error(Val msg) { rt_throw_val(msg); }
 static Val rt_type(Val v) {
     const char* n = "nil"; int64_t l = 3;
     if (rt_is_closed_handle(v)) v = rt_nil();
@@ -1318,6 +1348,78 @@ static Val rt_call(Val f, int argc, Val* argv) {
     if (f.tag != T_FUNC || !f.u.fn) rt_die_msg("attempt to call non-function");
     if (f.u.fn->mfn) { Ret r = f.u.fn->mfn(f.u.fn->env, argc, argv); return rt_ret_first(&r); }
     return f.u.fn->fn(f.u.fn->env, argc, argv);
+}
+/* Protected calls. Each frame records the debug frame top and the multi-return
+ * depth at entry so that a longjmp unwind leaves everything consistent. */
+static Ret rt_pcall_ret(Val fn, int argc, Val* argv) {
+    RtProtectFrame pf;
+    pf.prev = rt_protect_top;
+    pf.dbg_top = rt_dbg_top;
+    pf.mret_depth = rt_mret_depth;
+    pf.err = rt_nil();
+    rt_protect_top = &pf;
+    if (setjmp(pf.jb) == 0) {
+        Ret callee = rt_call_multi(fn, argc, argv);
+        rt_protect_top = pf.prev;
+        rt_dbg_top = pf.dbg_top;
+        rt_mret_depth = pf.mret_depth;
+        Ret r = rt_ret_empty();
+        rt_ret_push(&r, rt_box_bool(true));
+        for (int i = 0; i < callee.n; i++) rt_ret_push(&r, rt_ret_get(&callee, i));
+        return r;
+    }
+    rt_protect_top = pf.prev;
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
+    Ret r = rt_ret_empty();
+    rt_ret_push(&r, rt_box_bool(false));
+    rt_ret_push(&r, pf.err);
+    return r;
+}
+static Ret rt_xpcall_ret(Val fn, Val handler, int argc, Val* argv) {
+    RtProtectFrame pf;
+    pf.prev = rt_protect_top;
+    pf.dbg_top = rt_dbg_top;
+    pf.mret_depth = rt_mret_depth;
+    pf.err = rt_nil();
+    rt_protect_top = &pf;
+    if (setjmp(pf.jb) == 0) {
+        Ret callee = rt_call_multi(fn, argc, argv);
+        rt_protect_top = pf.prev;
+        rt_dbg_top = pf.dbg_top;
+        rt_mret_depth = pf.mret_depth;
+        Ret r = rt_ret_empty();
+        rt_ret_push(&r, rt_box_bool(true));
+        for (int i = 0; i < callee.n; i++) rt_ret_push(&r, rt_ret_get(&callee, i));
+        return r;
+    }
+    rt_protect_top = pf.prev;
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
+    Val err = pf.err;
+    RtProtectFrame hf;
+    hf.prev = rt_protect_top;
+    hf.dbg_top = rt_dbg_top;
+    hf.mret_depth = rt_mret_depth;
+    hf.err = rt_nil();
+    rt_protect_top = &hf;
+    if (setjmp(hf.jb) == 0) {
+        Ret h = rt_call_multi(handler, 1, &err);
+        rt_protect_top = hf.prev;
+        rt_dbg_top = hf.dbg_top;
+        rt_mret_depth = hf.mret_depth;
+        Ret r = rt_ret_empty();
+        rt_ret_push(&r, rt_box_bool(false));
+        rt_ret_push(&r, rt_ret_get(&h, 0));
+        return r;
+    }
+    rt_protect_top = hf.prev;
+    rt_dbg_top = hf.dbg_top;
+    rt_mret_depth = hf.mret_depth;
+    Ret r = rt_ret_empty();
+    rt_ret_push(&r, rt_box_bool(false));
+    rt_ret_push(&r, hf.err);
+    return r;
 }
 /* Tables used as vararg lists and multi-return expansion. */
 static Tbl* rt_tbl_from_args(int n, Val* args) {
@@ -2327,8 +2429,24 @@ static Ret rt_thread_with_ret(Val mv, Val fn, int argc, Val* argv) {
     if (fn.tag != T_FUNC || !fn.u.fn) rt_die_msg("thread.with expects a function");
     RtMutex* m = rt_unbox_mutex(mv);
     rt_mu_lock(m);
-    Ret r = rt_call_multi(fn, argc, argv);
+    RtProtectFrame pf;
+    pf.prev = rt_protect_top;
+    pf.dbg_top = rt_dbg_top;
+    pf.mret_depth = rt_mret_depth;
+    pf.err = rt_nil();
+    rt_protect_top = &pf;
+    if (setjmp(pf.jb) == 0) {
+        Ret r = rt_call_multi(fn, argc, argv);
+        rt_protect_top = pf.prev;
+        rt_mu_unlock(m);
+        return r;
+    }
+    rt_protect_top = pf.prev;
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
     rt_mu_unlock(m);
+    rt_throw_val(pf.err);
+    Ret r = rt_ret_empty();
     return r;
 }
 static Val rt_thread_with(Val mv, Val fn, int argc, Val* argv) {
@@ -4911,7 +5029,7 @@ func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
 	case *ast.CallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
 			switch name {
-			case "table.unpack", "thread.join", "thread.with":
+			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall":
 				return nil, maxReturnValues, true
 			case "select":
 				if len(x.Args) > 0 {
@@ -5050,6 +5168,44 @@ func (g *cgen) packCallArgs(lead []string, args []ast.Expr, expandLast bool) (st
 	return arr, cnt, nil
 }
 
+// emitProtectedRet evaluates the function, optional message handler, and
+// forwarded arguments of pcall/xpcall eagerly left-to-right, then emits the
+// protected runtime call. It returns the C variable holding the result Ret.
+func (g *cgen) emitProtectedRet(name string, args []ast.Expr) (string, error) {
+	if name == "pcall" && len(args) < 1 {
+		return "", fmt.Errorf("type error: pcall expects at least 1 argument")
+	}
+	if name == "xpcall" && len(args) < 2 {
+		return "", fmt.Errorf("type error: xpcall expects at least 2 arguments")
+	}
+	fnV, fnT, err := g.emitExpr(args[0])
+	if err != nil {
+		return "", err
+	}
+	fnA := g.snap(g.coerce(fnV, fnT, Type{K: KAny}), Type{K: KAny})
+	handlerA := ""
+	rest := args[1:]
+	if name == "xpcall" {
+		hV, hT, err := g.emitExpr(args[1])
+		if err != nil {
+			return "", err
+		}
+		handlerA = g.snap(g.coerce(hV, hT, Type{K: KAny}), Type{K: KAny})
+		rest = args[2:]
+	}
+	arr, cnt, err := g.packCallArgs(nil, rest, true)
+	if err != nil {
+		return "", err
+	}
+	ret := g.newTemp("Ret")
+	if name == "xpcall" {
+		g.line("%s = rt_xpcall_ret(%s, %s, (int)(%s), %s);", ret, fnA, handlerA, cnt, arr)
+	} else {
+		g.line("%s = rt_pcall_ret(%s, (int)(%s), %s);", ret, fnA, cnt, arr)
+	}
+	return ret, nil
+}
+
 // emitMultiValues evaluates e, expanding multiple values, into a Ret temp.
 // It returns the C variable name of the Ret and the static position types.
 func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
@@ -5077,6 +5233,12 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 	case *ast.CallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
 			switch name {
+			case "pcall", "xpcall":
+				ret, err := g.emitProtectedRet(name, x.Args)
+				if err != nil {
+					return "", nil, err
+				}
+				return ret, nil, nil
 			case "table.unpack":
 				eval := func(i int, def string) (string, error) {
 					if i >= len(x.Args) {
@@ -5547,7 +5709,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 	// Builtins that already pack their own argument list through packCallArgs.
 	selfPacking := false
 	switch name {
-	case "print", "select", "table.pack", "string.format", "thread.spawn", "thread.with", "ffi.call":
+	case "print", "select", "table.pack", "string.format", "thread.spawn", "thread.with", "ffi.call", "pcall", "xpcall":
 		selfPacking = true
 	}
 	// When the last argument can expand to multiple values, evaluate every
@@ -5718,6 +5880,14 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		}
 		ret := g.newTemp("Ret")
 		g.line("%s = rt_select_ret(%s, %s, %s);", ret, idx, cnt, arr)
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
+		return v, Type{K: KAny}, nil
+	case "pcall", "xpcall":
+		ret, err := g.emitProtectedRet(name, allArgs)
+		if err != nil {
+			return "", Type{}, err
+		}
 		v := g.newTemp("Val")
 		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
 		return v, Type{K: KAny}, nil
