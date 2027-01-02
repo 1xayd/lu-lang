@@ -276,8 +276,8 @@ end
 }
 
 func TestRound4PcallUncaughtErrorRemainsFatal(t *testing.T) {
-	stdout, stderr, code := round4RunProgram(t, `local ok = pcall(function() error("caught") end)
-print(ok)
+	stdout, stderr, code := round4RunProgram(t, `local ok, e = pcall(function() error("caught") end)
+print(ok, e)
 error("uncaught")
 print("after")
 `)
@@ -287,7 +287,7 @@ print("after")
 	if !strings.Contains(stderr, "runtime error: uncaught") {
 		t.Fatalf("stderr %q missing runtime error message", stderr)
 	}
-	if !strings.Contains(stdout, "true") {
+	if !strings.Contains(stdout, "false") || !strings.Contains(stdout, "caught") {
 		t.Fatalf("stdout %q missing prior protected-call result", stdout)
 	}
 	if strings.Contains(stdout, "after") {
