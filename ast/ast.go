@@ -9,9 +9,55 @@ type LocalStmt struct {
 	Line   int
 	Names  []string
 	Values []Expr
+	// Const marks compile-time constants declared with `const` or `enum`.
+	// Constant symbols are folded at use sites when they hold scalars and
+	// cannot be reassigned.
+	Const bool
 }
 
 func (*LocalStmt) stmtNode() {}
+
+// GotoStmt is `goto label`. Labels are function-scoped like Lua: a label is
+// visible in the block where it is declared and all nested blocks.
+type GotoStmt struct {
+	Line int
+	Name string
+}
+
+func (*GotoStmt) stmtNode() {}
+
+// LabelStmt is `::label::`.
+type LabelStmt struct {
+	Line int
+	Name string
+}
+
+func (*LabelStmt) stmtNode() {}
+
+// InterfaceStmt declares a lightweight trait/interface:
+//
+//	interface Shape { area, name }
+//
+// It creates a table value (Shape) with a method-name list plus a `check`
+// helper, and enables `struct X implements Shape` validation.
+type InterfaceStmt struct {
+	Line    int
+	Name    string
+	Methods []string
+}
+
+func (*InterfaceStmt) stmtNode() {}
+
+// ImplementsStmt is emitted by the parser after a struct declaration that
+// carries an `implements Iface, ...` clause. The resolver verifies that the
+// struct table defines every method required by each interface.
+type ImplementsStmt struct {
+	Line       int
+	Struct     string
+	Interfaces []string
+}
+
+func (*ImplementsStmt) stmtNode() {}
 
 // LocalFuncStmt declares a recursive local function: local function f(...) ... end
 type LocalFuncStmt struct {

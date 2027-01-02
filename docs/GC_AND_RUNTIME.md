@@ -135,7 +135,17 @@ GC-scanned objects.
 
 - Conservative scanning can retain unreachable objects if a stale word looks
   like a valid object pointer.
-- No finalizers or weak references; thread/mutex/channel OS resources are
+- No finalizers; weak tables (`table.weak(t, "k"|"v"|"kv"|"ephemeron")`)
+  are implemented by tagging tables with a weak mode. During collection the
+  table's array buffer stays strong while hash entries are scanned according
+  to the mode: weak keys/values are not traced, ephemeron values are traced
+  only after their key is proven alive (fixed-point loop), and entries whose
+  weak side did not survive are tombstoned at the end of the cycle. Table
+  objects are identified in the GC worklist by a kind tag stored in the upper
+  bits of the object header state, so strong tables still use the fast raw
+  word scan. Because stack/register scanning is conservative, stale pointers
+  can delay clearing until a later cycle; integer/boolean keys never die and
+  array-part entries are always strong. Thread/mutex/channel OS resources are
   released by the OS at process exit (mutexes/channels are not destroyed on
   collection, and detached thread handles are closed on detach).
 - Automatic collection is paused while worker threads are active and disabled

@@ -21,9 +21,18 @@ expanded arguments raise `runtime error: too many arguments (limit 64)`.
 | `error(msg)` | raises `msg` (any value; preserved as-is for protected calls); uncaught, prints `runtime error: <msg>` to stderr (+ stack traceback with `-debug`) and exits with status 1 |
 | `pcall(f, ...)` | protected call: returns `true, results...` on success, or `false, err` on failure (see Protected calls) |
 | `xpcall(f, msgh, ...)` | protected call with message handler: like `pcall`, but on failure calls `msgh(err)` protected and returns `false, handler_result` (or `false, handler_error`) |
-| `rawlen(v)` | string/table/buffer length (like `#`) |
-| `rawget(t, k)` | table lookup ignoring the prototype chain (struct methods); returns `nil` if absent |
-| `rawset(t, k, v)` | writes an own table entry (never touches the prototype); returns `nil` |
+| `rawlen(v)` | string/table/buffer length (like `#`, ignoring `__len`) |
+| `rawget(t, k)` | table lookup ignoring the prototype chain and `__index`; returns `nil` if absent |
+| `rawset(t, k, v)` | writes an own table entry (never touches the prototype or `__newindex`); returns `nil` |
+| `setmetatable(t, mt)` | attaches a metatable table (or `nil`) to `t` and returns `t`; errors if protected by `__metatable` |
+| `getmetatable(t)` | returns the metatable of table `t` (or its `__metatable` field) or `nil` |
+| `implements(value, iface)` | returns whether table `value` exposes every method listed by an interface table (argument order is interchangeable) |
+
+`table.weak(t, mode)` / `table.weakmode(t)` configure and inspect weak tables
+(`"k"`, `"v"`, `"kv"`, `"ephemeron"`); see `LANGUAGE.md` for semantics and the
+conservative-GC caveat. `debug.traceback([msg])` returns the current traceback
+(with `msg` prefixed), or the original error traceback when called inside an
+`xpcall` handler or with the last caught error string.
 
 ### Protected calls
 
@@ -63,6 +72,16 @@ frame:
   thread-local, so nested calls and worker threads are independent. Helpers
   that hold resources (such as `thread.with`) release them on error so a
   caught failure leaves the mutex unlocked.
+- **Tracebacks:** when an error is thrown under a protected call, the runtime
+  snapshots the originating stack traceback. `xpcall` handlers can call
+  `debug.traceback()` / `debug.traceback(err)` to get that original trace;
+  `pcall` callers can use `debug.traceback(err)` with the caught error string,
+  and table error values gain a `traceback` field. Handler errors produce
+  their own snapshot. Without `-debug` only the `stack traceback:` header is
+  captured; module frames and line numbers appear with `-debug`.
+- **Stack overflow:** single-return recursion overflow is caught as
+  `false, "stack overflow"` and restores the depth counters for subsequent
+  calls.
 - **Shadowing:** `pcall` and `xpcall` are ordinary builtin names and can be
   shadowed by locals or globals like any other builtin.
 
