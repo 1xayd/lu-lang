@@ -29,7 +29,7 @@ typedef struct RtPatResult {
 
 static int rt_pat_class(int c, int cl) {
     int res;
-    switch (cl) {
+    switch (tolower(cl)) {
     case 'a': res = isalpha((unsigned char)c); break;
     case 'c': res = iscntrl((unsigned char)c); break;
     case 'd': res = isdigit((unsigned char)c); break;
@@ -43,6 +43,9 @@ static int rt_pat_class(int c, int cl) {
     case 'z': res = (c == 0); break;
     default: return (cl == c);
     }
+    /* Uppercase class letters (%D, %S, ...) are the complement of the
+     * corresponding lowercase class. */
+    if (isupper(cl)) res = !res;
     return res;
 }
 
@@ -403,10 +406,24 @@ static void rt_pat_add_capture(Str* s, RtPatMatch* ms, const unsigned char* subj
     if (ms->capture[idx].len > 0) rt_sb_append(out, len, cap, (const char*)ms->capture[idx].init, (size_t)ms->capture[idx].len);
 }
 
+static void rt_pat_invalid_repl(Val v) {
+    const char* what = "value";
+    switch (v.tag) {
+    case T_BOOL: what = "boolean"; break;
+    case T_TABLE: what = "table"; break;
+    case T_FUNC: what = "function"; break;
+    case T_NIL: what = "nil"; break;
+    default: what = "value"; break;
+    }
+    char msg[64];
+    snprintf(msg, sizeof msg, "invalid replacement value (a %s)", what);
+    rt_die_msg(msg);
+}
+
 static void rt_pat_add_value(Str* s, RtPatMatch* ms, const unsigned char* subj, const unsigned char* e, Val repl,
                              char** out, size_t* len, size_t* cap) {
     if (repl.tag == T_STR || repl.tag == T_INT || repl.tag == T_FLOAT) {
-        Str* rep = (repl.tag == T_STR) ? repl.u.s : rt_tostr(repl);
+        Str* rep = (repl.tag == T_STR) ? repl.u.s : rt_val_fmt(repl);
         for (int64_t k = 0; k < rep->len; k++) {
             unsigned char c = rep->data[k];
             if (c != '%') { rt_sb_append(out, len, cap, (const char*)&c, 1); continue; }
@@ -445,12 +462,13 @@ static void rt_pat_add_value(Str* s, RtPatMatch* ms, const unsigned char* subj, 
             rt_pat_add_capture(s, ms, subj, e, -1, out, len, cap);
             return;
         }
+        if (res.tag != T_STR && res.tag != T_INT && res.tag != T_FLOAT) rt_pat_invalid_repl(res);
     } else if (repl.tag == T_FUNC) {
         Val args[RT_PAT_MAXCAPS];
         int argc = 0;
         if (ms->level == 0) { args[argc++] = key; }
         else {
-            for (int i = 0; i < ms->level && i < RT_PAT_MAXCAPS - 1; i++) {
+            for (int i = 0; i < ms->level && i < RT_PAT_MAXCAPS; i++) {
                 if (ms->capture[i].len == RT_PAT_POSITION) args[argc++] = rt_box_int((int64_t)(ms->capture[i].init - s->data) + 1);
                 else {
                     int64_t n = (int64_t)ms->capture[i].len;
@@ -462,11 +480,11 @@ static void rt_pat_add_value(Str* s, RtPatMatch* ms, const unsigned char* subj, 
             }
         }
         res = rt_call(repl, argc, args);
-        if (res.tag == T_NIL || res.tag == T_BOOL || res.tag == T_TABLE || res.tag == T_FUNC) {
-            if (res.tag == T_BOOL && res.u.b) rt_die_msg("invalid replacement value (a boolean)");
+        if (res.tag == T_NIL || (res.tag == T_BOOL && !res.u.b)) {
             rt_pat_add_capture(s, ms, subj, e, -1, out, len, cap);
             return;
         }
+        if (res.tag != T_STR && res.tag != T_INT && res.tag != T_FLOAT) rt_pat_invalid_repl(res);
     } else {
         rt_die_msg("string.gsub: replacement must be a string, function or table");
     }
@@ -475,6 +493,8 @@ static void rt_pat_add_value(Str* s, RtPatMatch* ms, const unsigned char* subj, 
 }
 
 static Ret rt_pat_gsub_ret(Str* src, Str* pat, Val repl, int64_t maxn, int hasMax) {
+    if (!(repl.tag == T_STR || repl.tag == T_INT || repl.tag == T_FLOAT || repl.tag == T_TABLE || repl.tag == T_FUNC))
+        rt_die_msg("string.gsub: replacement must be a string, function or table");
     char* out = NULL; size_t len = 0, cap = 0;
     const unsigned char* p = pat->data;
     const unsigned char* p_end = pat->data + pat->len;

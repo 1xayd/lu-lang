@@ -3,7 +3,7 @@ package codegen
 // stdlibRTJson implements json.encode / json.encode_pretty / json.decode.
 const stdlibRTJson = `
 /* ---------------- JSON ---------------- */
-static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pretty, int indent, Tbl** stack, int depth);
+static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pretty, int indent, int step, Tbl** stack, int depth);
 
 static void rt_json_raw(char** out, size_t* len, size_t* cap, const char* s) {
     rt_sb_append(out, len, cap, s, strlen(s));
@@ -73,7 +73,7 @@ static char* rt_json_memdup(const char* p, int64_t n) {
     return r;
 }
 
-static void rt_json_enc_tbl(char** out, size_t* len, size_t* cap, Tbl* t, int pretty, int indent, Tbl** stack, int depth) {
+static void rt_json_enc_tbl(char** out, size_t* len, size_t* cap, Tbl* t, int pretty, int indent, int step, Tbl** stack, int depth) {
     if (depth >= 256) rt_die_msg("json.encode: maximum nesting depth exceeded");
     for (int i = 0; i < depth; i++) if (stack[i] == t) rt_die_msg("json.encode: cannot encode cyclic table");
     stack[depth] = t;
@@ -87,8 +87,8 @@ static void rt_json_enc_tbl(char** out, size_t* len, size_t* cap, Tbl* t, int pr
         rt_sb_append(out, len, cap, "[", 1);
         for (int64_t i = 0; i < t->arrlen; i++) {
             if (i) rt_sb_append(out, len, cap, ",", 1);
-            if (pretty) { rt_sb_append(out, len, cap, "\n", 1); rt_json_indent(out, len, cap, indent + 2); }
-            rt_json_enc_val(out, len, cap, rt_tbl_arr_get(t, i), pretty, indent + 2, stack, depth + 1);
+            if (pretty) { rt_sb_append(out, len, cap, "\n", 1); rt_json_indent(out, len, cap, indent + step); }
+            rt_json_enc_val(out, len, cap, rt_tbl_arr_get(t, i), pretty, indent + step, step, stack, depth + 1);
         }
         if (pretty && t->arrlen > 0) { rt_sb_append(out, len, cap, "\n", 1); rt_json_indent(out, len, cap, indent); }
         rt_sb_append(out, len, cap, "]", 1);
@@ -132,13 +132,23 @@ static void rt_json_enc_tbl(char** out, size_t* len, size_t* cap, Tbl* t, int pr
         }
     }
     qsort(keys, (size_t)nk, sizeof(RtJsonKey), rt_json_key_cmp);
+    /* An array index ("1") and a string key ("1") can serialize identically;
+     * JSON objects must not contain duplicate keys. */
+    for (int64_t i = 1; i < nk; i++) {
+        if (keys[i].klen == keys[i - 1].klen && keys[i].klen > 0 &&
+            memcmp(keys[i].key, keys[i - 1].key, (size_t)keys[i].klen) == 0) {
+            for (int64_t j = 0; j < nk; j++) free(keys[j].key);
+            free(keys);
+            rt_die_msg("json.encode: duplicate object key");
+        }
+    }
     rt_sb_append(out, len, cap, "{", 1);
     for (int64_t i = 0; i < nk; i++) {
         if (i) rt_sb_append(out, len, cap, ",", 1);
-        if (pretty) { rt_sb_append(out, len, cap, "\n", 1); rt_json_indent(out, len, cap, indent + 2); }
+        if (pretty) { rt_sb_append(out, len, cap, "\n", 1); rt_json_indent(out, len, cap, indent + step); }
         rt_json_encode_string(out, len, cap, rt_str_lit(keys[i].key, keys[i].klen));
         rt_sb_append(out, len, cap, pretty ? ": " : ":", pretty ? 2 : 1);
-        rt_json_enc_val(out, len, cap, keys[i].val, pretty, indent + 2, stack, depth + 1);
+        rt_json_enc_val(out, len, cap, keys[i].val, pretty, indent + step, step, stack, depth + 1);
         free(keys[i].key);
     }
     free(keys);
@@ -146,7 +156,7 @@ static void rt_json_enc_tbl(char** out, size_t* len, size_t* cap, Tbl* t, int pr
     rt_sb_append(out, len, cap, "}", 1);
 }
 
-static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pretty, int indent, Tbl** stack, int depth) {
+static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pretty, int indent, int step, Tbl** stack, int depth) {
     switch (v.tag) {
     case T_NIL: rt_sb_append(out, len, cap, "null", 4); break;
     case T_BOOL: if (v.u.b) rt_sb_append(out, len, cap, "true", 4); else rt_sb_append(out, len, cap, "false", 5); break;
@@ -158,7 +168,7 @@ static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pre
     }
     case T_FLOAT: rt_json_encode_float(out, len, cap, v.u.f); break;
     case T_STR: if (v.u.s) rt_json_encode_string(out, len, cap, v.u.s); else rt_sb_append(out, len, cap, "null", 4); break;
-    case T_TABLE: rt_json_enc_tbl(out, len, cap, v.u.t, pretty, indent, stack, depth); break;
+    case T_TABLE: rt_json_enc_tbl(out, len, cap, v.u.t, pretty, indent, step, stack, depth); break;
     default: rt_die_msg("json.encode: unsupported value type");
     }
 }
@@ -166,10 +176,9 @@ static void rt_json_enc_val(char** out, size_t* len, size_t* cap, Val v, int pre
 static Val rt_json_encode(Val v, int pretty, int64_t indent_step) {
     if (indent_step < 0) indent_step = 0;
     if (indent_step > 16) indent_step = 16;
-    (void)indent_step;
     char* out = NULL; size_t len = 0, cap = 0;
     Tbl* stack[256];
-    rt_json_enc_val(&out, &len, &cap, v, pretty, 0, stack, 0);
+    rt_json_enc_val(&out, &len, &cap, v, pretty, 0, (int)indent_step, stack, 0);
     Str* r = rt_str_lit(out ? out : "", (int64_t)len);
     free(out);
     return rt_box_str(r);

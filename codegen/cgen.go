@@ -4125,7 +4125,27 @@ func (g *cgen) coerce(expr string, from, to Type) string {
 	if to.K == KAny {
 		return boxExpr(expr, from)
 	}
-	return expr
+	// Known-to-known mismatches should have been rejected by the resolver;
+	// never emit a mistyped C expression (which would surface as a raw C
+	// compiler error). Emit a catchable runtime type error instead.
+	zero := "((void)0)"
+	switch to.K {
+	case KInt:
+		zero = "((int64_t)0)"
+	case KFloat:
+		zero = "0.0"
+	case KBool:
+		zero = "false"
+	case KString:
+		zero = "((Str*)NULL)"
+	case KTable:
+		zero = "((Tbl*)NULL)"
+	case KFunc:
+		zero = "((Clo*)NULL)"
+	case KNil:
+		zero = "rt_nil()"
+	}
+	return fmt.Sprintf("((rt_die_msg(\"type error: expected %s, got %s\"), %s))", to, from, zero)
 }
 
 // isConstC returns true for operands that are safe to use as rvalues directly.

@@ -61,6 +61,109 @@ var stdlibArity = map[string][2]int{
 	"fs.watch": {1, 1}, "fs.watch_poll": {1, 1}, "fs.watch_close": {1, 1}, "fs.symlink": {2, 2},
 }
 
+type stdlibArgKind uint8
+
+const (
+	stdlibArgAny stdlibArgKind = iota
+	stdlibArgString
+	stdlibArgInt
+	stdlibArgBool
+	stdlibArgTable
+)
+
+func checkStdlibArgType(name string, i int, kind stdlibArgKind, t Type) error {
+	if t.K == KAny || t.K == KUnknown {
+		return nil
+	}
+	switch kind {
+	case stdlibArgString:
+		if t.K != KString {
+			return fmt.Errorf("type error: %s argument %d must be a string, got %s", name, i+1, t)
+		}
+	case stdlibArgInt:
+		// Float values are accepted in integer positions when they hold an
+		// exact integral value; the runtime conversion checks integrality.
+		if t.K != KInt && t.K != KFloat {
+			return fmt.Errorf("type error: %s argument %d must be an integer, got %s", name, i+1, t)
+		}
+	case stdlibArgBool:
+		if t.K != KBool {
+			return fmt.Errorf("type error: %s argument %d must be a boolean, got %s", name, i+1, t)
+		}
+	case stdlibArgTable:
+		if t.K != KTable {
+			return fmt.Errorf("type error: %s argument %d must be a table, got %s", name, i+1, t)
+		}
+	}
+	return nil
+}
+
+// stdlibArgSpecs lists the static argument types coerced by emitStdlibBuiltin.
+// Positions not listed (or stdlibArgAny) accept any value and are validated at
+// runtime; KAny/KUnknown callers always pass static checks.
+var stdlibArgSpecs = map[string][]stdlibArgKind{
+	"utf8.len":        {stdlibArgString},
+	"utf8.sub":        {stdlibArgString, stdlibArgInt, stdlibArgInt},
+	"utf8.codepoint":  {stdlibArgString, stdlibArgInt},
+	"utf8.upper":      {stdlibArgString},
+	"utf8.lower":      {stdlibArgString},
+	"utf8.valid":      {stdlibArgString},
+	"utf8.chars":      {stdlibArgString},
+	"utf8.codepoints": {stdlibArgString},
+	"utf8.offset":     {stdlibArgString, stdlibArgInt},
+	"utf8.reverse":    {stdlibArgString},
+	"utf8.normalize":  {stdlibArgString, stdlibArgString},
+
+	"string.match":   {stdlibArgString, stdlibArgString, stdlibArgInt},
+	"string.gmatch":  {stdlibArgString, stdlibArgString, stdlibArgInt},
+	"string.matches": {stdlibArgString, stdlibArgString, stdlibArgInt},
+	"string.gsub":    {stdlibArgString, stdlibArgString, stdlibArgAny, stdlibArgInt},
+
+	"json.encode":        {stdlibArgAny},
+	"json.encode_pretty": {stdlibArgAny, stdlibArgInt},
+	"json.decode":        {stdlibArgString},
+
+	"compress.gzip":    {stdlibArgString},
+	"compress.gunzip":  {stdlibArgString},
+	"compress.zlib":    {stdlibArgString},
+	"compress.unzlib":  {stdlibArgString},
+	"compress.deflate": {stdlibArgString},
+	"compress.inflate": {stdlibArgString},
+	"compress.crc32":   {stdlibArgString},
+	"compress.adler32": {stdlibArgString},
+
+	"net.tcp_listen":   {stdlibArgAny, stdlibArgAny, stdlibArgInt},
+	"net.recv":         {stdlibArgAny, stdlibArgInt},
+	"net.recv_exact":   {stdlibArgAny, stdlibArgInt},
+	"net.settimeout":   {stdlibArgAny, stdlibArgInt},
+	"net.udp_recvfrom": {stdlibArgAny, stdlibArgInt},
+	"net.udp_recv":     {stdlibArgAny, stdlibArgInt},
+
+	"random.seed":  {stdlibArgInt},
+	"random.int":   {stdlibArgInt, stdlibArgInt},
+	"random.range": {stdlibArgInt, stdlibArgInt},
+	"random.bytes": {stdlibArgInt},
+
+	"date.format":     {stdlibArgString, stdlibArgInt},
+	"date.utc":        {stdlibArgString, stdlibArgInt},
+	"os.date":         {stdlibArgString, stdlibArgInt},
+	"date.parts":      {stdlibArgInt, stdlibArgBool},
+	"date.from_parts": {stdlibArgTable, stdlibArgBool},
+	"date.iso8601":    {stdlibArgInt},
+	"date.parse":      {stdlibArgString},
+
+	"fs.basename":   {stdlibArgString},
+	"fs.dirname":    {stdlibArgString},
+	"fs.ext":        {stdlibArgString},
+	"fs.abspath":    {stdlibArgString},
+	"fs.exists":     {stdlibArgString},
+	"fs.is_file":    {stdlibArgString},
+	"fs.is_dir":     {stdlibArgString},
+	"fs.is_symlink": {stdlibArgString},
+	"fs.mkdir":      {stdlibArgString},
+	"fs.size":       {stdlibArgString},
+}
+
 func validateStdlibArgs(name string, ts []Type, args []ast.Expr, expandable, method bool) (error, bool) {
 	lim, ok := stdlibArity[name]
 	if !ok {
@@ -70,9 +173,35 @@ func validateStdlibArgs(name string, ts []Type, args []ast.Expr, expandable, met
 	_ = method
 	n := len(ts)
 	lo, hi := lim[0], lim[1]
+	checkTypes := func(limit int) error {
+		spec, ok := stdlibArgSpecs[name]
+		if !ok {
+			return nil
+		}
+		if limit > len(ts) {
+			limit = len(ts)
+		}
+		if limit > len(spec) {
+			limit = len(spec)
+		}
+		for i := 0; i < limit; i++ {
+			if spec[i] == stdlibArgAny {
+				continue
+			}
+			if err := checkStdlibArgType(name, i, spec[i], ts[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	if expandable && n > 0 {
 		if hi >= 0 && n-1 > hi {
 			return fmt.Errorf("type error: %s expects at most %d argument(s), got %d", name, hi, n-1), true
+		}
+		// The final argument expands to an unknown number of values; only the
+		// fixed prefix can be type-checked statically.
+		if err := checkTypes(n - 1); err != nil {
+			return err, true
 		}
 		return nil, true
 	}
@@ -84,6 +213,9 @@ func validateStdlibArgs(name string, ts []Type, args []ast.Expr, expandable, met
 			return fmt.Errorf("type error: %s expects at least %d argument(s), got %d", name, lo, n), true
 		}
 		return fmt.Errorf("type error: %s expects %d..%d arguments, got %d", name, lo, hi, n), true
+	}
+	if err := checkTypes(n); err != nil {
+		return err, true
 	}
 	return nil, true
 }

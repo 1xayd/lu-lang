@@ -290,6 +290,13 @@ static Str* rt_u8_case(Str* s, int upper) {
         int32_t cp; int bad;
         int step = rt_u8_decode(s->data + i, s->len - i, &cp, &bad);
         if (step <= 0) break;
+        if (bad) {
+            /* Lu strings are byte strings: preserve invalid bytes verbatim
+             * instead of expanding them into U+FFFD. */
+            rt_sb_append(&out, &len, &cap, (const char*)s->data + i, 1);
+            i += 1;
+            continue;
+        }
         int32_t m = rt_u8_case_cp(cp, upper);
         rt_u8_append_cp(&out, &len, &cap, m);
         /* U+0130 (Latin capital I with dot above) lowercases to i + U+0307. */
@@ -428,11 +435,23 @@ static Str* rt_u8_normalize(Str* s, Str* form) {
     if (!compose) {
         for (int64_t k = 0; k < dec.n; k++) rt_cp_push(&res, dec.v[k]);
     } else {
+        /* Standard canonical composition with blocking: a mark composes with
+         * the last starter only when no intervening mark has an equal or
+         * higher combining class. */
+        int64_t starter = -1;
+        int last_ccc = 0;
         for (int64_t k = 0; k < dec.n; k++) {
             int32_t cp = dec.v[k];
-            if (res.n > 0 && rt_norm_ccc(cp) != 0) {
-                int32_t comp = rt_norm_compose(res.v[res.n - 1], cp);
-                if (comp != 0) { res.v[res.n - 1] = comp; continue; }
+            int ccc = rt_norm_ccc(cp);
+            if (starter >= 0 && ccc != 0 && last_ccc < ccc) {
+                int32_t comp = rt_norm_compose(res.v[starter], cp);
+                if (comp != 0) { res.v[starter] = comp; continue; }
+            }
+            if (ccc == 0) {
+                starter = res.n;
+                last_ccc = 0;
+            } else {
+                last_ccc = ccc;
             }
             rt_cp_push(&res, cp);
         }

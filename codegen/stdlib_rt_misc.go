@@ -154,6 +154,15 @@ static Val rt_date_parts(int64_t epoch, int utc) {
     rt_tbl_set(r, rt_box_str(rt_str_lit("epoch", 5)), rt_box_int(epoch));
     return rt_box_table(r);
 }
+static int rt_date_is_leap(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+}
+static int rt_date_days_in_month(int y, int mo) {
+    static const int md[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (mo < 1 || mo > 12) return 0;
+    if (mo == 2 && rt_date_is_leap(y)) return 29;
+    return md[mo - 1];
+}
 static int64_t rt_date_field(Tbl* t, const char* key, int64_t def, int required) {
     Val v = rt_tbl_get(t, rt_box_str(rt_str_lit(key, (int64_t)strlen(key))));
     if (v.tag == T_NIL) {
@@ -174,13 +183,18 @@ static int64_t rt_date_field(Tbl* t, const char* key, int64_t def, int required)
 static int64_t rt_date_from_parts(Val tv, int utc) {
     if (tv.tag != T_TABLE || !tv.u.t) rt_die_msg("date.from_parts expects a table");
     Tbl* t = tv.u.t;
-    int y = (int)rt_date_field(t, "year", 0, 1);
-    int mo = (int)rt_date_field(t, "month", 0, 1);
-    int d = (int)rt_date_field(t, "day", 0, 1);
-    int h = (int)rt_date_field(t, "hour", 0, 0);
-    int mi = (int)rt_date_field(t, "min", 0, 0);
-    int s = (int)rt_date_field(t, "sec", 0, 0);
-    if (mo < 1 || mo > 12 || d < 1 || d > 31) rt_die_msg("date.from_parts: invalid month or day");
+    int64_t y64 = rt_date_field(t, "year", 0, 1);
+    int64_t mo64 = rt_date_field(t, "month", 0, 1);
+    int64_t d64 = rt_date_field(t, "day", 0, 1);
+    int64_t h64 = rt_date_field(t, "hour", 0, 0);
+    int64_t mi64 = rt_date_field(t, "min", 0, 0);
+    int64_t s64 = rt_date_field(t, "sec", 0, 0);
+    if (y64 < -9999 || y64 > 9999) rt_die_msg("date.from_parts: year out of range");
+    if (mo64 < 1 || mo64 > 12 || d64 < 1 || d64 > rt_date_days_in_month((int)y64, (int)mo64))
+        rt_die_msg("date.from_parts: invalid month or day");
+    if (h64 < 0 || h64 > 23 || mi64 < 0 || mi64 > 59 || s64 < 0 || s64 > 60)
+        rt_die_msg("date.from_parts: invalid time field");
+    int y = (int)y64, mo = (int)mo64, d = (int)d64, h = (int)h64, mi = (int)mi64, s = (int)s64;
     if (utc) return rt_date_epoch_utc(y, mo, d, h, mi, s);
     struct tm tm;
     memset(&tm, 0, sizeof tm);
@@ -239,14 +253,20 @@ static int64_t rt_date_parse(Str* s) {
             int oh, om = 0;
             if (i + 3 > n || !rt_date_digits(p + i + 1, 2, &oh)) rt_die_msg("date.parse: invalid timezone offset");
             i += 3;
-            if (i < n && p[i] == ':') i++;
-            if (i + 2 <= n && rt_date_digits(p + i, 2, &om)) i += 2;
+            if (i < n && p[i] == ':') {
+                if (i + 3 > n || !rt_date_digits(p + i + 1, 2, &om)) rt_die_msg("date.parse: invalid timezone offset");
+                i += 3;
+            } else if (i + 2 <= n && p[i] >= '0' && p[i] <= '9') {
+                if (!rt_date_digits(p + i, 2, &om)) rt_die_msg("date.parse: invalid timezone offset");
+                i += 2;
+            }
+            if (oh > 23 || om > 59) rt_die_msg("date.parse: invalid timezone offset");
             off = sign * (oh * 3600 + om * 60);
         }
     }
     while (i < n && (p[i] == ' ' || p[i] == '\t')) i++;
     if (i != n) rt_die_msg("date.parse: trailing characters");
-    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60) rt_die_msg("date.parse: field out of range");
+    if (mo < 1 || mo > 12 || d < 1 || d > rt_date_days_in_month(y, mo) || h > 23 || mi > 59 || se > 60) rt_die_msg("date.parse: field out of range");
     return rt_date_epoch_utc(y, mo, d, h, mi, se) - off;
 }
 
@@ -367,6 +387,8 @@ static RtFsStat rt_fs_stat_raw(const char* path, int follow) {
 }
 static int rt_fs_list_dir(const char* path, RtFsList* out) {
     memset(out, 0, sizeof *out);
+    if (!path || !*path) return 0;
+    if (strpbrk(path, "*?")) return 0;
     char pat[4096];
     size_t pl = strlen(path);
     int n = snprintf(pat, sizeof pat, "%s%s*", path, (pl > 0 && (path[pl - 1] == '/' || path[pl - 1] == '\\')) ? "" : "/");
@@ -431,18 +453,134 @@ static int rt_fs_rename_raw(const char* a, const char* b) { return rename(a, b) 
 
 static int rt_fs_is_sep(char c) { return c == '/' || c == '\\'; }
 
+/* Windows drive prefix ("X:") length, or 0 on POSIX / non-drive paths. */
+static int64_t rt_fs_drive_prefix(const unsigned char* d, int64_t len) {
+#ifdef _WIN32
+    if (len >= 2 && isalpha(d[0]) && d[1] == ':') return 2;
+#else
+    (void)d; (void)len;
+#endif
+    return 0;
+}
+
+static int rt_fs_canon_path(const char* in, char* out, size_t cap) {
+#ifdef _WIN32
+    char tmp[4096];
+    DWORD n = GetFullPathNameA(in, (DWORD)sizeof tmp, tmp, NULL);
+    if (n == 0 || n >= sizeof tmp) return 0;
+    size_t len = strlen(tmp);
+    while (len > 1 && rt_fs_is_sep(tmp[len - 1])) {
+        if (len == 3 && tmp[1] == ':') break;
+        len--;
+    }
+    if (len + 1 > cap) return 0;
+    memcpy(out, tmp, len);
+    out[len] = 0;
+    return 1;
+#else
+    char joined[8192];
+    if (in[0] == '/') {
+        if (strlen(in) + 1 > sizeof joined) return 0;
+        strcpy(joined, in);
+    } else {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return 0;
+        int n = snprintf(joined, sizeof joined, "%s/%s", cwd, in);
+        if (n <= 0 || n >= (int)sizeof joined) return 0;
+    }
+    char* comps[2048];
+    int nc = 0;
+    char* p = joined;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char* start = p;
+        while (*p && *p != '/') p++;
+        if (*p) *p++ = 0;
+        if (strcmp(start, ".") == 0) continue;
+        if (strcmp(start, "..") == 0) { if (nc > 0) nc--; continue; }
+        if (nc < 2048) comps[nc++] = start;
+    }
+    size_t pos = 0;
+    if (pos + 1 >= cap) return 0;
+    out[pos++] = '/';
+    for (int i = 0; i < nc; i++) {
+        size_t cl = strlen(comps[i]);
+        if (pos + (i > 0 ? 1 : 0) + cl + 1 > cap) return 0;
+        if (i > 0) out[pos++] = '/';
+        memcpy(out + pos, comps[i], cl);
+        pos += cl;
+    }
+    out[pos] = 0;
+    return 1;
+#endif
+}
+
+static int rt_fs_path_equal(const char* a, const char* b) {
+    char ca[4096], cb[4096];
+    if (!rt_fs_canon_path(a, ca, sizeof ca) || !rt_fs_canon_path(b, cb, sizeof cb)) return 0;
+#ifdef _WIN32
+    return _stricmp(ca, cb) == 0;
+#else
+    return strcmp(ca, cb) == 0;
+#endif
+}
+
+static int rt_fs_path_within(const char* child, const char* parent) {
+    char cc[4096], cp[4096];
+    if (!rt_fs_canon_path(child, cc, sizeof cc) || !rt_fs_canon_path(parent, cp, sizeof cp)) return 0;
+    size_t clen = strlen(cc), plen = strlen(cp);
+#ifdef _WIN32
+    if (_strnicmp(cc, cp, plen) != 0) return 0;
+#else
+    if (strncmp(cc, cp, plen) != 0) return 0;
+#endif
+    if (clen == plen) return 1;
+    if (plen > 0 && (cp[plen - 1] == '/' || cp[plen - 1] == '\\')) return 1;
+    return cc[plen] == '/' || cc[plen] == '\\';
+}
+
+static int rt_fs_same_file(const char* a, const char* b) {
+    if (rt_fs_path_equal(a, b)) return 1;
+#ifdef _WIN32
+    HANDLE ha = CreateFileA(a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (ha == INVALID_HANDLE_VALUE) return 0;
+    HANDLE hb = CreateFileA(b, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    int same = 0;
+    if (hb != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION ia, ib;
+        if (GetFileInformationByHandle(ha, &ia) && GetFileInformationByHandle(hb, &ib)) {
+            same = ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber &&
+                   ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+        }
+        CloseHandle(hb);
+    }
+    CloseHandle(ha);
+    return same;
+#else
+    struct stat sa, sb;
+    if (stat(a, &sa) != 0 || stat(b, &sb) != 0) return 0;
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+#endif
+}
+
 static Str* rt_fs_join(int argc, Val* argv) {
     char* out = NULL; size_t len = 0, cap = 0;
     for (int i = 0; i < argc; i++) {
         if (argv[i].tag != T_STR || !argv[i].u.s) rt_die_msg("fs.join expects string arguments");
         Str* s = argv[i].u.s;
         if (s->len == 0) continue;
-        if (len == 0) { rt_sb_append(&out, &len, &cap, (const char*)s->data, (size_t)s->len); continue; }
-        int64_t start = 0;
-        while (start < s->len && rt_fs_is_sep((char)s->data[start])) start++;
-        if (start == s->len) continue;
-        if (!rt_fs_is_sep(out[len - 1])) rt_sb_append(&out, &len, &cap, "/", 1);
-        rt_sb_append(&out, &len, &cap, (const char*)s->data + start, (size_t)(s->len - start));
+        if (len > 0 && !rt_fs_is_sep(out[len - 1]) && !rt_fs_is_sep((char)s->data[0]))
+            rt_sb_append(&out, &len, &cap, "/", 1);
+        for (int64_t k = 0; k < s->len; k++) {
+            char c = (char)s->data[k];
+            if (rt_fs_is_sep(c)) {
+                if (len == 0 || out[len - 1] != '/')
+                    rt_sb_append(&out, &len, &cap, "/", 1);
+            } else {
+                rt_sb_append(&out, &len, &cap, &c, 1);
+            }
+        }
     }
     Str* r = rt_str_lit(out ? out : "", (int64_t)len);
     free(out);
@@ -451,22 +589,55 @@ static Str* rt_fs_join(int argc, Val* argv) {
 static Str* rt_fs_basename(Str* s) {
     int64_t end = s->len;
     while (end > 1 && rt_fs_is_sep((char)s->data[end - 1])) end--;
+    int64_t drive = rt_fs_drive_prefix(s->data, s->len);
+    if (drive > 0) {
+        int64_t rest = end - drive;
+        if (rest <= 0) return rt_str_lit("", 0);
+        int allsep = 1;
+        for (int64_t k = drive; k < end; k++) if (!rt_fs_is_sep((char)s->data[k])) { allsep = 0; break; }
+        if (allsep) return rt_str_lit("", 0);
+    }
     if (end == 1 && rt_fs_is_sep((char)s->data[0])) return rt_str_lit("/", 1);
     int64_t start = end;
-    while (start > 0 && !rt_fs_is_sep((char)s->data[start - 1])) start--;
+    while (start > drive && !rt_fs_is_sep((char)s->data[start - 1])) start--;
     Str* r = rt_str_new(end - start);
     if (end > start) memcpy(r->data, s->data + start, (size_t)(end - start));
     return r;
 }
 static Str* rt_fs_dirname(Str* s) {
+    int64_t drive = rt_fs_drive_prefix(s->data, s->len);
     int64_t end = s->len;
-    while (end > 1 && rt_fs_is_sep((char)s->data[end - 1])) end--;
+    while (end > 1 && rt_fs_is_sep((char)s->data[end - 1])) {
+        if (drive > 0 && end == drive + 1) break;
+        end--;
+    }
+    if (drive > 0 && end <= drive) {
+        Str* r0 = rt_str_new(drive);
+        memcpy(r0->data, s->data, (size_t)drive);
+        return r0;
+    }
     int64_t i = end;
     while (i > 0 && !rt_fs_is_sep((char)s->data[i - 1])) i--;
-    if (i == 0) return rt_str_lit(".", 1);
+    if (i == 0) {
+        if (drive > 0) {
+            Str* r0 = rt_str_new(drive);
+            memcpy(r0->data, s->data, (size_t)drive);
+            return r0;
+        }
+        return rt_str_lit(".", 1);
+    }
     int64_t d = i;
     while (d > 1 && rt_fs_is_sep((char)s->data[d - 1])) d--;
     if (d == 0) d = 1;
+    if (drive > 0 && d == drive) {
+        /* Parent of "C:\a" is the drive root "C:\" (or "C:/" as written). */
+        char sep = (char)s->data[drive];
+        if (!rt_fs_is_sep(sep)) sep = '/';
+        Str* r0 = rt_str_new(drive + 1);
+        memcpy(r0->data, s->data, (size_t)drive);
+        r0->data[drive] = sep;
+        return r0;
+    }
     Str* r = rt_str_new(d);
     if (d > 0) memcpy(r->data, s->data, (size_t)d);
     return r;
@@ -476,8 +647,15 @@ static Str* rt_fs_ext(Str* s) {
     while (end > 1 && rt_fs_is_sep((char)s->data[end - 1])) end--;
     int64_t start = end;
     while (start > 0 && !rt_fs_is_sep((char)s->data[start - 1])) start--;
+    if (end <= start) return rt_str_lit("", 0);
+    int all_dots = 1, has_dot = 0;
+    for (int64_t i = start; i < end; i++) {
+        if (s->data[i] != '.') all_dots = 0;
+        if (s->data[i] == '.') has_dot = 1;
+    }
+    if (all_dots || !has_dot) return rt_str_lit("", 0);
     int64_t dot = -1;
-    for (int64_t i = end - 1; i > start; i--) { if (s->data[i] == '.') { dot = i; break; } }
+    for (int64_t i = end - 1; i >= start; i--) { if (s->data[i] == '.') { dot = i; break; } }
     if (dot <= start) return rt_str_lit("", 0);
     int64_t n = end - dot;
     Str* r = rt_str_new(n);
@@ -533,6 +711,7 @@ static int rt_fs_remove_rec(const char* path) {
     return rt_fs_unlink_one(path);
 }
 static int rt_fs_copy_file_raw(const char* src, const char* dst) {
+    if (rt_fs_same_file(src, dst)) return 0;
     FILE* in = fopen(src, "rb");
     if (!in) return 0;
     FILE* out = fopen(dst, "wb");
@@ -549,6 +728,7 @@ static int rt_fs_copy_file_raw(const char* src, const char* dst) {
     return ok;
 }
 static int rt_fs_copy_rec(const char* src, const char* dst) {
+    if (rt_fs_same_file(src, dst)) return 0;
     RtFsStat st = rt_fs_stat_raw(src, 0);
     if (!st.exists) return 0;
     if (st.is_link) {
@@ -588,6 +768,11 @@ static Val rt_fs_copy(Val srcv, Val dstv) {
     Str* src = srcv.u.s; Str* dst = dstv.u.s;
     RtFsStat st = rt_fs_stat_raw((const char*)src->data, 0);
     if (!st.exists) return rt_box_bool(false);
+    if (rt_fs_path_within((const char*)dst->data, (const char*)src->data)) {
+        /* Never copy a file or directory onto itself or a directory into its
+         * own subtree (which would recurse or truncate source files). */
+        return rt_box_bool(false);
+    }
     if (!st.is_dir && !st.is_link) {
         RtFsStat dt = rt_fs_stat_raw((const char*)dst->data, 1);
         if (dt.exists && dt.is_dir) {
@@ -839,7 +1024,10 @@ static Val rt_fs_symlink(Val targetv, Val linkv) {
     HMODULE k = GetModuleHandleA("kernel32.dll");
     RtCreateSymlinkFn fn = k ? (RtCreateSymlinkFn)(void*)GetProcAddress(k, "CreateSymbolicLinkA") : NULL;
     if (!fn) return rt_box_bool(false);
-    return rt_box_bool(fn((const char*)targetv.u.s->data, (const char*)linkv.u.s->data, 0) != 0);
+    DWORD flags = 0;
+    RtFsStat tst = rt_fs_stat_raw((const char*)targetv.u.s->data, 1);
+    if (tst.exists && tst.is_dir) flags = 1; /* SYMBOLIC_LINK_FLAG_DIRECTORY */
+    return rt_box_bool(fn((const char*)linkv.u.s->data, (const char*)targetv.u.s->data, flags) != 0);
 #else
     return rt_box_bool(symlink((const char*)targetv.u.s->data, (const char*)linkv.u.s->data) == 0);
 #endif
