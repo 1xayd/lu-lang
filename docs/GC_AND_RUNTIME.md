@@ -18,7 +18,9 @@
    - return-shape analysis computes per-position return types, `ReturnCount`,
      `CanReturnZero` (fallthrough / bare `return` zero-value expansion) and
      whether a function needs the multi/zero-value `Ret` ABI (explicit multiple
-     returns, `return f()`, `return ...`, `table.unpack`/`select` propagation)
+     returns, `return f()`, `return ...`, `table.unpack`/`select`/`pcall`/
+     `xpcall` propagation); `pcall`/`xpcall` are unbounded (up to 64 values)
+     and never zero-return because the boolean status is always present
    - project loading resolves `require("literal")` graphs relative to each
      requiring file and the entry folder, producing one combined AST for
      embedded builds or one C unit per module for shared-library builds
@@ -43,6 +45,14 @@
    - when `-debug` is enabled, functions push/pop thread-local stack frames
      and statements update the current `file:line`; optional trace/breakpoint
      hooks use the same line updates
+   - `pcall`/`xpcall` use a per-thread protected-call frame stack and
+     thread-local pending error value. Normal runtime errors route to the
+     nearest active frame instead of exiting; catching restores the debug
+     frame top and multi-return recursion depth so nested protected calls and
+     worker threads stay independent. Frames that hold resources (such as
+     `thread.with`) release them on the error path. OOM/allocator failures
+     remain process-fatal, and uncaught errors still print
+     `runtime error: ...` and exit with status 1
    - shared-library module builds emit `lu_module_init()` and
      `lu_module_sethost()` exports; the main executable registers module IDs
      and loads `.dll`/`.so` files through `LoadLibraryA`/`dlopen`
@@ -100,8 +110,10 @@ Implemented in the generated C runtime (`gc_*` functions):
   the lock-free fast path. Module/DLL runtimes enable an always-taken
   allocation lock (`gc_lock_always`) because host-spawned worker threads may
   call module functions even though the module's own runtime never sees
-  `thread.spawn`. Debug frame chains (`rt_dbg_top`/`rt_dbg_step`) are
-  thread-local so `-debug`/`-trace` builds are safe with threads. While any
+  `thread.spawn`. Debug frame chains (`rt_dbg_top`/`rt_dbg_step`) and
+  protected-call frames/pending error state are thread-local so `-debug`/
+  `-trace` builds and `pcall`/`xpcall` catch state are safe and independent
+  with threads. While any
   worker is active (`gc_active_threads > 0`)
   automatic and manual collection is skipped, because conservative stack
   scanning of a running peer thread is not safe without stop-the-world. Once
@@ -209,6 +221,9 @@ Generated code calls specialized runtime helpers for `t[intExpr]`:
 - Runtime string helpers check length overflow and allocation bounds
   (`rt_str_new`, `rt_str_concat`, `rt_str_rep`, `rt_str_from_byte`), file/FFI
   handle cells are invalidated on close, and table positions are bounds-checked.
+- Runtime errors raised by these checks are catchable by `pcall`/`xpcall`
+  when a protected-call frame is active; allocator failures (`out of memory`,
+  `allocation too large`) remain process-fatal.
 
 ### GCC flags and GCC plugin
 

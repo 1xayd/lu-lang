@@ -42,6 +42,12 @@
   `codegen/round3_a2_test.go` (runtime/channels/threads/GC/prototype array
   safety) and `codegen/round3_a4_test.go` (call ABI, builtin expansion,
   zero-return functions, method dispatch, recursion limits).
+- Round-4 coverage lives in `r4_pcall_test.go` (end-to-end `pcall`/`xpcall`
+  success/failure shapes, error values, argument forwarding/expansion, nested
+  calls, worker threads, `thread.with` unlock on error, shadowing, 64-value
+  return limit and uncaught-error regressions) and
+  `codegen/round4_pcall_resolve_test.go` (builtin recognition, arity,
+  non-function acceptance, return-shape expansion and shadowing).
 - `tests/perf/` holds performance microbenchmarks that are not part of the
   output-check test suite:
   - `loop10m.lu` — used by `TestLoop10MPerformance` / `BenchmarkLoop10M`

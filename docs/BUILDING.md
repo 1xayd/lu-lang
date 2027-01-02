@@ -138,6 +138,10 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   `codegen/round3_a4_test.go` cover the round-3 audit fixes (CLI/build/modules,
   debug paths, resolver/prelude/stdlib validation, runtime/threads/GC and call
   ABI/builtin expansion).
+- `codegen/round4_pcall_resolve_test.go` (resolver/validation/return-shape/
+  shadowing) and `r4_pcall_test.go` (end-to-end `pcall`/`xpcall` behavior,
+  forwarding, expansion, threads, mutex cleanup, 64-value limit and uncaught
+  error regressions) cover the round-4 protected-call work.
 - `tests/25_round2_backend.lu` exercises the round-2 fixes end-to-end.
 - `modules_test.go` tests project folders, embedded modules, per-module shared
   library builds/loading, missing/circular module errors, debugger

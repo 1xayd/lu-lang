@@ -58,6 +58,12 @@ regression_test.go      bug-report, security/safety and CLI regression tests
   `select`, `table.unpack`/`table.pack`, `{ 1, f() }` and `return ...`).
   Only the last positional expression in a call/table constructor expands;
   keyed table fields such as `{ last = f() }` take only the first value.
+- **Error handling**: protected calls `pcall(f, ...)` and `xpcall(f, msgh, ...)`
+  catch normal runtime errors (`error`, `assert`, dynamic type/bounds/limit
+  errors). They return `true, results...` on success or `false, err` on failure
+  (`xpcall` returns `false, handler_result`, or `false, handler_error` if the
+  handler itself errors). Protected-call state is thread-local, OOM/allocator
+  failures remain fatal, and uncaught errors still exit with status 1.
 - **Structs**: `struct Point { x = 0, y = 0 }` creates a table-like constructor
   (`Point.new(x, y)`) whose instances are ordinary tables with a hidden
   prototype pointing at `Point`; methods (`function Point:sum() ... end`),
@@ -115,7 +121,10 @@ method sugar (`self` is inserted as the first parameter).
 
 ### Standard library (built into the compiler)
 - `print(...)` (tab-separated arguments, newline), `type`, `tostring`,
-  `tonumber`, `assert`, `error`.
+  `tonumber`, `assert`, `error`, `pcall(f, ...)` and `xpcall(f, msgh, ...)`
+  (protected calls returning `true, results...` or `false, err` /
+  `false, handler_result`; expansion in multi-value contexts, catchable
+  runtime errors, thread-local state).
 - `math`: `abs floor ceil sqrt sin cos tan asin acos atan exp log min max pow
   fmod sign round deg rad tointeger type ult` plus `atan2 hypot clamp lerp
   isnan isinf log2 log10 cbrt`, constants `math.pi`, `math.huge`,
@@ -225,11 +234,12 @@ debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`
 `parser/round2_parser_test.go`, `round2_frontend_test.go`,
 `codegen/round2_backend_test.go`, `r3_frontend_test.go`, `r3_resolve_test.go`,
 `codegen/round3_a2_test.go`, `codegen/round3_a3_test.go`,
-`codegen/round3_a4_test.go` and `ir/codec_test.go` cover all three audit bug
-reports (including round-2/round-3 parser/type-inference/runtime/ABI fixes),
-malformed-input/codec safety, RCE-hardening and CLI regressions;
-`tests/25_round2_backend.lu` is the end-to-end round-2 suite. See
-`tests/README.md` and `examples/README.md`.
+`codegen/round3_a4_test.go`, `r4_pcall_test.go`,
+`codegen/round4_pcall_resolve_test.go` and `ir/codec_test.go` cover the audit
+bug reports and round-2/round-3/round-4 fixes (parser/type-inference/runtime/
+ABI, protected `pcall`/`xpcall` calls), malformed-input/codec safety,
+RCE-hardening and CLI regressions; `tests/25_round2_backend.lu` is the
+end-to-end round-2 suite. See `tests/README.md` and `examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on

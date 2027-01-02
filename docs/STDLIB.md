@@ -17,11 +17,54 @@ expanded arguments raise `runtime error: too many arguments (limit 64)`.
 | `type(v)` | `"number"`, `"string"`, `"boolean"`, `"nil"`, `"table"`, `"function"`, `"pointer"`, `"file"`, `"buffer"`, `"thread"`, `"mutex"`, `"channel"` |
 | `tostring(v)` | converts to `Str*` (numbers fixed six decimals) |
 | `tonumber(v)` | number passthrough; parses decimal or `0x` hex integers and decimal floats from the whole string (surrounding ASCII whitespace trimmed), returns `nil` on malformed input, overflow, `inf`/`nan`, or embedded NUL |
-| `assert(cond [, msg])` | exits with `msg` (or `"assertion failed"`) when `cond` is falsy; returns its first argument on success |
-| `error(msg)` | prints `runtime error: <msg>` to stderr (+ stack traceback with `-debug`) and exits with status 1 |
+| `assert(cond [, msg])` | raises `msg` (or `"assertion failed"`) when `cond` is falsy (catchable by `pcall`/`xpcall`); returns its first argument on success |
+| `error(msg)` | raises `msg` (any value; preserved as-is for protected calls); uncaught, prints `runtime error: <msg>` to stderr (+ stack traceback with `-debug`) and exits with status 1 |
+| `pcall(f, ...)` | protected call: returns `true, results...` on success, or `false, err` on failure (see Protected calls) |
+| `xpcall(f, msgh, ...)` | protected call with message handler: like `pcall`, but on failure calls `msgh(err)` protected and returns `false, handler_result` (or `false, handler_error`) |
 | `rawlen(v)` | string/table/buffer length (like `#`) |
 | `rawget(t, k)` | table lookup ignoring the prototype chain (struct methods); returns `nil` if absent |
 | `rawset(t, k, v)` | writes an own table entry (never touches the prototype); returns `nil` |
+
+### Protected calls
+
+`pcall(f, ...)` and `xpcall(f, msgh, ...)` run a call under a protected-call
+frame:
+
+- **Return shapes:** on success `pcall` returns `true` followed by every value
+  returned by `f`. On failure it returns `false` followed by the error value.
+  `xpcall` has the same success shape; on failure it calls
+  `msgh(err)` protected and returns `false` followed by the handler's result.
+  If the handler itself raises an error, `xpcall` returns `false` followed by
+  the handler's error value.
+- **Expression context:** in a single-value context (e.g. `local ok = pcall(f)`)
+  only the boolean status is visible; the status is the first result. In
+  multi-value positions (assignment/return lists, `print(...)`,
+  `select("#", ...)`, `table.pack(...)`, last call argument) all results
+  expand. The status counts toward the 64-value return limit: a successful
+  protected call may forward at most 63 values; exceeding the limit raises a
+  clean `runtime error: too many return values (limit 64)`.
+- **Evaluation:** `f`, `msgh` and any forwarded arguments are evaluated eagerly
+  left-to-right before the protected call begins; the last argument expands
+  into forwarded arguments like any other call. Argument errors raised while
+  evaluating the arguments themselves are outside the protected call.
+- **Catchable errors:** normal runtime errors are catchable: `error(v)` with
+  any value (tables, numbers, `nil` and strings are preserved), `assert`
+  failures, type errors in dynamic operations, bounds/index errors, limit
+  errors (`too many return values`, `too many arguments`, `string too long`,
+  etc.), and calls to non-function values (including a non-function `f` or
+  `msgh`). The resolver does not statically reject non-function `f`/`msgh`;
+  it only checks arity (`pcall` needs at least 1 argument, `xpcall` at least
+  2).
+- **Not catchable:** out-of-memory and other allocator failures remain
+  process-fatal. Uncaught errors still terminate the process with
+  `runtime error: ...` and exit status 1 (plus a stack traceback with
+  `-debug`).
+- **Threads and nesting:** protected-call frames and pending error state are
+  thread-local, so nested calls and worker threads are independent. Helpers
+  that hold resources (such as `thread.with`) release them on error so a
+  caught failure leaves the mutex unlocked.
+- **Shadowing:** `pcall` and `xpcall` are ordinary builtin names and can be
+  shadowed by locals or globals like any other builtin.
 
 ## `math`
 
