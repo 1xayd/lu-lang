@@ -2,6 +2,7 @@ package parser
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -9,16 +10,58 @@ import (
 	"lu/lexer"
 )
 
+func mathPow(a, b float64) float64 { return math.Pow(a, b) }
+
+func shiftLeft(a, b int64) int64 {
+	if b < 0 {
+		s := uint64(-(b + 1)) + 1
+		if s >= 64 {
+			return 0
+		}
+		return int64(uint64(a) >> s)
+	}
+	if uint64(b) >= 64 {
+		return 0
+	}
+	return int64(uint64(a) << uint64(b))
+}
+
+func shiftRight(a, b int64) int64 {
+	if b < 0 {
+		s := uint64(-(b + 1)) + 1
+		if s >= 64 {
+			return 0
+		}
+		return int64(uint64(a) << s)
+	}
+	if uint64(b) >= 64 {
+		return 0
+	}
+	return int64(uint64(a) >> uint64(b))
+}
+
 // Parser consumes a token slice produced by the lexer. Newlines are always
 // emitted by the lexer; nlSpace tracks bracket/expression contexts where
 // newlines are treated as whitespace. Blocks reset nlSpace to 0 because
 // statement boundaries inside a function/if/loop body are significant even
 // when that body is nested inside a table constructor or call argument list.
 type Parser struct {
-	toks      []lexer.Token
-	pos       int
-	nlSpace   int
-	structSeq int
+	toks        []lexer.Token
+	pos         int
+	nlSpace     int
+	structSeq   int
+	constScopes []map[string]*pconst
+}
+
+// pconst is a compile-time constant value known to the parser. It is used to
+// fold enum members and const declarations, and to substitute earlier
+// constants inside later initializers.
+type pconst struct {
+	k byte // 'i','f','s','b','n'
+	i int64
+	f float64
+	s string
+	b bool
 }
 
 func New(l *lexer.Lexer) *Parser {
@@ -121,7 +164,7 @@ func isKeywordToken(t lexer.TokenType) bool {
 		lexer.KW_END, lexer.KW_TRUE, lexer.KW_FALSE, lexer.KW_NIL, lexer.KW_AND,
 		lexer.KW_OR, lexer.KW_NOT, lexer.KW_WHILE, lexer.KW_DO, lexer.KW_FUNCTION,
 		lexer.KW_RETURN, lexer.KW_BREAK, lexer.KW_CONTINUE, lexer.KW_FOR,
-		lexer.KW_IN, lexer.KW_REPEAT, lexer.KW_UNTIL, lexer.KW_STRUCT, lexer.KW_DEFER:
+		lexer.KW_IN, lexer.KW_REPEAT, lexer.KW_UNTIL, lexer.KW_STRUCT, lexer.KW_DEFER, lexer.KW_GOTO:
 		return true
 	}
 	return false
@@ -162,6 +205,9 @@ func (p *Parser) structDeclAhead() bool {
 	if j >= len(p.toks) {
 		return false
 	}
+	if j < len(p.toks) && p.toks[j].Type == lexer.IDENT && p.toks[j].Lit == "implements" {
+		return true
+	}
 	switch p.toks[j].Type {
 	case lexer.LBRACE, lexer.KW_DO, lexer.LPAREN:
 		return true
@@ -177,6 +223,9 @@ func stmtBoundary(t lexer.TokenType) bool {
 }
 
 func (p *Parser) stmtSepOK(st ast.Stmt, t lexer.Token) bool {
+	if _, ok := st.(*ast.LabelStmt); ok {
+		return true // Lua allows ::label:: immediately followed by a statement
+	}
 	return stmtBoundary(t.Type)
 }
 
@@ -190,6 +239,8 @@ func (p *Parser) expectStmtSep(st ast.Stmt) error {
 
 func (p *Parser) ParseProgram() (*ast.Program, error) {
 	prog := &ast.Program{}
+	p.pushConstScope()
+	defer p.popConstScope()
 	p.skipSeps()
 	for p.cur().Type != lexer.EOF {
 		st, err := p.parseStmt()
@@ -203,6 +254,567 @@ func (p *Parser) ParseProgram() (*ast.Program, error) {
 		p.skipSeps()
 	}
 	return prog, nil
+}
+
+// ---------------- compile-time constants (const / enum) ----------------
+
+func (p *Parser) pushConstScope() {
+	p.constScopes = append(p.constScopes, map[string]*pconst{})
+}
+
+func (p *Parser) popConstScope() {
+	if len(p.constScopes) > 0 {
+		p.constScopes = p.constScopes[:len(p.constScopes)-1]
+	}
+}
+
+func (p *Parser) curConstScope() map[string]*pconst {
+	if len(p.constScopes) == 0 {
+		p.pushConstScope()
+	}
+	return p.constScopes[len(p.constScopes)-1]
+}
+
+// shadowConst records that name is bound to a non-constant (parameter, local
+// or loop variable) in the current scope, so outer constants are not folded.
+func (p *Parser) shadowConst(name string) {
+	p.curConstScope()[name] = nil
+}
+
+func (p *Parser) lookupConst(name string) (pconst, bool) {
+	for i := len(p.constScopes) - 1; i >= 0; i-- {
+		if v, ok := p.constScopes[i][name]; ok {
+			if v == nil {
+				return pconst{}, false
+			}
+			return *v, true
+		}
+	}
+	return pconst{}, false
+}
+
+// constFromExpr folds an expression to a parser constant if possible.
+func (p *Parser) constFromExpr(e ast.Expr) (pconst, bool) {
+	switch x := e.(type) {
+	case *ast.IntLit:
+		return pconst{k: 'i', i: x.Value}, true
+	case *ast.FloatLit:
+		return pconst{k: 'f', f: x.Value}, true
+	case *ast.StringLit:
+		return pconst{k: 's', s: x.Value}, true
+	case *ast.BoolLit:
+		return pconst{k: 'b', b: x.Value}, true
+	case *ast.NilLit:
+		return pconst{k: 'n'}, true
+	case *ast.ParenExpr:
+		return p.constFromExpr(x.X)
+	case *ast.Var:
+		return p.lookupConst(x.Name)
+	case *ast.UnaryExpr:
+		c, ok := p.constFromExpr(x.X)
+		if !ok {
+			return pconst{}, false
+		}
+		switch x.Op {
+		case "-":
+			if c.k == 'i' {
+				return pconst{k: 'i', i: int64(0 - uint64(c.i))}, true
+			}
+			if c.k == 'f' {
+				return pconst{k: 'f', f: -c.f}, true
+			}
+		case "not":
+			return pconst{k: 'b', b: c.k == 'n' || (c.k == 'b' && !c.b)}, true
+		case "#":
+			if c.k == 's' {
+				return pconst{k: 'i', i: int64(len(c.s))}, true
+			}
+		case "~":
+			if c.k == 'i' {
+				return pconst{k: 'i', i: ^c.i}, true
+			}
+		}
+	case *ast.BinaryExpr:
+		if x.Op == "and" || x.Op == "or" {
+			l, ok := p.constFromExpr(x.Left)
+			if !ok {
+				return pconst{}, false
+			}
+			lt := !(l.k == 'n' || (l.k == 'b' && !l.b))
+			if x.Op == "and" && !lt {
+				return l, true
+			}
+			if x.Op == "or" && lt {
+				return l, true
+			}
+			return p.constFromExpr(x.Right)
+		}
+		l, lok := p.constFromExpr(x.Left)
+		r, rok := p.constFromExpr(x.Right)
+		if !lok || !rok {
+			return pconst{}, false
+		}
+		num := func(c pconst) (float64, bool) {
+			if c.k == 'i' {
+				return float64(c.i), true
+			}
+			if c.k == 'f' {
+				return c.f, true
+			}
+			return 0, false
+		}
+		switch x.Op {
+		case "+", "-", "*":
+			if l.k == 'i' && r.k == 'i' {
+				switch x.Op {
+				case "+":
+					return pconst{k: 'i', i: int64(uint64(l.i) + uint64(r.i))}, true
+				case "-":
+					return pconst{k: 'i', i: int64(uint64(l.i) - uint64(r.i))}, true
+				case "*":
+					return pconst{k: 'i', i: int64(uint64(l.i) * uint64(r.i))}, true
+				}
+			}
+			lf, ok1 := num(l)
+			rf, ok2 := num(r)
+			if ok1 && ok2 {
+				switch x.Op {
+				case "+":
+					return pconst{k: 'f', f: lf + rf}, true
+				case "-":
+					return pconst{k: 'f', f: lf - rf}, true
+				case "*":
+					return pconst{k: 'f', f: lf * rf}, true
+				}
+			}
+		case "/":
+			lf, ok1 := num(l)
+			rf, ok2 := num(r)
+			if ok1 && ok2 {
+				return pconst{k: 'f', f: lf / rf}, true
+			}
+		case "//", "%":
+			if l.k == 'i' && r.k == 'i' && r.i != 0 {
+				a, b := l.i, r.i
+				if a == -9223372036854775808 && b == -1 {
+					if x.Op == "//" {
+						return pconst{k: 'i', i: a}, true
+					}
+					return pconst{k: 'i', i: 0}, true
+				}
+				q := a / b
+				if x.Op == "//" {
+					if a%b != 0 && (a < 0) != (b < 0) {
+						q--
+					}
+				} else {
+					q = a % b
+					if q != 0 && (q < 0) != (b < 0) {
+						q += b
+					}
+				}
+				return pconst{k: 'i', i: q}, true
+			}
+			lf, ok1 := num(l)
+			rf, ok2 := num(r)
+			if ok1 && ok2 && rf != 0 {
+				if x.Op == "//" {
+					q := float64(int64(lf / rf))
+					if float64(q) > lf/rf {
+						q--
+					}
+					return pconst{k: 'f', f: q}, true
+				}
+				rem := lf - float64(int64(lf/rf))*rf
+				if rem != 0 && (rem < 0) != (rf < 0) {
+					rem += rf
+				}
+				return pconst{k: 'f', f: rem}, true
+			}
+		case "^":
+			lf, ok1 := num(l)
+			rf, ok2 := num(r)
+			if ok1 && ok2 {
+				return pconst{k: 'f', f: mathPow(lf, rf)}, true
+			}
+		case "&", "|", "~", "<<", ">>":
+			if l.k == 'i' && r.k == 'i' {
+				switch x.Op {
+				case "&":
+					return pconst{k: 'i', i: l.i & r.i}, true
+				case "|":
+					return pconst{k: 'i', i: l.i | r.i}, true
+				case "~":
+					return pconst{k: 'i', i: l.i ^ r.i}, true
+				case "<<":
+					return pconst{k: 'i', i: shiftLeft(l.i, r.i)}, true
+				case ">>":
+					return pconst{k: 'i', i: shiftRight(l.i, r.i)}, true
+				}
+			}
+		case "..":
+			if (l.k == 's' || l.k == 'i' || l.k == 'f') && (r.k == 's' || r.k == 'i' || r.k == 'f') {
+				if l.k == 's' && r.k == 's' {
+					return pconst{k: 's', s: l.s + r.s}, true
+				}
+			}
+		case "==", "~=":
+			eq := false
+			switch {
+			case l.k == 'i' && r.k == 'i':
+				eq = l.i == r.i
+			case (l.k == 'i' || l.k == 'f') && (r.k == 'i' || r.k == 'f'):
+				lf, _ := num(l)
+				rf, _ := num(r)
+				eq = lf == rf
+			case l.k == 's' && r.k == 's':
+				eq = l.s == r.s
+			case l.k == 'b' && r.k == 'b':
+				eq = l.b == r.b
+			case l.k == 'n' && r.k == 'n':
+				eq = true
+			case l.k != r.k:
+				eq = false
+			default:
+				return pconst{}, false
+			}
+			if x.Op == "~=" {
+				eq = !eq
+			}
+			return pconst{k: 'b', b: eq}, true
+		}
+	}
+	return pconst{}, false
+}
+
+func (p *Parser) foldConstExpr(e ast.Expr) (ast.Expr, pconst, bool) {
+	c, ok := p.constFromExpr(e)
+	if !ok {
+		return nil, pconst{}, false
+	}
+	return pconstToExpr(c, exprLine(e)), c, true
+}
+
+func exprLine(e ast.Expr) int {
+	switch x := e.(type) {
+	case *ast.IntLit:
+		return x.Line
+	case *ast.FloatLit:
+		return x.Line
+	case *ast.StringLit:
+		return x.Line
+	case *ast.BoolLit:
+		return x.Line
+	case *ast.NilLit:
+		return x.Line
+	case *ast.ParenExpr:
+		return x.Line
+	case *ast.Var:
+		return x.Line
+	case *ast.UnaryExpr:
+		return x.Line
+	case *ast.BinaryExpr:
+		return x.Line
+	}
+	return 0
+}
+
+func pconstToExpr(c pconst, line int) ast.Expr {
+	switch c.k {
+	case 'i':
+		return &ast.IntLit{Line: line, Value: c.i}
+	case 'f':
+		return &ast.FloatLit{Line: line, Value: c.f}
+	case 's':
+		return &ast.StringLit{Line: line, Value: c.s}
+	case 'b':
+		return &ast.BoolLit{Line: line, Value: c.b}
+	default:
+		return &ast.NilLit{Line: line}
+	}
+}
+
+func (p *Parser) parseConstDecl() (ast.Stmt, error) {
+	line := p.cur().Line
+	p.next() // const
+	var names []string
+	var nameLines []int
+	for {
+		tok, err := p.expectIdentLike()
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, tok.Lit)
+		nameLines = append(nameLines, tok.Line)
+		if p.cur().Type == lexer.COMMA {
+			p.next()
+			p.skipNL()
+			continue
+		}
+		break
+	}
+	if _, err := p.expect(lexer.ASSIGN); err != nil {
+		return nil, err
+	}
+	p.skipNL()
+	var vals []ast.Expr
+	for {
+		v, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		vals = append(vals, v)
+		if p.cur().Type == lexer.COMMA {
+			p.next()
+			p.skipNL()
+			continue
+		}
+		break
+	}
+	if len(vals) != len(names) {
+		return nil, p.errf(p.cur(), "const declaration expects one value per name")
+	}
+	for i, n := range names {
+		for j := 0; j < i; j++ {
+			if names[j] == n {
+				return nil, fmt.Errorf("parse error at %d:%d: duplicate constant %q", nameLines[i], 0, n)
+			}
+		}
+	}
+	scope := p.curConstScope()
+	for i, n := range names {
+		if _, exists := scope[n]; exists {
+			return nil, fmt.Errorf("parse error at %d: constant %q already declared in this scope", nameLines[i], n)
+		}
+	}
+	folded := make([]ast.Expr, len(vals))
+	// Initializers cannot refer to the names being declared; fold all first.
+	for i, v := range vals {
+		f, _, ok := p.foldConstExpr(v)
+		if !ok {
+			return nil, fmt.Errorf("parse error at %d: const %q initializer is not a compile-time constant", nameLines[i], names[i])
+		}
+		folded[i] = f
+	}
+	for i, n := range names {
+		c, _ := p.constFromExpr(folded[i])
+		scope[n] = &c
+	}
+	return &ast.LocalStmt{Line: line, Names: names, Values: folded, Const: true}, nil
+}
+
+func (p *Parser) parseEnumDecl() (ast.Stmt, error) {
+	line := p.cur().Line
+	p.next() // enum
+	nameTok, err := p.expectIdentLike()
+	if err != nil {
+		return nil, err
+	}
+	enumName := nameTok.Lit
+	if p.cur().Type != lexer.LBRACE {
+		return nil, p.errf(p.cur(), "expected '{' after enum name")
+	}
+	p.next()
+	// enum bodies allow newlines as separators
+	oldNL := p.nlSpace
+	p.nlSpace = 0
+	defer func() { p.nlSpace = oldNL }()
+	scope := p.curConstScope()
+	if _, exists := scope[enumName]; exists {
+		return nil, fmt.Errorf("parse error at %d: constant %q already declared in this scope", line, enumName)
+	}
+	var members []string
+	var values []ast.Expr
+	seen := map[string]bool{}
+	var prev pconst
+	havePrev := false
+	skipEnumSeps := func() {
+		for {
+			t := p.toks[p.pos]
+			if t.Type == lexer.NEWLINE || t.Type == lexer.SEMI || t.Type == lexer.COMMA {
+				p.pos++
+				continue
+			}
+			return
+		}
+	}
+	for {
+		skipEnumSeps()
+		if p.cur().Type == lexer.RBRACE || p.cur().Type == lexer.EOF {
+			break
+		}
+		memTok, err := p.expectIdentLike()
+		if err != nil {
+			return nil, err
+		}
+		if seen[memTok.Lit] {
+			return nil, fmt.Errorf("parse error at %d:%d: duplicate enum member %q", memTok.Line, memTok.Col, memTok.Lit)
+		}
+		if _, exists := scope[memTok.Lit]; exists {
+			return nil, fmt.Errorf("parse error at %d:%d: constant %q already declared in this scope", memTok.Line, memTok.Col, memTok.Lit)
+		}
+		var c pconst
+		if p.cur().Type == lexer.ASSIGN {
+			p.next()
+			p.skipNL()
+			ve, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			folded, cv, ok := p.foldConstExpr(ve)
+			if !ok {
+				return nil, fmt.Errorf("parse error at %d: enum member %q value is not a compile-time constant", memTok.Line, memTok.Lit)
+			}
+			c = cv
+			values = append(values, folded)
+		} else {
+			if havePrev && prev.k == 'i' {
+				c = pconst{k: 'i', i: int64(uint64(prev.i) + 1)}
+			} else if havePrev {
+				return nil, fmt.Errorf("parse error at %d: enum member %q needs an explicit value after a non-integer member", memTok.Line, memTok.Lit)
+			} else {
+				c = pconst{k: 'i', i: 0}
+			}
+			values = append(values, pconstToExpr(c, memTok.Line))
+		}
+		cc := c
+		scope[memTok.Lit] = &cc
+		prev = c
+		havePrev = true
+		seen[memTok.Lit] = true
+		members = append(members, memTok.Lit)
+		// optional separators; anything else is an error
+		t := p.cur()
+		if t.Type != lexer.RBRACE && t.Type != lexer.EOF && t.Type != lexer.COMMA && t.Type != lexer.SEMI && t.Type != lexer.NEWLINE {
+			return nil, p.errf(t, "expected ',', ';', newline or '}' after enum member")
+		}
+	}
+	if _, err := p.expect(lexer.RBRACE); err != nil {
+		return nil, err
+	}
+	// The enum name itself shadows outer constants but is not foldable.
+	scope[enumName] = nil
+	var fields []ast.TableField
+	var memberVals []ast.Expr
+	for i, m := range members {
+		fields = append(fields, ast.TableField{
+			Key:   &ast.StringLit{Line: 0, Value: m},
+			Value: values[i],
+		})
+		memberVals = append(memberVals, values[i])
+	}
+	stmts := []ast.Stmt{
+		&ast.LocalStmt{
+			Line:   line,
+			Names:  []string{enumName},
+			Values: []ast.Expr{&ast.TableLit{Line: line, Fields: fields}},
+			Const:  true,
+		},
+	}
+	if len(members) > 0 {
+		stmts = append(stmts, &ast.LocalStmt{Line: 0, Names: members, Values: memberVals, Const: true})
+	}
+	return &ast.GroupStmt{Stmts: stmts}, nil
+}
+
+func (p *Parser) parseInterfaceDecl() (ast.Stmt, error) {
+	line := p.cur().Line
+	p.next() // interface
+	nameTok, err := p.expectIdentLike()
+	if err != nil {
+		return nil, err
+	}
+	if p.cur().Type != lexer.LBRACE {
+		return nil, p.errf(p.cur(), "expected '{' after interface name")
+	}
+	p.next()
+	oldNL := p.nlSpace
+	p.nlSpace = 0
+	defer func() { p.nlSpace = oldNL }()
+	var methods []string
+	seen := map[string]bool{}
+	for {
+		for p.cur().Type == lexer.NEWLINE || p.cur().Type == lexer.SEMI || p.cur().Type == lexer.COMMA {
+			p.next()
+		}
+		if p.cur().Type == lexer.RBRACE || p.cur().Type == lexer.EOF {
+			break
+		}
+		mTok, err := p.expectIdentLike()
+		if err != nil {
+			return nil, err
+		}
+		if seen[mTok.Lit] {
+			return nil, fmt.Errorf("parse error at %d:%d: duplicate interface method %q", mTok.Line, mTok.Col, mTok.Lit)
+		}
+		seen[mTok.Lit] = true
+		methods = append(methods, mTok.Lit)
+		// Optional parameter list: syntax is accepted for documentation and
+		// ignored (interfaces are structural method-name contracts).
+		if p.cur().Type == lexer.LPAREN {
+			depth := 0
+			for p.cur().Type != lexer.EOF {
+				t := p.cur()
+				if t.Type == lexer.LPAREN {
+					depth++
+				} else if t.Type == lexer.RPAREN {
+					depth--
+					p.next()
+					if depth == 0 {
+						break
+					}
+					continue
+				}
+				p.next()
+			}
+		}
+		t := p.cur()
+		if t.Type != lexer.RBRACE && t.Type != lexer.EOF && t.Type != lexer.COMMA && t.Type != lexer.SEMI && t.Type != lexer.NEWLINE {
+			return nil, p.errf(t, "expected ',', ';', newline or '}' after interface method")
+		}
+	}
+	if _, err := p.expect(lexer.RBRACE); err != nil {
+		return nil, err
+	}
+	return &ast.InterfaceStmt{Line: line, Name: nameTok.Lit, Methods: methods}, nil
+}
+
+// declAhead reports whether the current identifier is a contextual
+// declaration keyword: `enum Name {`, `const Name =` or `interface Name {`.
+func (p *Parser) declAhead() string {
+	if p.pos >= len(p.toks) || p.toks[p.pos].Type != lexer.IDENT {
+		return ""
+	}
+	kw := p.toks[p.pos].Lit
+	get := func(i int) lexer.Token {
+		for i < len(p.toks) && p.toks[i].Type == lexer.NEWLINE {
+			i++
+		}
+		if i >= len(p.toks) {
+			return p.toks[len(p.toks)-1]
+		}
+		return p.toks[i]
+	}
+	n1 := get(p.pos + 1)
+	if n1.Type != lexer.IDENT && n1.Type != lexer.KW_STRUCT {
+		return ""
+	}
+	n2 := get(p.pos + 2)
+	switch kw {
+	case "enum":
+		if n2.Type == lexer.LBRACE {
+			return kw
+		}
+	case "interface":
+		if n2.Type == lexer.LBRACE {
+			return kw
+		}
+	case "const":
+		if n2.Type == lexer.ASSIGN {
+			return kw
+		}
+	}
+	return ""
 }
 
 func isBlockEnd(t lexer.TokenType) bool {
@@ -254,6 +866,40 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 			return nil, err
 		}
 		return &ast.DeferStmt{Line: cur.Line, X: x}, nil
+	case lexer.KW_GOTO:
+		p.next()
+		nameTok, err := p.expectFieldName()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.GotoStmt{Line: cur.Line, Name: nameTok.Lit}, nil
+	case lexer.COLON:
+		// ::label::
+		p.next()
+		if _, err := p.expect(lexer.COLON); err != nil {
+			return nil, p.errf(cur, "expected '::' before label name")
+		}
+		nameTok, err := p.expectFieldName()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.COLON); err != nil {
+			return nil, err
+		}
+		if _, err := p.expect(lexer.COLON); err != nil {
+			return nil, err
+		}
+		return &ast.LabelStmt{Line: cur.Line, Name: nameTok.Lit}, nil
+	case lexer.IDENT:
+		switch p.declAhead() {
+		case "enum":
+			return p.parseEnumDecl()
+		case "const":
+			return p.parseConstDecl()
+		case "interface":
+			return p.parseInterfaceDecl()
+		}
+		return p.parseExprStmt()
 	default:
 		return p.parseExprStmt()
 	}
@@ -356,6 +1002,23 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 	nameTok, err := p.expectIdentLike()
 	if err != nil {
 		return nil, err
+	}
+	var implementsList []string
+	if cur := p.cur(); cur.Type == lexer.IDENT && cur.Lit == "implements" {
+		p.next()
+		for {
+			iface, err := p.expectIdentLike()
+			if err != nil {
+				return nil, err
+			}
+			implementsList = append(implementsList, iface.Lit)
+			if p.cur().Type == lexer.COMMA {
+				p.next()
+				p.skipNL()
+				continue
+			}
+			break
+		}
 	}
 	type fieldDef struct {
 		name string
@@ -546,6 +1209,9 @@ func (p *Parser) parseStructDecl() (ast.Stmt, error) {
 		Ops:     []string{""},
 	})
 	_ = ctorName
+	if len(implementsList) > 0 {
+		stmts = append(stmts, &ast.ImplementsStmt{Line: line, Struct: nameTok.Lit, Interfaces: implementsList})
+	}
 	return &ast.GroupStmt{Stmts: stmts}, nil
 }
 
@@ -607,6 +1273,9 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 			}
 			break
 		}
+	}
+	for _, n := range names {
+		p.shadowConst(n)
 	}
 	return &ast.LocalStmt{Line: line, Names: names, Values: vals}, nil
 }
@@ -688,7 +1357,12 @@ func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
 	// parseBlock resets nlSpace to 0 internally: newlines inside the body are
 	// statement separators even when the function literal is nested in a
 	// table/call/parenthesized expression.
+	p.pushConstScope()
+	for _, name := range params {
+		p.shadowConst(name)
+	}
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
+	p.popConstScope()
 	if err != nil {
 		return nil, err
 	}
@@ -895,7 +1569,10 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 		if _, err := p.expect(lexer.KW_DO); err != nil {
 			return nil, err
 		}
+		p.pushConstScope()
+		p.shadowConst(nameTok.Lit)
 		body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
+		p.popConstScope()
 		if err != nil {
 			return nil, err
 		}
@@ -949,7 +1626,12 @@ func (p *Parser) parseFor() (ast.Stmt, error) {
 	if _, err := p.expect(lexer.KW_DO); err != nil {
 		return nil, err
 	}
+	p.pushConstScope()
+	for _, n := range names {
+		p.shadowConst(n)
+	}
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
+	p.popConstScope()
 	if err != nil {
 		return nil, err
 	}
@@ -1023,6 +1705,8 @@ func (p *Parser) parseBlock(stop map[lexer.TokenType]bool) ([]ast.Stmt, error) {
 	oldNL := p.nlSpace
 	p.nlSpace = 0
 	defer func() { p.nlSpace = oldNL }()
+	p.pushConstScope()
+	defer p.popConstScope()
 
 	var out []ast.Stmt
 	p.skipSeps()
@@ -1382,7 +2066,8 @@ func (p *Parser) parsePostfixTail(x ast.Expr) (ast.Expr, error) {
 			for p.toks[j].Type == lexer.NEWLINE {
 				j++
 			}
-			if p.toks[j].Type == lexer.DOT || p.toks[j].Type == lexer.COLON {
+			if p.toks[j].Type == lexer.DOT ||
+				(p.toks[j].Type == lexer.COLON && !(j+1 < len(p.toks) && p.toks[j+1].Type == lexer.COLON)) {
 				p.pos = j
 				continue
 			}
@@ -1419,6 +2104,9 @@ func (p *Parser) parsePostfixTail(x ast.Expr) (ast.Expr, error) {
 			}
 			x = &ast.IndexExpr{X: x, Index: &ast.StringLit{Line: idTok.Line, Value: idTok.Lit}}
 		case cur.Type == lexer.COLON:
+			if p.pos+1 < len(p.toks) && p.toks[p.pos+1].Type == lexer.COLON {
+				return x, nil // ::label:: following an expression is a new statement
+			}
 			p.next()
 			idTok, err := p.expectFieldName()
 			if err != nil {

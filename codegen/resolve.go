@@ -84,6 +84,12 @@ type Symbol struct {
 	AddrTaken   bool // address taken as a value (for potential optimizations)
 	Escapes     bool // used as a value / may be called dynamically
 
+	// Const is true for `const` and `enum` bindings. ConstInit holds the
+	// folded literal expression for scalar constants so codegen can inline
+	// them at use sites.
+	Const     bool
+	ConstInit ast.Expr
+
 	// storage assigned by backend
 	Loc storage
 }
@@ -127,6 +133,11 @@ type FuncInfo struct {
 	// (stored in a table/global, passed as a value, or a literal expression),
 	// so its parameters must remain dynamic (Any).
 	Escaped bool
+
+	// TailCalls is set by codegen analysis when the function body contains at
+	// least one return tail call that is compiled to the trampoline protocol.
+	// All direct call sites then call tcall_<ID> instead of fn_<ID>.
+	TailCalls bool
 
 	// filled by the resolver during return-shape analysis
 	shapeInit bool
@@ -193,6 +204,55 @@ type resolver struct {
 	usesCallback bool // program calls ffi.callback (emit trampoline pool)
 
 	file string // fallback source file name for diagnostics
+
+	// interfaces / implements validation
+	ifaceSyms    map[*ast.InterfaceStmt]*Symbol
+	ifaceMethods map[*Symbol][]string
+	implSites    []implSite
+	structMethod map[*Symbol]map[string]bool
+
+	// goto / label validation
+	labelBlocks map[*ast.LabelStmt]*labelDecl
+	gotoTarget  map[*ast.GotoStmt]*labelDecl
+	gotoCtxs    []*gotoFuncCtx
+	localDepth  int
+	nextLabelID int
+}
+
+type implSite struct {
+	line      int
+	fn        *FuncInfo
+	structSym *Symbol
+	ifaceSym  *Symbol
+	structNm  string
+	ifaceNm   string
+}
+
+type labelBlock struct {
+	labels map[string]*labelDecl
+	gotos  []*gotoRef
+	parent int // index of enclosing block in the same function, -1 for function root
+}
+
+type labelDecl struct {
+	name       string
+	line       int
+	localDepth int
+	stmt       *ast.LabelStmt
+	id         int
+}
+
+type gotoRef struct {
+	stmt       *ast.GotoStmt
+	localDepth int
+	block      *labelBlock
+	fn         *FuncInfo
+}
+
+type gotoFuncCtx struct {
+	fn       *FuncInfo
+	blocks   []*labelBlock
+	curBlock int // index of innermost active block, -1 outside any
 }
 
 var builtinNames = map[string]bool{
@@ -206,6 +266,7 @@ var builtinNames = map[string]bool{
 	"coroutine": true, "native": true,
 	"utf8": true, "json": true, "compress": true, "net": true, "http": true,
 	"random": true, "date": true, "log": true, "fs": true,
+	"setmetatable": true, "getmetatable": true, "implements": true,
 }
 
 func isBuiltinMethod(ns, name string) bool {
@@ -232,7 +293,7 @@ func isBuiltinMethod(ns, name string) bool {
 		switch name {
 		case "insert", "remove", "concat", "unpack", "pack", "clear", "sort",
 			"clone", "contains", "index_of", "reverse", "slice", "keys", "values",
-			"map", "filter", "reduce":
+			"map", "filter", "reduce", "weak", "weakmode":
 			return true
 		}
 		return false
@@ -434,17 +495,28 @@ func ResolveProgramWithFile(p *ast.Program, file string) (*resolver, error) {
 		forInSyms:    map[*ast.ForInStmt][]*Symbol{},
 		globals:      map[string]*Symbol{},
 		strMap:       map[string]int{},
+		ifaceSyms:    map[*ast.InterfaceStmt]*Symbol{},
+		ifaceMethods: map[*Symbol][]string{},
+		structMethod: map[*Symbol]map[string]bool{},
+		labelBlocks:  map[*ast.LabelStmt]*labelDecl{},
+		gotoTarget:   map[*ast.GotoStmt]*labelDecl{},
 	}
 	main := &FuncInfo{ID: 0, Name: "main", IsMain: true, Body: p.Stmts, EnvSlots: 0}
 	r.funcs = append(r.funcs, main)
 	r.mainFn = main
 	r.curFunc = main
+	r.gotoCtxs = append(r.gotoCtxs, &gotoFuncCtx{fn: main, curBlock: -1})
 	r.pushScope(main)
 	for _, st := range p.Stmts {
 		r.resolveStmt(main, st)
 	}
 	r.popScope()
-
+	r.resolveGotoCtx(main)
+	r.gotoCtxs = r.gotoCtxs[:len(r.gotoCtxs)-1]
+	if r.err != nil {
+		return nil, r.err
+	}
+	r.validateImpls()
 	if r.err != nil {
 		return nil, r.err
 	}
@@ -654,6 +726,14 @@ func stmtLineOf(st ast.Stmt) int {
 		return s.Line
 	case *ast.IfStmt:
 		return s.Line
+	case *ast.GotoStmt:
+		return s.Line
+	case *ast.LabelStmt:
+		return s.Line
+	case *ast.InterfaceStmt:
+		return s.Line
+	case *ast.ImplementsStmt:
+		return s.Line
 	}
 	return 0
 }
@@ -715,10 +795,100 @@ func exprLineOf(e ast.Expr) int {
 
 func (r *resolver) pushScope(fn *FuncInfo) {
 	r.scopes = append(r.scopes, map[string]*Symbol{})
+	if n := len(r.gotoCtxs); n > 0 {
+		ctx := r.gotoCtxs[n-1]
+		idx := len(ctx.blocks)
+		ctx.blocks = append(ctx.blocks, &labelBlock{labels: map[string]*labelDecl{}, parent: ctx.curBlock})
+		ctx.curBlock = idx
+	}
 }
 
 func (r *resolver) popScope() {
 	r.scopes = r.scopes[:len(r.scopes)-1]
+	if n := len(r.gotoCtxs); n > 0 {
+		ctx := r.gotoCtxs[n-1]
+		if ctx.curBlock >= 0 {
+			ctx.curBlock = ctx.blocks[ctx.curBlock].parent
+		}
+	}
+}
+
+func (r *resolver) curLabelBlock() *labelBlock {
+	n := len(r.gotoCtxs)
+	if n == 0 {
+		return nil
+	}
+	ctx := r.gotoCtxs[n-1]
+	if ctx.curBlock < 0 {
+		return nil
+	}
+	return ctx.blocks[ctx.curBlock]
+}
+
+func (r *resolver) resolveGotoCtx(fn *FuncInfo) {
+	n := len(r.gotoCtxs)
+	if n == 0 {
+		return
+	}
+	ctx := r.gotoCtxs[n-1]
+	for idx, blk := range ctx.blocks {
+		for _, ref := range blk.gotos {
+			var found *labelDecl
+			for j := idx; j >= 0; j = ctx.blocks[j].parent {
+				if d, ok := ctx.blocks[j].labels[ref.stmt.Name]; ok {
+					found = d
+					break
+				}
+			}
+			if found == nil {
+				r.errAt(fn, ref.stmt.Line, "semantic error: no visible label '%s' for goto", ref.stmt.Name)
+				continue
+			}
+			if ref.localDepth < found.localDepth {
+				r.errAt(fn, ref.stmt.Line, "semantic error: goto '%s' jumps into the scope of a local", ref.stmt.Name)
+				continue
+			}
+			r.gotoTarget[ref.stmt] = found
+		}
+	}
+}
+
+func (r *resolver) recordStructMethod(tgt ast.Expr) {
+	idx, ok := tgt.(*ast.IndexExpr)
+	if !ok {
+		return
+	}
+	sl, ok := unwrapParen(idx.Index).(*ast.StringLit)
+	if !ok {
+		return
+	}
+	v, ok := unwrapParen(idx.X).(*ast.Var)
+	if !ok {
+		return
+	}
+	sym := r.varSym[v]
+	if sym == nil {
+		return
+	}
+	m := r.structMethod[sym]
+	if m == nil {
+		m = map[string]bool{}
+		r.structMethod[sym] = m
+	}
+	m[sl.Value] = true
+}
+
+func (r *resolver) validateImpls() {
+	for _, site := range r.implSites {
+		req := r.ifaceMethods[site.ifaceSym]
+		have := r.structMethod[site.structSym]
+		for _, m := range req {
+			if !have[m] {
+				r.errAt(site.fn, site.line, "type/semantic error: struct %q does not implement interface %q: missing method %q", site.structNm, site.ifaceNm, m)
+				return
+			}
+		}
+	}
 }
 
 func (r *resolver) declare(name string, owner *FuncInfo, typ Type) *Symbol {
@@ -734,6 +904,7 @@ func (r *resolver) declareAt(line int, name string, owner *FuncInfo, typ Type) *
 	}
 	s := &Symbol{ID: r.nextSymID, Name: name, Owner: owner, Type: typ, EnvSlot: -1}
 	r.nextSymID++
+	r.localDepth++
 	owner.Locals = append(owner.Locals, s)
 	top[name] = s
 	return s
@@ -827,6 +998,23 @@ func (r *resolver) resolveVar(v *ast.Var, isAssign bool) *Symbol {
 		g.Weight += 1 << uint(minInt(r.loopDepth, 6))
 	}
 	return g
+}
+
+// isScalarConstLit reports whether e is a literal scalar that can safely be
+// inlined at each use of a constant binding.
+func isScalarConstLit(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.IntLit, *ast.FloatLit, *ast.StringLit, *ast.BoolLit, *ast.NilLit:
+		return true
+	case *ast.UnaryExpr:
+		if x.Op == "-" {
+			switch x.X.(type) {
+			case *ast.IntLit, *ast.FloatLit:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func minInt(a, b int) int {
@@ -975,9 +1163,12 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	oldFunc := r.curFunc
 	oldBreak := r.breakDepth
 	oldLoopDepth := r.loopDepth
+	oldLocalDepth := r.localDepth
 	r.curFunc = fn
 	r.breakDepth = nil
 	r.loopDepth = 0
+	r.localDepth = 0
+	r.gotoCtxs = append(r.gotoCtxs, &gotoFuncCtx{fn: fn, curBlock: -1})
 	r.pushScope(fn)
 	for _, p := range lit.Params {
 		s := r.declareAt(lit.Line, p, fn, Type{K: KUnknown})
@@ -993,10 +1184,13 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 	for _, st := range lit.Body {
 		r.resolveStmt(fn, st)
 	}
+	r.resolveGotoCtx(fn)
+	r.gotoCtxs = r.gotoCtxs[:len(r.gotoCtxs)-1]
 	r.popScope()
 	r.curFunc = oldFunc
 	r.breakDepth = oldBreak
 	r.loopDepth = oldLoopDepth
+	r.localDepth = oldLocalDepth
 	return fn
 }
 
@@ -1043,6 +1237,14 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			if i < len(s.Values) {
 				syms[i].HasInit = true
 			}
+			if s.Const {
+				syms[i].Const = true
+				if i < len(s.Values) {
+					if isScalarConstLit(s.Values[i]) {
+						syms[i].ConstInit = s.Values[i]
+					}
+				}
+			}
 		}
 		r.localSyms[s] = syms
 	case *ast.LocalFuncStmt:
@@ -1064,6 +1266,7 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			sym = r.resolveVar(v, true)
 		} else {
 			r.resolveExpr(s.Target)
+			r.recordStructMethod(s.Target)
 		}
 		r.funcDeclSym[s] = sym
 		name := exprDisplayName(s.Target)
@@ -1085,10 +1288,51 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			case *ast.IndexExpr:
 				r.resolveExpr(tt.X)
 				r.resolveExpr(tt.Index)
+				r.recordStructMethod(tt)
 			}
 		}
 		for _, v := range s.Values {
 			r.resolveExpr(v)
+		}
+	case *ast.GotoStmt:
+		if blk := r.curLabelBlock(); blk != nil {
+			blk.gotos = append(blk.gotos, &gotoRef{stmt: s, localDepth: r.localDepth, block: blk, fn: fn})
+		} else {
+			r.errAt(fn, s.Line, "semantic error: no visible label '%s' for goto", s.Name)
+		}
+	case *ast.LabelStmt:
+		if blk := r.curLabelBlock(); blk != nil {
+			if _, dup := blk.labels[s.Name]; dup {
+				r.errAt(fn, s.Line, "semantic error: duplicate label '%s' in this block", s.Name)
+				break
+			}
+			r.nextLabelID++
+			d := &labelDecl{name: s.Name, line: s.Line, localDepth: r.localDepth, stmt: s, id: r.nextLabelID}
+			blk.labels[s.Name] = d
+			r.labelBlocks[s] = d
+		}
+	case *ast.InterfaceStmt:
+		sym := r.declareAt(s.Line, s.Name, fn, Type{K: KTable})
+		sym.HasInit = true
+		r.ifaceSyms[s] = sym
+		r.ifaceMethods[sym] = s.Methods
+	case *ast.ImplementsStmt:
+		structSym, ok := r.lookup(s.Struct)
+		if !ok {
+			r.errAt(fn, s.Line, "semantic error: unknown struct %q in implements clause", s.Struct)
+			break
+		}
+		for _, iname := range s.Interfaces {
+			isym, ok := r.lookup(iname)
+			if !ok {
+				r.errAt(fn, s.Line, "semantic error: unknown interface %q in implements clause", iname)
+				break
+			}
+			if _, isIface := r.ifaceMethods[isym]; !isIface {
+				r.errAt(fn, s.Line, "semantic error: %q is not an interface", iname)
+				break
+			}
+			r.implSites = append(r.implSites, implSite{line: s.Line, fn: fn, structSym: structSym, ifaceSym: isym, structNm: s.Struct, ifaceNm: iname})
 		}
 	case *ast.GroupStmt:
 		for _, b := range s.Stmts {
@@ -1927,14 +2171,17 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 func (r *resolver) compoundResultType(t1, t2 Type, op string) Type {
 	switch op {
 	case "..":
+		if t1.K == KTable || t2.K == KTable {
+			return Type{K: KAny}
+		}
 		return Type{K: KString}
 	case "/", "^":
-		if t1.K == KAny || t2.K == KAny {
+		if t1.K == KAny || t2.K == KAny || t1.K == KTable || t2.K == KTable {
 			return Type{K: KAny}
 		}
 		return Type{K: KFloat}
 	case "+", "-", "*", "//", "%":
-		if t1.K == KAny || t2.K == KAny {
+		if t1.K == KAny || t2.K == KAny || t1.K == KTable || t2.K == KTable {
 			return Type{K: KAny}
 		}
 		if t1.isNum() && t2.isNum() {
@@ -2093,7 +2340,8 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 		t := r.inferExpr(fn, x.X)
 		switch x.Op {
 		case "-":
-			if t.K == KAny {
+			// Tables use the __unm metamethod, returning a dynamic value.
+			if t.K == KAny || t.K == KTable || t.K == KString || t.K == KBool || t.K == KFunc || t.K == KNil {
 				return Type{K: KAny}
 			}
 			if t.K == KFloat {
@@ -2128,8 +2376,9 @@ func (r *resolver) inferExpr(fn *FuncInfo, e ast.Expr) Type {
 				}
 			}
 			if x.Op == "/" || x.Op == "^" {
-				// Lua / and ^ produce floats
-				if nt.K == KAny {
+				// Lua / and ^ produce floats; non-numeric/table operands use
+				// metamethods and yield a dynamic result.
+				if !ok || nt.K == KAny {
 					return Type{K: KAny}
 				}
 				r.constrNum(fn, x.Left, Type{K: KFloat})
@@ -2217,6 +2466,17 @@ func builtinReturn(name string, ts []Type) Type {
 	switch name {
 	case "print", "error", "__setproto", "rawset":
 		return Type{K: KNil}
+	case "setmetatable":
+		if len(ts) > 0 && ts[0].K == KTable {
+			return Type{K: KTable}
+		}
+		return Type{K: KAny}
+	case "getmetatable", "table.weakmode":
+		return Type{K: KAny}
+	case "implements":
+		return Type{K: KBool}
+	case "table.weak":
+		return Type{K: KTable}
 	case "require":
 		return Type{K: KAny}
 	case "pcall", "xpcall":
@@ -2480,7 +2740,7 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 			if t.K == KFloat {
 				return Type{K: KFloat}
 			}
-			if t.K == KAny {
+			if !t.isNum() {
 				return Type{K: KAny}
 			}
 			return Type{K: KInt}
@@ -2497,6 +2757,14 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 		t2 := r.exprType(fn, x.Right)
 		switch x.Op {
 		case "+", "-", "*", "//", "%":
+			if t1.K == KAny || t2.K == KAny || !t1.isNum() || !t2.isNum() {
+				// Metamethods / dynamic values produce a boxed result; only
+				// numeric operands can be unboxed to int/float.
+				if t1.K == KUnknown || t2.K == KUnknown {
+					return r.exprTypeBinaryNum(t1, t2)
+				}
+				return Type{K: KAny}
+			}
 			return r.exprTypeBinaryNum(t1, t2)
 		case "/", "^":
 			if t1.K == KAny || t2.K == KAny || t1.K == KUnknown || t2.K == KUnknown {
@@ -2523,6 +2791,10 @@ func (r *resolver) exprType(fn *FuncInfo, e ast.Expr) Type {
 
 func (r *resolver) exprTypeBinaryNum(t1, t2 Type) Type {
 	if t1.K == KAny || t2.K == KAny {
+		return Type{K: KAny}
+	}
+	if t1.K == KTable || t2.K == KTable || t1.K == KString || t2.K == KString ||
+		t1.K == KBool || t2.K == KBool || t1.K == KFunc || t2.K == KFunc {
 		return Type{K: KAny}
 	}
 	if t1.K == KFloat || t2.K == KFloat {
@@ -2601,6 +2873,11 @@ func (r *resolver) validateStmtInner(fn *FuncInfo, st ast.Stmt) error {
 		}
 	case *ast.LocalFuncStmt:
 	case *ast.FuncDeclStmt:
+		if v, ok := s.Target.(*ast.Var); ok {
+			if sym := r.varSym[v]; sym != nil && sym.Const {
+				return fmt.Errorf("semantic error: cannot assign to constant %q", sym.Name)
+			}
+		}
 		if err := r.validateExpr(fn, s.Func); err != nil {
 			return err
 		}
@@ -2611,6 +2888,11 @@ func (r *resolver) validateStmtInner(fn *FuncInfo, st ast.Stmt) error {
 			}
 		}
 		for i, tgt := range s.Targets {
+			if v, ok := tgt.(*ast.Var); ok {
+				if sym := r.varSym[v]; sym != nil && sym.Const {
+					return fmt.Errorf("semantic error: cannot assign to constant %q", sym.Name)
+				}
+			}
 			if _, ok := tgt.(*ast.IndexExpr); ok {
 				if err := r.validateExpr(fn, tgt); err != nil {
 					return err
@@ -2729,7 +3011,9 @@ func validateBinaryTypes(op string, t1, t2 Type) error {
 	anyT := func(t Type) bool { return t.K == KAny || t.K == KUnknown }
 	switch op {
 	case "+", "-", "*", "/", "//", "%", "^":
-		if !(t1.isNum() || anyT(t1)) || !(t2.isNum() || anyT(t2)) {
+		// Tables are allowed: operator overloading is resolved at runtime via
+		// the __add/__sub/... metamethods.
+		if !(t1.isNum() || t1.K == KTable || anyT(t1)) || !(t2.isNum() || t2.K == KTable || anyT(t2)) {
 			return fmt.Errorf("type error: arithmetic on %s and %s", t1, t2)
 		}
 	case "&", "|", "~", "<<", ">>":
@@ -2743,6 +3027,10 @@ func validateBinaryTypes(op string, t1, t2 Type) error {
 		if t1.isNum() && t2.isNum() {
 			return nil
 		}
+		// Tables compare through __lt/__le metamethods at runtime.
+		if t1.K == KTable || t2.K == KTable {
+			return nil
+		}
 		// Dynamic values may hold numbers or strings at runtime.
 		if (anyT(t1) && (t2.isNum() || t2.K == KString || anyT(t2))) ||
 			(anyT(t2) && (t1.isNum() || t1.K == KString || anyT(t1))) {
@@ -2751,7 +3039,7 @@ func validateBinaryTypes(op string, t1, t2 Type) error {
 		return fmt.Errorf("type error: comparison on %s and %s", t1, t2)
 	case "..":
 		for _, t := range []Type{t1, t2} {
-			if !(t.K == KString || t.isNum() || t.K == KBool || t.K == KNil || anyT(t)) {
+			if !(t.K == KString || t.isNum() || t.K == KBool || t.K == KNil || t.K == KTable || anyT(t)) {
 				return fmt.Errorf("type error: cannot concatenate %s", t)
 			}
 		}
@@ -2861,6 +3149,31 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 			return err
 		}
 		return check(tbl(0), tbl(1))
+	case "setmetatable":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		if err := tbl(0); err != nil {
+			return err
+		}
+		if n > 1 && !kindAllowed(ts[1], KTable, KNil) {
+			return fmt.Errorf("type error: setmetatable metatable must be a table or nil, got %s", ts[1])
+		}
+		return nil
+	case "getmetatable":
+		return arity(1, 1)
+	case "implements":
+		return arity(2, 2)
+	case "table.weak":
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return check(tbl(0), str(1))
+	case "table.weakmode":
+		if err := arity(1, 1); err != nil {
+			return err
+		}
+		return tbl(0)
 	case "type", "tostring", "error":
 		return arity(1, 1)
 	case "tonumber", "rawlen":
@@ -3309,7 +3622,10 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 	case "thread.with":
 		return arity(2, -1)
 	case "debug.traceback":
-		return arity(0, 0)
+		if err := arity(0, 2); err != nil {
+			return err
+		}
+		return nil
 	case "debug.getinfo":
 		if err := arity(0, 1); err != nil {
 			return err
@@ -3441,7 +3757,7 @@ func (r *resolver) validateExprInner(fn *FuncInfo, e ast.Expr) error {
 			return r.validateBuiltinArgs(fn, name, x.Args, false)
 		}
 		ct := r.exprType(fn, x.Callee)
-		if ct.K != KFunc && ct.K != KAny && ct.K != KUnknown {
+		if ct.K != KFunc && ct.K != KAny && ct.K != KUnknown && ct.K != KTable {
 			if v, ok := x.Callee.(*ast.Var); ok {
 				if _, isb := r.builtinRef[v]; isb {
 					return fmt.Errorf("type error: %q is not callable (or unknown builtin function)", v.Name)
@@ -3513,7 +3829,7 @@ func (r *resolver) validateExprInner(fn *FuncInfo, e ast.Expr) error {
 		t := r.exprType(fn, x.X)
 		switch x.Op {
 		case "-":
-			if !(t.isNum() || t.K == KAny || t.K == KUnknown) {
+			if !(t.isNum() || t.K == KAny || t.K == KUnknown || t.K == KTable) {
 				return fmt.Errorf("type error: unary - expects number, got %s", t)
 			}
 		case "~":

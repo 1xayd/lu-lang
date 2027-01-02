@@ -3,7 +3,8 @@
 Lu is a Lua-inspired, ahead-of-time compiled language with whole-program type
 inference. It is not a Lua implementation: variables have inferred static
 types (with a boxed dynamic `Any` fallback), integers and floats are distinct,
-and there is no metatable system.
+and tables support struct prototypes as well as optional Lua-style metatables
+(`setmetatable`/`getmetatable`).
 
 ## Values and types
 
@@ -60,8 +61,11 @@ x = 20
   contextual declaration keyword: at statement start followed by an identifier
   and `{`/`do`/`(`, it declares a struct; elsewhere it remains usable as an
   identifier (e.g. `local struct = 1`, `function struct()`, parameters).
-  Keyword tokens are accepted as field/method names after `.`/`:` and as
-  table-constructor keys (`t.end`, `{ struct = 1 }`).
+  `enum`, `const` and `interface` are likewise contextual at statement start
+  (`enum Name {`, `const Name =`, `interface Name {`). Label and goto names
+  accept keywords after `::`/`goto` so the common `goto continue` /
+  `::continue::` pattern works. Keyword tokens are accepted as field/method
+  names after `.`/`:` and as table-constructor keys (`t.end`, `{ struct = 1 }`).
 
 ## Operators
 
@@ -121,14 +125,35 @@ for k, v in pairs(t) do ... end            -- array entries then hash entries
 do ... end
 break
 continue
+goto label
+::label::
 defer f(args...)   -- run f(args) on block/function exit (LIFO); args captured now
 ```
 
+- `goto` targets a label visible in the current block or an enclosing block of
+  the same function. Labels are block-scoped; duplicate labels in one block
+  and undefined/invisible labels are compile errors, as is a forward jump into
+  the scope of a local declared between the goto and the label. A label may be
+  followed immediately by a statement without a newline. Goto cannot cross
+  function boundaries; jumping out of loops/blocks is allowed. Goto currently
+  does not execute `defer` cleanup for scopes skipped by the jump.
 - `defer` schedules a callable/argument capture that runs when the enclosing
   block or function exits normally, on `return`/`break`/`continue`, when an
   error unwinds through `pcall`, and before an uncaught error exits. Arguments
   are evaluated at the `defer` statement. See `docs/COROUTINES_AND_DEFER.md`
   for full rules (method/builtin forms, errors inside defers, loop scoping).
+- `enum Name { A, B = 5, C }` declares compile-time constants. Values default
+  to `0, 1, 2, ...` (or previous + 1 after an integer member); explicit values
+  must be compile-time constant expressions and may reference earlier members
+  and visible constants. It declares `Name` (a constant table `{A = 0, ...}`)
+  and each member as a constant binding in the current scope. `const X = expr`
+  declares one or more compile-time constants (`const A, B = 1, 2`). Constant
+  initializers are folded by the parser from literals, earlier constants and
+  arithmetic/bitwise/comparison/logical operators. Constants are inlined at
+  scalar use sites (including table keys, loop bounds and expressions) and
+  assigning to a constant is a semantic error. Enum/const declarations inside
+  functions or blocks are scoped normally; exported enum tables work like any
+  other local table/module value.
 - `break` and `continue` work in all loops of the same function (`break`/
   `continue` inside a nested function literal are rejected even when the
   literal appears inside a loop).
@@ -293,6 +318,137 @@ p:move(1, 2)                -- mutation, method chaining
 - Struct names follow normal scoping (`local`/module file/global). Inside a
   module, return the struct table explicitly if other modules need it.
 
+### Metatables and operator overloading
+
+Tables may carry one metatable via the standard builtins:
+
+```lua
+local V = {}
+V.__add = function(a, b) return setmetatable({x = a.x + b.x}, V) end
+V.__tostring = function(a) return "V(" .. tostring(a.x) .. ")" end
+function V.new(x) return setmetatable({x = x}, V) end
+local a, b = V.new(2), V.new(3)
+print(tostring(a + b))   -- V(5.000000)
+print(getmetatable(a) == V) -- true
+```
+
+- `setmetatable(t, mt)` attaches a metatable table (or `nil` to clear it) and
+  returns `t`; `getmetatable(t)` returns it (honouring a `__metatable` field if
+  present, which also protects against replacement). `rawget`, `rawset` and
+  `rawlen` bypass both prototypes and metatables.
+- Struct prototypes are still consulted first: a field found on the table or
+  its prototype chain wins over `__index`. When the lookup result is `nil`,
+  the metatable's `__index` (function or table) is used. The same ordering
+  applies to `__newindex`: if the metatable defines it and the key is absent
+  from the table itself, assigning calls the function (or writes through the
+  table) instead of storing on the receiver. Integer-key fast paths route
+  through the same checks for tables that have a metatable.
+- Supported metamethods: `__index`, `__newindex`, `__add`, `__sub`, `__mul`,
+  `__div`, `__idiv` (`//`), `__mod`, `__pow`, `__unm` (unary `-`), `__eq`,
+  `__lt`, `__le` (falling back to `not (b < a)` when `__le` is absent), `__len`,
+  `__concat`, `__tostring` (used by `tostring`/`print` and string conversion),
+  and `__call` (callable tables; receiver is prepended to the arguments).
+- Binary metamethods check the left operand's metatable first, then the right
+  operand's. Operands are evaluated once and left-to-right (already guaranteed
+  by expression codegen). Static tables and dynamic `Any` operands both
+  dispatch at runtime. Missing metamethods raise clear errors such as
+  `attempt to perform arithmetic on a table value (no __add metamethod)` or
+  `attempt to compare table values (no __lt metamethod)`. `__eq` is only tried
+  for two tables that are not identical.
+- `__unm`, `__len` and `__tostring` receive the operand; `__len` must return
+  an integer (or integral float); operators return boxed values, so use of an
+  overloaded operator in expressions with static typing yields `Any`.
+
+### Weak tables and ephemerons
+
+```lua
+local cache = table.weak({}, "v")      -- weak values
+local registry = table.weak({}, "k")   -- weak keys (values strong)
+local both = table.weak({}, "kv")      -- weak keys and values
+local eph = table.weak({}, "ephemeron") -- weak keys, values kept only if key is alive
+print(table.weakmode(cache))           -- "v"
+```
+
+- `table.weak(t, mode)` marks `t` and returns it. Modes: `"k"`/`"keys"`
+  (weak keys, strong values), `"v"`/`"values"` (strong keys, weak values),
+  `"kv"`/`"both"`, and `"e"`/`"ephemeron"`. `table.weakmode(t)` returns the
+  canonical mode string or `nil`.
+- After a GC cycle, entries whose weak side was not otherwise reachable are
+  removed from the hash part (tombstoned); `pairs`, length and lookups stay
+  consistent and `#t` is unaffected. Integer/number/boolean keys are never
+  collected. Array-part entries (`t[1]`, ...) and `pairs` snapshots are strong,
+  so use hash keys (strings, tables, functions, etc.) for weak caches.
+- Ephemeron semantics: a value in an `"ephemeron"` table is marked only after
+  its key is proven reachable through some path other than the table itself;
+  the collector iterates to a fixed point, so chains `a -> b -> value` survive
+  when `a` survives and are cleared together when it does not. `"k"` differs
+  from `"ephemeron"` in that its values are marked unconditionally.
+- Limitation: the collector is conservative (it scans raw stack/register
+  words), so a dead object may survive a cycle if a stale copy of its pointer
+  remains in a stack slot, register or C local; the entry is cleared on a
+  later cycle once no such word remains. Documents/tests should not expect
+  every unreachable key to disappear on the very first `gc.collect()`.
+
+### Interfaces / traits
+
+```lua
+interface Shape { area, name() }
+struct Circle implements Shape { r = 1 }
+function Circle:area() return 3 * self.r * self.r end
+function Circle:name() return "circle" end
+print(implements(Circle.new(2), Shape), Shape.methods[1]) -- true, "area"
+```
+
+- `interface Name { method, other(...) }` creates a table value `Name` with
+  `__interface = true`, `methods = {"method", "other"}`, and compile-time
+  knowledge of the required method names. Parameter lists after method names
+  are accepted and ignored (structural method-name contracts). The interface
+  must be declared (in scope) before a struct's `implements` clause; struct
+  methods may be defined anywhere later in the same module.
+- `struct X implements I, J { ... }` asks the compiler to verify that the
+  struct table defines every method required by each interface (through
+  `function X:m()`, `function X.m()`, or `X.m = ...` anywhere in the same
+  module). Missing methods, unknown interfaces and non-interface names are
+  compile errors pointing at the struct declaration.
+- Instances keep normal prototype lookup, so `obj:method(...)` dispatches
+  dynamically through the struct table for both statically known tables and
+  `Any` receivers (and can be combined with `__index` metatables). The runtime
+  helper `implements(value, iface)` (or `implements(iface, value)`) checks
+  whether a table value exposes every required method, returning a boolean.
+  Interfaces are structural and checked per struct declaration; they do not
+  change static types.
+
+### Tail calls, stack traces and recursion guards
+
+- `return f(...)` and `return obj:m(...)` (including dynamic closures and
+  callable tables) are compiled as proper tail calls through a thread-local
+  trampoline; self, mutual and method tail recursion run in constant C stack
+  space. Calls that are builtins (e.g. `return print(x)`), parenthesized
+  results, multi-return functions falling back to zero-return targets, or
+  builtin-sugar method names are not TCO'd and use ordinary calls. Separately
+  built module shared libraries (`lucc build` DLLs) disable tail-call
+  trampolining inside the DLL because each shared library has its own runtime
+  state; embedded modules (`lucc run`/`compile`) and main executables get full
+  TCO. In debug builds the current frame is popped before the tail call, so
+  tracebacks show the tail-call chain compressed rather than every hop.
+- Ordinary single-return functions have a recursion guard combining a depth
+  cap with a real stack-limit probe (checked periodically and with a safety
+  margin), raising a clean `runtime error: stack overflow` (catchable by
+  `pcall`/`xpcall`, which restore the depth state) before exhausting the C
+  stack. Generated executables on Windows reserve a larger stack (16 MiB) so
+  normal deep recursion (e.g. 50k–100k frames) keeps working. Multi-return
+  functions retain their separate depth cap (4096).
+- `pcall`/`xpcall` snapshot the originating stack traceback when an error is
+  thrown. `xpcall` handlers can call `debug.traceback()` or
+  `debug.traceback(err)` to obtain the original (unwound) traceback; the same
+  works after `pcall` catches an error (`debug.traceback(err)` when `err` is
+  the last caught error string). Error values that are tables receive a
+  `traceback` string field. Without `-debug`, tracebacks contain only the
+  header; with `-debug` they include function/module frames and line numbers.
+  Handler errors are caught as before and carry their own traceback; nested
+  protected calls restore the enclosing handler context. Uncaught errors keep
+  their existing stderr output.
+
 ## Modules and `require`
 
 ```lua
@@ -435,22 +591,29 @@ d[string.lower("K")] = 1
 
 ## Known limitations
 
-- No user-defined metatables or operator overloading beyond the struct
-  prototype mechanism.
+- Metatable support is table-focused (`__index`, `__newindex`, arithmetic,
+  comparison, length, concat, tostring, call). There is no per-type metatable
+  for strings/numbers/buffers, no `__gc`/`__close`/`__mode` fields (weakness
+  is configured with `table.weak`), and overloaded operators are dynamically
+  typed. Weak tables are subject to the conservative GC caveats above and
+  keep array-part entries strong. Interfaces are structural method-name
+  contracts checked at struct declaration time (no static interface types or
+  generic constraints). Tail calls are not applied to builtin calls,
+  parenthesized returns or the documented zero-return edge case.
 - `require` accepts string literal module names only (no dynamic path builder).
-- Standard library gaps: coroutines, `goto` and FFI callbacks are not
-  implemented. `string.match`/`gmatch`/`gsub` implement Lua-style patterns;
-  `json`, gzip/zlib compression, sockets/HTTP, `random`, `date`, `log`, `fs`
-  and the Lu-level `test`/`argparse` preludes are available (see
-  [STDLIB.md](STDLIB.md)). Unicode normalization in `utf8.normalize` covers a
-  documented subset (Latin-1, Latin Extended-A, accented Greek/Cyrillic);
-  `utf8.upper`/`lower` cover ASCII, Latin-1, Latin Extended-A, Greek and
-  Cyrillic. HTTPS/TLS and SDL3 are not built in; SDL3 is an optional FFI
-  module (`lib/sdl3.lu`).
+- Standard library gaps and limits: coroutines, `goto`, FFI callbacks,
+  `string.match`/`gmatch`/`gsub` Lua-style patterns, `json`, gzip/zlib
+  compression, sockets/HTTP, `random`, `date`, `log`, `fs` and the Lu-level
+  `test`/`argparse` preludes are available (see [STDLIB.md](STDLIB.md)).
+  Unicode normalization in `utf8.normalize` covers a documented subset
+  (Latin-1, Latin Extended-A, accented Greek/Cyrillic); `utf8.upper`/`lower`
+  cover ASCII, Latin-1, Latin Extended-A, Greek and Cyrillic. HTTPS/TLS and
+  SDL3 are not built in; SDL3 is an optional FFI module (`lib/sdl3.lu`).
 - At most 64 return values / arguments per call; exceeding this raises a clean
   runtime error (`too many return values (limit 64)` / `too many arguments
   (limit 64)`). Multi-return recursion is limited to depth 4096 with a clean
-  `runtime error: stack overflow`.
+  `runtime error: stack overflow`; ordinary recursion is guarded by a depth
+  cap plus stack-limit probe (`runtime error: stack overflow`, catchable).
 - Protected calls `pcall`/`xpcall` catch normal runtime errors (`error`,
   `assert` failures, dynamic type errors, bounds/index errors and limit
   errors) and return a status plus result/error value. Uncaught errors still
@@ -458,6 +621,13 @@ d[string.lower("K")] = 1
   `-debug`). Protected-call frames and error state are thread-local, so worker
   threads catch errors independently. Out-of-memory and allocator failures
   remain process-fatal. See `STDLIB.md` for details.
+- Bytecode and native outputs are cached in `.lu-cache` keyed by compiler
+  version, generated C (which embeds the Lu source and options), target,
+  artifact kind and `CC`; module builds compile their C sources and shared
+  libraries in parallel while printing outputs in deterministic order.
+  `LU_NO_CACHE=1` or `-no-cache` disables the cache; `LU_CACHE_DIR` overrides
+  its location. Cache writes are atomic and best-effort, and repeat builds
+  copy the cached artifact so outputs are deterministic.
 - Native compilation is host-only and requires a host C compiler
   (`gcc`, `cc`, or `clang`).
 - Threads share GC-managed objects: automatic GC is paused while worker threads

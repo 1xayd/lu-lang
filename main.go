@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"lu/codegen"
 	"lu/ir"
@@ -374,8 +375,9 @@ func compileCmd(args []string) {
 	target := fs.String("target", "", "target: linux or windows (default: host)")
 	out := fs.String("o", "", "output executable")
 	debug := fs.Bool("debug", false, "emit debug line information")
+	noCache := fs.Bool("no-cache", false, "disable the build cache (.lu-cache)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu|folder> [-target linux|windows] [-o output] [-debug]")
+		fmt.Fprintln(os.Stderr, "usage: lucc compile <file.lu|folder> [-target linux|windows] [-o output] [-debug] [-no-cache]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(reorderFlags(fs, args))
@@ -411,7 +413,7 @@ func compileCmd(args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	if err := compileC(csrc, *out, false); err != nil {
+	if err := compileCCached(csrc, *out, false, t, newBuildCache(*noCache)); err != nil {
 		fatal(err)
 	}
 	fmt.Println("wrote", *out)
@@ -421,8 +423,9 @@ func buildCmd(args []string) {
 	fs := flag.NewFlagSet("build", flag.ExitOnError)
 	out := fs.String("o", "", "output directory for module .dlls/exe in project mode, or .lubc for single files")
 	debug := fs.Bool("debug", false, "emit debug line information")
+	noCache := fs.Bool("no-cache", false, "disable the build cache (.lu-cache)")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu|folder> [-o output] [-debug]")
+		fmt.Fprintln(os.Stderr, "usage: lucc build <file.lu|folder> [-o output] [-debug] [-no-cache]")
 		fs.PrintDefaults()
 	}
 	_ = fs.Parse(reorderFlags(fs, args))
@@ -445,6 +448,7 @@ func buildCmd(args []string) {
 	}
 	proj.Debug = *debug
 
+	cache := newBuildCache(*noCache)
 	if len(proj.Modules) > 0 || isDir {
 		outDir := *out
 		if outDir == "" {
@@ -454,19 +458,9 @@ func buildCmd(args []string) {
 			fatal(err)
 		}
 		dllNames := codegen.ModuleDLLFileNames(proj.Modules, runtime.GOOS)
-		refs := make([]codegen.ModuleDLLRef, 0, len(proj.Modules))
+		refs := make([]codegen.ModuleDLLRef, len(proj.Modules))
 		for i, mod := range proj.Modules {
-			dllName := dllNames[i]
-			csrc, err := codegen.CompileModuleToC(mod, codegen.CompileOptions{Debug: proj.Debug})
-			if err != nil {
-				fatal(fmt.Errorf("module %s: %w", mod.ID, err))
-			}
-			dllPath := filepath.Join(outDir, dllName)
-			if err := compileC(csrc, dllPath, true); err != nil {
-				fatal(fmt.Errorf("module %s: %w", mod.ID, err))
-			}
-			refs = append(refs, codegen.ModuleDLLRef{ID: mod.ID, File: dllName})
-			fmt.Println("wrote", dllPath)
+			refs[i] = codegen.ModuleDLLRef{ID: mod.ID, File: dllNames[i]}
 		}
 		var mainC string
 		if len(proj.Modules) > 0 {
@@ -486,10 +480,58 @@ func buildCmd(args []string) {
 			exeName += ".out"
 		}
 		exePath := filepath.Join(outDir, exeName)
-		if err := compileC(mainC, exePath, false); err != nil {
-			fatal(err)
+
+		// Generate module C sources and compile all module libraries plus the
+		// main executable in parallel. Outputs are collected by index so the
+		// printed order and error selection stay deterministic.
+		type buildResult struct {
+			outPath string
+			err     error
 		}
-		fmt.Println("wrote", exePath)
+		results := make([]buildResult, len(proj.Modules)+1)
+		var wg sync.WaitGroup
+		nworkers := runtime.NumCPU()
+		if nworkers < 2 {
+			nworkers = 2
+		}
+		if nworkers > 8 {
+			nworkers = 8
+		}
+		sem := make(chan struct{}, nworkers)
+		launch := func(slot int, outPath string, run func() error) {
+			results[slot].outPath = outPath
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				results[slot].err = run()
+			}()
+		}
+		for i, mod := range proj.Modules {
+			i, mod := i, mod
+			dllPath := filepath.Join(outDir, dllNames[i])
+			launch(i, dllPath, func() error {
+				csrc, err := codegen.CompileModuleToC(mod, codegen.CompileOptions{Debug: proj.Debug})
+				if err != nil {
+					return fmt.Errorf("module %s: %w", mod.ID, err)
+				}
+				if err := compileCCached(csrc, dllPath, true, hostTarget(), cache); err != nil {
+					return fmt.Errorf("module %s: %w", mod.ID, err)
+				}
+				return nil
+			})
+		}
+		launch(len(proj.Modules), exePath, func() error {
+			return compileCCached(mainC, exePath, false, hostTarget(), cache)
+		})
+		wg.Wait()
+		for i := range results {
+			if results[i].err != nil {
+				fatal(results[i].err)
+			}
+			fmt.Println("wrote", results[i].outPath)
+		}
 		return
 	}
 
@@ -498,6 +540,16 @@ func buildCmd(args []string) {
 	}
 	if *debug {
 		fmt.Fprintln(os.Stderr, "warning: bytecode does not store debug info; pass -debug to `lucc runbytecode` to emit tracebacks")
+	}
+	var bcKey string
+	if cache.enabled {
+		if srcBytes, rerr := os.ReadFile(srcPath); rerr == nil {
+			bcKey = cache.Key("bytecode", srcBytes, "target="+hostTarget())
+			if cache.Get(bcKey, *out) {
+				fmt.Println("wrote bytecode", *out)
+				return
+			}
+		}
 	}
 	// Bytecode stores source text, so run the same semantic validation used by
 	// native builds now rather than deferring type errors to runbytecode.
@@ -511,6 +563,9 @@ func buildCmd(args []string) {
 	}
 	if err := saveBytecode(*out, prog); err != nil {
 		fatal(err)
+	}
+	if cache.enabled && bcKey != "" {
+		_ = cache.Put(bcKey, *out)
 	}
 	fmt.Println("wrote bytecode", *out)
 }
@@ -898,6 +953,10 @@ func compileC(csrc, outPath string, shared bool) error {
 				if runtime.GOOS != "windows" {
 					a = append(a, "-fPIC")
 				}
+			} else if runtime.GOOS == "windows" {
+				// Give generated executables a larger stack reserve so deep
+				// recursion with the stack-size guard remains usable.
+				a = append(a, "-Wl,--stack,16777216")
 			}
 			a = append(a, extra...)
 			a = append(a, cpath, "-o", outPath, "-lm")

@@ -101,6 +101,7 @@ var kw = map[string]TokenType{
 	"until":    KW_UNTIL,
 	"struct":   KW_STRUCT,
 	"defer":    KW_DEFER,
+	"goto":     KW_GOTO,
 }
 
 func (l *Lexer) NextToken() Token {

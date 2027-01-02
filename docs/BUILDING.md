@@ -80,7 +80,21 @@ Flags may appear before or after the source file.
   `/` or `\`, entry base name, module IDs); line numbers must be plain digits,
   and unresolved breakpoints print a warning.
 - Native compilation is **host-only**: `-target linux` on Windows returns an
-  error because the driver invokes the host C compiler.
+  error because the driver invokes the host C compiler. On Windows executables
+  are linked with a 16 MiB stack reserve (`-Wl,--stack,16777216`) so the
+  runtime recursion guard has room to raise clean `stack overflow` errors while
+  still allowing deep recursion.
+- **Build cache and parallel builds:** `compile` and `build` cache native
+  artifacts and single-file `.lubc` bytecode in `.lu-cache/` (override with
+  `LU_CACHE_DIR`, disable with `LU_NO_CACHE=1` or `-no-cache`). Keys include
+  the cache version, generated C source (which embeds Lu source and options),
+  target, artifact kind and `CC`, so edits to source, flags, compiler output or
+  `CC` miss the cache while unchanged repeat builds are copies. Cache writes are
+  atomic temp-file renames and failures are ignored. Project `build` generates
+  module C and compiles every module shared library plus the main executable
+  in parallel (up to `min(8, max(2, NumCPU))` compiler jobs); outputs are
+  printed in the stable module-then-executable order and failures are reported
+  in that order.
 - `lucc run` accepts exactly one positional argument; passing extra program
   arguments requires compiling first and running the executable directly
   (they are visible through `os.args()`).
