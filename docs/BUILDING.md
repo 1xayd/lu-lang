@@ -143,6 +143,17 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   forwarding, expansion, threads, mutex cleanup, 64-value limit and uncaught
   error regressions) cover the round-4 protected-call work.
 - `tests/25_round2_backend.lu` exercises the round-2 fixes end-to-end.
+- `codegen/round5_stdlib_test.go` and `r5_stdlib_test.go` cover the round-5
+  standard library: `utf8` (multibyte/CJK/emoji/invalid UTF-8, case mapping,
+  limited normalization), Lua patterns (`match`/`gmatch`/`matches`/`gsub`,
+  captures, quantifiers, `%b`/`%f`, replacement strings/functions/tables,
+  malformed patterns), `json`, `compress` (reference gzip/zlib/DEFLATE vectors
+  from Python plus round-trips and corrupt-input errors), `net`/`http`
+  (loopback TCP/UDP/HTTP in worker threads, timeouts, clean close), `random`,
+  `date`, `log`, `fs` (temp trees, recursive copy/remove, walk, atomic writes,
+  polling watcher), `test`, `argparse` (with real process arguments through a
+  built native project), and the optional SDL3 module's missing-library error
+  path. `tests/26_round5_stdlib.lu` is the `-- EXPECT:` smoke test.
 - `modules_test.go` tests project folders, embedded modules, per-module shared
   library builds/loading, missing/circular module errors, debugger
   breakpoints/trace, and stack-trace line reporting.
@@ -152,6 +163,24 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
 - The project is public domain under the Unlicense (`LICENSE`).
 - Note: `go test` removes `lucc.exe` afterwards via `defer os.Remove`; rebuild
   it after testing if you want to use the CLI.
+
+### Round-5 stdlib runtime notes
+
+- The round-5 helpers are embedded in the generated C (after the core runtime)
+  and need **no extra include paths or link flags**: on Windows the socket
+  layer loads `ws2_32.dll` at runtime through `LoadLibraryA`/`GetProcAddress`,
+  and on POSIX it uses the standard libc socket API (`-lm -ldl -pthread` are
+  already passed by `lucc` and the test helpers). Compression, JSON, patterns,
+  UTF-8 and filesystem helpers are self-contained C in the runtime.
+- `test` and `argparse` are Lu preludes (like `vec2`/`mat4`) injected only into
+  programs that mention those names; `lib/sdl3.lu` is an optional module and
+  SDL3 is not required to build or run the test suite. `require` searches the
+  requiring file's directory, the project root, `<project>/lib`,
+  `<lucc-dir>/lib` and `LU_PATH` entries.
+- To exercise the SDL3 module manually, install SDL3 (or set `SDL3_LIBRARY`
+  to the shared library) and run a program that calls `require("sdl3")`;
+  without SDL3 the module raises a clear `sdl3: SDL3 library not found`
+  error.
 
 ## Benchmarks
 

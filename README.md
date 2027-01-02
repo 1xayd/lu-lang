@@ -16,7 +16,9 @@ commercial or non-commercial, with no attribution or other conditions.
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — full language reference (types,
   operators, control flow, functions/closures, tables, limitations).
 - [docs/STDLIB.md](docs/STDLIB.md) — standard library reference: core builtins,
-  `math`, `string`, `table`, `io`, `os`, and `ffi` (DLL/shared-library calls).
+  `math`, `string` (including Lua patterns), `table`, `io`, `os`, `utf8`,
+  `json`, `compress`, `net`, `http`, `random`, `date`, `log`, `fs`, `test`,
+  `argparse`, `ffi` (DLL/shared-library calls), and the optional SDL3 module.
 - [docs/GC_AND_RUNTIME.md](docs/GC_AND_RUNTIME.md) — compiler pipeline, GC
   design and limitations, Lu-specific optimizer passes, benchmark notes.
 - [docs/BUILDING.md](docs/BUILDING.md) — building, CLI usage, tests,
@@ -35,6 +37,7 @@ lexer/ parser/ ast/     front-end (tokens, AST, parser)
 ir/                     portable LUBC bytecode container
 codegen/                resolver/type inference + typed C emitter + runtime
 tests/                  language tests (-- EXPECT:) and tests/perf/ microbenchmarks
+lib/sdl3.lu             optional SDL3 binding module (requires SDL3 only at runtime)
 examples/               small standalone demo programs
 bench/                  benchmarks grouped by language (lu/, c/, zig/, go/)
 docs/                   language, stdlib, runtime, build and GitHub guides
@@ -72,10 +75,20 @@ regression_test.go      bug-report, security/safety and CLI regression tests
 - **Builtins**: byte buffers (`buffer.new`, typed `get_*`/`set_*`, `fill`,
   `copy`, `slice`, `from_string`, `to_string`, indexing `buf[i]`, `#buf`),
   vectors (`vec2`, `vec3`, `vec4`), 4x4 matrices (`mat4`), threads/synchronization
-  (`thread.spawn/join/channel/mutex/...`), and GC control (`gc.stats/collect/
-  threshold/pause/resume`). JSON is intentionally not built in.
+  (`thread.spawn/join/channel/mutex/...`), GC control (`gc.stats/collect/
+  threshold/pause/resume`), and the round-5 standard library: `utf8`
+  (code-point strings, case mapping, limited normalization), Lua-style
+  patterns (`string.match/gmatch/matches/gsub`), `json.encode/decode`,
+  `compress` (gzip/zlib/raw DEFLATE), `net` (TCP/UDP sockets), `http` (minimal
+  HTTP/1.1 client), `random`, `date`, `log`, `fs` (recursive copy/remove,
+  temp files, sorted walk, polling watcher, atomic write), plus the Lu-level
+  `test` and `argparse` preludes. See [docs/STDLIB.md](docs/STDLIB.md).
+  `lib/sdl3.lu` is an optional SDL3 binding loaded through FFI; SDL3 is not
+  required to build or run Lu.
 - **Modules**: `require("name")` loads sibling/dependent `.lu` modules relative
-  to the requiring file or the entry folder. A project is a folder with
+  to the requiring file or the entry folder, then `<project>/lib`,
+  `<lucc-dir>/lib` and `LU_PATH` entries (the repository ships the optional
+  `lib/sdl3.lu`). A project is a folder with
   `main.lu` plus module files. Modules execute once and are cached; circular
   requires are reported cleanly.
 - **Nil**: `nil`.

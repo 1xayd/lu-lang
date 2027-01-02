@@ -100,17 +100,29 @@ const cRuntime = `
 #include <stdbool.h>
 #include <errno.h>
 #include <time.h>
+#include <ctype.h>
+#include <limits.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <process.h>
 #include <direct.h>
+#include <io.h>
 #else
 #include <dlfcn.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <fcntl.h>
 #include <sched.h>
 #endif
 
@@ -149,7 +161,7 @@ typedef Ret (*WrapFnRet)(void*, int, Val*);
 static RT_THREAD_LOCAL int rt_mret_depth = 0;
 typedef Val (*LuHostRequireFn)(const char*, int64_t);
 struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
-enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
+enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL, T_SOCKET, T_WATCHER };
 #define T_DEAD 255 /* tombstone key tag in hash tables */
 typedef struct Buf { int64_t len; unsigned char data[]; } Buf;
 typedef struct RtMutex {
@@ -548,6 +560,8 @@ static Str* rt_tostr(Val v) {
     case T_MUTEX: return rt_str_lit("mutex", 5);
     case T_BUFFER: return rt_str_lit("buffer", 6);
     case T_CHANNEL: return rt_str_lit("channel", 7);
+    case T_SOCKET: return rt_str_lit("socket", 6);
+    case T_WATCHER: return rt_str_lit("watcher", 7);
     }
     return rt_str_lit("nil", 3);
 }
@@ -570,7 +584,7 @@ static void rt_error(Val msg) { rt_throw_val(msg); }
 static Val rt_type(Val v) {
     const char* n = "nil"; int64_t l = 3;
     if (rt_is_closed_handle(v)) v = rt_nil();
-    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; default: break; }
+    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; case T_SOCKET: n="socket"; l=6; break; case T_WATCHER: n="watcher"; l=7; break; default: break; }
     Str* s = rt_str_new(l); memcpy(s->data, n, (size_t)l); return rt_box_str(s);
 }
 static bool rt_is_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
@@ -732,7 +746,7 @@ static int rt_key_eq(Val a, Val b) {
     case T_TABLE: return a.u.t == b.u.t;
     case T_FUNC: return a.u.fn == b.u.fn;
     case T_PTR: case T_FILE: case T_LIB: return a.u.p == b.u.p;
-    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: return a.u.p == b.u.p;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_SOCKET: case T_WATCHER: return a.u.p == b.u.p;
     }
     return 0;
 }
@@ -745,7 +759,7 @@ static uint64_t rt_key_hash(Val k) {
     case T_TABLE: return ((uint64_t)(uintptr_t)k.u.t) >> 3;
     case T_FUNC: return ((uint64_t)(uintptr_t)k.u.fn) >> 3;
     case T_PTR: case T_FILE: case T_LIB: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
-    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_SOCKET: case T_WATCHER: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
     default: return 1;
     }
 }
@@ -2894,6 +2908,10 @@ static Ret rt_table_method_dispatch(Val fld, const char* name, int argc, Val* ar
     rt_die_msg("expected table"); return rt_ret1(rt_nil());
 }
 static Val rt_tbl_get_raw(Tbl* t, Val k);
+static Ret rt_pat_match_ret(Str* s, Str* pat, int64_t init1);
+static Val rt_pat_gmatch(Str* s, Str* pat, int64_t init1);
+static Val rt_pat_matches(Str* s, Str* pat, int64_t init1);
+static Ret rt_pat_gsub_ret(Str* src, Str* pat, Val repl, int64_t maxn, int hasMax);
 static Ret rt_dyn_string_method(Val recv, const char* name, int argc, Val* argv) {
     if (rt_is_closed_handle(recv)) recv = rt_nil();
     if (recv.tag == T_TABLE && recv.u.t) {
@@ -2984,6 +3002,30 @@ static Ret rt_dyn_string_method(Val recv, const char* name, int argc, Val* argv)
     if (!strcmp(name, "unhex")) {
         if (n != 0) rt_die_msg("string.unhex expects 1 argument");
         return rt_ret1(rt_str_unhex(s));
+    }
+    if (!strcmp(name, "match")) {
+        if (n < 1 || n > 2) rt_die_msg("string.match expects 2..3 arguments");
+        Str* pat = rt_unbox_s(argv[1]);
+        int64_t init = n == 2 ? rt_unbox_i(argv[2]) : 1;
+        return rt_pat_match_ret(s, pat, init);
+    }
+    if (!strcmp(name, "gmatch")) {
+        if (n < 1 || n > 2) rt_die_msg("string.gmatch expects 2..3 arguments");
+        Str* pat = rt_unbox_s(argv[1]);
+        int64_t init = n == 2 ? rt_unbox_i(argv[2]) : 1;
+        return rt_ret1(rt_pat_gmatch(s, pat, init));
+    }
+    if (!strcmp(name, "matches")) {
+        if (n < 1 || n > 2) rt_die_msg("string.matches expects 2..3 arguments");
+        Str* pat = rt_unbox_s(argv[1]);
+        int64_t init = n == 2 ? rt_unbox_i(argv[2]) : 1;
+        return rt_ret1(rt_pat_matches(s, pat, init));
+    }
+    if (!strcmp(name, "gsub")) {
+        if (n < 2 || n > 3) rt_die_msg("string.gsub expects 3..4 arguments");
+        Str* pat = rt_unbox_s(argv[1]);
+        int64_t maxn = n == 3 ? rt_unbox_i(argv[3]) : INT64_MAX;
+        return rt_pat_gsub_ret(s, pat, argv[2], maxn, 1);
     }
     rt_die_msg("unknown string method"); return rt_ret1(rt_nil());
 }
@@ -3592,6 +3634,7 @@ func (g *cgen) generate() (string, error) {
 	var out strings.Builder
 	out.WriteString(cRuntime)
 	out.WriteString(ffiGenericC)
+	out.WriteString(stdlibRuntime)
 	out.WriteString("\n")
 	out.WriteString(g.envsB.String())
 	out.WriteString("\n")
@@ -3612,6 +3655,7 @@ func (g *cgen) generate() (string, error) {
 	}
 	out.WriteString(cRuntime)
 	out.WriteString(ffiGenericC)
+	out.WriteString(stdlibRuntime)
 	out.WriteString("\n")
 	out.WriteString(g.envsB.String())
 	out.WriteString("\n")
@@ -5031,6 +5075,10 @@ func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
 			switch name {
 			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall":
 				return nil, maxReturnValues, true
+			case "string.gsub":
+				return []Type{{K: KString}, {K: KInt}}, 2, false
+			case "string.match":
+				return nil, maxReturnValues, true
 			case "select":
 				if len(x.Args) > 0 {
 					if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
@@ -5066,6 +5114,12 @@ func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
 		return []Type{{K: KAny}}, maxReturnValues, true
 	case *ast.MethodCallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
+			if name == "string.gsub" {
+				return []Type{{K: KString}, {K: KInt}}, 2, false
+			}
+			if name == "string.match" {
+				return nil, maxReturnValues, true
+			}
 			return []Type{g.r.methodReturnType(fn, x)}, 1, false
 		}
 		return []Type{{K: KAny}}, maxReturnValues, true
@@ -5232,6 +5286,12 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 		return ret, nil, nil
 	case *ast.CallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
+			if name == "string.gsub" {
+				return g.emitStdlibGsubRet(x.Args, nil)
+			}
+			if name == "string.match" {
+				return g.emitStdlibMatchRet(x.Args, nil)
+			}
 			switch name {
 			case "pcall", "xpcall":
 				ret, err := g.emitProtectedRet(name, x.Args)
@@ -5357,6 +5417,12 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 			return ret, nil, nil
 		}
 		if name := g.r.builtinCallName(fn, x); name != "" {
+			if name == "string.gsub" {
+				return g.emitStdlibGsubRet(x.Args, x.X)
+			}
+			if name == "string.match" {
+				return g.emitStdlibMatchRet(x.Args, x.X)
+			}
 			return wrapSingle()
 		}
 		fieldVal, recvAny, err := g.methodReceiver(x)
@@ -5821,6 +5887,9 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		return arr, cnt, nil
 	}
 	nilVal := func() (string, Type, error) { return "rt_nil()", Type{K: KNil}, nil }
+	if res, typ, handled, err := g.emitStdlibBuiltin(stdlibCallCtx{name: name, args: allArgs, eval: eval, opt: opt, packArgs: packArgs, hasArg: hasArg, expanded: expanded}); handled {
+		return res, typ, err
+	}
 	switch name {
 	case "require":
 		if len(allArgs) != 1 {

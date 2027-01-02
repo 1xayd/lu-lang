@@ -432,8 +432,15 @@ d[string.lower("K")] = 1
 - No user-defined metatables or operator overloading beyond the struct
   prototype mechanism.
 - `require` accepts string literal module names only (no dynamic path builder).
-- Standard library omissions: `string.gsub`/Lua patterns, JSON, coroutines,
-  `goto`, and FFI callbacks.
+- Standard library gaps: coroutines, `goto` and FFI callbacks are not
+  implemented. `string.match`/`gmatch`/`gsub` implement Lua-style patterns;
+  `json`, gzip/zlib compression, sockets/HTTP, `random`, `date`, `log`, `fs`
+  and the Lu-level `test`/`argparse` preludes are available (see
+  [STDLIB.md](STDLIB.md)). Unicode normalization in `utf8.normalize` covers a
+  documented subset (Latin-1, Latin Extended-A, accented Greek/Cyrillic);
+  `utf8.upper`/`lower` cover ASCII, Latin-1, Latin Extended-A, Greek and
+  Cyrillic. HTTPS/TLS and SDL3 are not built in; SDL3 is an optional FFI
+  module (`lib/sdl3.lu`).
 - At most 64 return values / arguments per call; exceeding this raises a clean
   runtime error (`too many return values (limit 64)` / `too many arguments
   (limit 64)`). Multi-return recursion is limited to depth 4096 with a clean

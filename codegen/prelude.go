@@ -297,17 +297,9 @@ function mat4.tostring(m)
 end
 `
 
-func vectorNameUsed(name string) bool {
-	switch name {
-	case "vec2", "vec3", "vec4", "mat4":
-		return true
-	}
-	return false
-}
-
-// programUsesVectors reports whether any expression references one of the
-// builtin vector/matrix namespaces.
-func programUsesVectors(p *ast.Program) bool {
+// programMentions reports whether any expression references one of the given
+// namespace names.
+func programMentions(p *ast.Program, wanted map[string]bool) bool {
 	found := false
 	var walkExpr func(ast.Expr)
 	var walkStmt func(ast.Stmt)
@@ -317,7 +309,7 @@ func programUsesVectors(p *ast.Program) bool {
 		}
 		switch x := e.(type) {
 		case *ast.Var:
-			if vectorNameUsed(x.Name) {
+			if wanted[x.Name] {
 				found = true
 			}
 		case *ast.CallExpr:
@@ -571,10 +563,20 @@ func stripPreludeDebugInfo(p *ast.Program) {
 }
 
 func withPrelude(prog *ast.Program) (*ast.Program, error) {
-	if !programUsesVectors(prog) {
+	var src string
+	if programMentions(prog, map[string]bool{"vec2": true, "vec3": true, "vec4": true, "mat4": true}) {
+		src += preludeSrc
+	}
+	if programMentions(prog, map[string]bool{"test": true}) {
+		src += "\n" + testPreludeSrc
+	}
+	if programMentions(prog, map[string]bool{"argparse": true}) {
+		src += "\n" + argparsePreludeSrc
+	}
+	if src == "" {
 		return prog, nil
 	}
-	pre, err := ParseSource(preludeSrc)
+	pre, err := ParseSource(src)
 	if err != nil {
 		return nil, fmt.Errorf("internal prelude parse error: %w", err)
 	}

@@ -76,6 +76,38 @@ func (ml *moduleLoader) key(absPath string) string {
 	return k
 }
 
+// stdlibSearchDirs lists extra directories searched by require() after the
+// requiring file's directory and the project root: <root>/lib, the lib
+// folder next to the lucc executable, and entries of the LU_PATH environment
+// variable (separated by os.PathListSeparator).
+func stdlibSearchDirs(rootDir string) []string {
+	var dirs []string
+	seen := map[string]bool{}
+	add := func(d string) {
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		key := clean
+		if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+			key = strings.ToLower(key)
+		}
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		dirs = append(dirs, clean)
+	}
+	add(filepath.Join(rootDir, "lib"))
+	if exe, err := os.Executable(); err == nil {
+		add(filepath.Join(filepath.Dir(exe), "lib"))
+	}
+	for _, p := range filepath.SplitList(os.Getenv("LU_PATH")) {
+		add(p)
+	}
+	return dirs
+}
+
 func (ml *moduleLoader) resolveName(raw, fromDir string) (string, string, error) {
 	if raw == "" {
 		return "", "", fmt.Errorf("empty module name")
@@ -110,6 +142,14 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (string, string, error)
 		addBase(filepath.Join(ml.rootDir, dotted))
 	}
 	cands = append(cands, filepath.Join(ml.rootDir, rawNoExt, "init.lu"))
+	// Standard-library module search path: <root>/lib, <exe>/lib, then LU_PATH.
+	for _, dir := range stdlibSearchDirs(ml.rootDir) {
+		addBase(filepath.Join(dir, slashRaw))
+		if hasDotted {
+			addBase(filepath.Join(dir, dotted))
+		}
+		cands = append(cands, filepath.Join(dir, rawNoExt, "init.lu"))
+	}
 	for _, c := range cands {
 		st, serr := os.Stat(c)
 		if serr == nil && !st.IsDir() {

@@ -202,6 +202,8 @@ var builtinNames = map[string]bool{
 	"io": true, "os": true, "ffi": true, "require": true, "__setproto": true,
 	"thread": true, "gc": true, "buffer": true, "debug": true,
 	"pcall": true, "xpcall": true,
+	"utf8": true, "json": true, "compress": true, "net": true, "http": true,
+	"random": true, "date": true, "log": true, "fs": true,
 }
 
 func isBuiltinMethod(ns, name string) bool {
@@ -219,7 +221,8 @@ func isBuiltinMethod(ns, name string) bool {
 		switch name {
 		case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "char", "find", "format",
 			"split", "trim", "starts_with", "ends_with", "contains", "replace",
-			"pad_left", "pad_right", "hex", "unhex":
+			"pad_left", "pad_right", "hex", "unhex",
+			"match", "gmatch", "matches", "gsub":
 			return true
 		}
 		return false
@@ -234,7 +237,8 @@ func isBuiltinMethod(ns, name string) bool {
 	case "os":
 		switch name {
 		case "time", "clock", "exit", "getenv", "execute", "remove", "rename",
-			"sleep", "getcwd", "platform", "args", "mkdir", "listdir", "timestamp":
+			"sleep", "getcwd", "platform", "args", "mkdir", "listdir", "timestamp",
+			"date", "difftime":
 			return true
 		}
 		return false
@@ -286,13 +290,75 @@ func isBuiltinMethod(ns, name string) bool {
 			return true
 		}
 		return false
+	case "utf8":
+		switch name {
+		case "len", "sub", "codepoint", "char", "upper", "lower", "valid", "chars",
+			"codepoints", "offset", "reverse", "normalize":
+			return true
+		}
+		return false
+	case "json":
+		switch name {
+		case "encode", "encode_pretty", "decode":
+			return true
+		}
+		return false
+	case "compress":
+		switch name {
+		case "gzip", "gunzip", "zlib", "unzlib", "deflate", "inflate", "crc32", "adler32":
+			return true
+		}
+		return false
+	case "net":
+		switch name {
+		case "tcp_listen", "tcp_accept", "tcp_connect", "send", "recv", "recv_exact",
+			"settimeout", "close", "address", "peer", "resolve", "udp_bind", "udp_sendto",
+			"udp_recvfrom", "udp_connect", "udp_send", "udp_recv":
+			return true
+		}
+		return false
+	case "http":
+		switch name {
+		case "get", "post", "request":
+			return true
+		}
+		return false
+	case "random":
+		switch name {
+		case "seed", "int", "range", "float", "bool", "choice", "shuffle", "bytes", "next":
+			return true
+		}
+		return false
+	case "date":
+		switch name {
+		case "now", "millis", "format", "utc", "parts", "from_parts", "iso8601", "parse":
+			return true
+		}
+		return false
+	case "log":
+		switch name {
+		case "set_level", "get_level", "set_timestamp", "set_sink", "close_sink",
+			"log", "debug", "info", "warn", "error":
+			return true
+		}
+		return false
+	case "fs":
+		switch name {
+		case "join", "basename", "dirname", "ext", "abspath", "exists", "is_file",
+			"is_dir", "is_symlink", "size", "mkdir", "makedirs", "remove", "copy",
+			"rename", "atomic_write", "listdir", "walk", "temp_file", "temp_dir",
+			"watch", "watch_poll", "watch_close", "symlink":
+			return true
+		}
+		return false
 	}
 	return false
 }
 
 func isBuiltinNamespace(ns string) bool {
 	switch ns {
-	case "math", "string", "table", "os", "io", "ffi", "thread", "gc", "buffer", "debug":
+	case "math", "string", "table", "os", "io", "ffi", "thread", "gc", "buffer", "debug",
+		"utf8", "json", "compress", "net", "http", "random", "date", "log", "fs":
 		return true
 	}
 	return false
@@ -302,7 +368,8 @@ func isStringMethod(name string) bool {
 	switch name {
 	case "len", "sub", "upper", "lower", "rep", "reverse", "byte", "find", "format",
 		"split", "trim", "starts_with", "ends_with", "contains", "replace",
-		"pad_left", "pad_right", "hex", "unhex":
+		"pad_left", "pad_right", "hex", "unhex",
+		"match", "gmatch", "matches", "gsub":
 		return true
 	}
 	return false
@@ -1274,6 +1341,10 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 			switch name {
 			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall":
 				return nil, true
+			case "string.gsub":
+				return []Type{{K: KString}, {K: KInt}}, false
+			case "string.match":
+				return nil, true
 			case "select":
 				if len(x.Args) > 0 {
 					if sl, ok := x.Args[0].(*ast.StringLit); ok && sl.Value == "#" {
@@ -1309,6 +1380,12 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 		return []Type{{K: KAny}}, false
 	case *ast.MethodCallExpr:
 		if name := r.builtinCallName(fn, x); name != "" {
+			if name == "string.gsub" {
+				return []Type{{K: KString}, {K: KInt}}, false
+			}
+			if name == "string.match" {
+				return nil, true
+			}
 			return []Type{r.inferMethodCall(fn, x)}, false
 		}
 		return nil, true
@@ -1967,7 +2044,7 @@ func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 			}
 		case *ast.IndexExpr:
 			if v, ok := unwrapParen(cal.X).(*ast.Var); ok {
-				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi" || ns == "thread" || ns == "gc" || ns == "buffer" || ns == "debug") {
+				if ns, ok := r.builtinRef[v]; ok && isBuiltinNamespace(ns) {
 					if sl, ok := unwrapParen(cal.Index).(*ast.StringLit); ok && isBuiltinMethod(ns, sl.Value) {
 						return ns + "." + sl.Value
 					}
@@ -2124,6 +2201,9 @@ func builtinReturn(name string, ts []Type) Type {
 		return Type{K: KBool}
 	case "os.args":
 		return Type{K: KTable}
+	}
+	if t, ok := stdlibBuiltinReturn(name); ok {
+		return t
 	}
 	return Type{K: KAny}
 }
@@ -2561,6 +2641,9 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 	// A multi-value last argument expands to an unknown number of runtime
 	// arguments, so static arity checks only apply to the fixed prefix.
 	expandable := r.lastArgExpands(fn, args)
+	if err, handled := validateStdlibArgs(name, ts, args, expandable, method); handled {
+		return err
+	}
 	arity := func(lo, hi int) error {
 		if expandable && n > 0 {
 			if hi >= 0 && n-1 > hi {

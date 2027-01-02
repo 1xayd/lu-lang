@@ -1,0 +1,361 @@
+-- lib/sdl3.lu -- optional SDL3 binding for Lu.
+--
+-- This module is built on Lu's FFI and is completely optional: it is only
+-- executed when a program calls require("sdl3"), and SDL3 is NOT needed to
+-- compile or run any other Lu program. If the SDL3 shared library is not
+-- installed the require() raises a clear runtime error.
+--
+-- Installation:
+--   Windows: put SDL3.dll next to your program or on PATH
+--   Linux:   libSDL3.so.0 (or libSDL3.so) on the loader path
+--   macOS:   libSDL3.dylib (Homebrew: /opt/homebrew/lib)
+--   or set the SDL3_LIBRARY environment variable to the full library path.
+--
+-- Covered API (function-based; handles are opaque integers):
+--   init/quit, create_window/destroy_window, create_renderer/destroy_renderer,
+--   set_draw_color, render_clear, render_present, render_fill_rect,
+--   poll_event/poll_events/wait_event, key_down, mouse_state,
+--   audio_open/audio_resume/audio_pause/audio_queue/audio_close,
+--   delay, ticks, get_error, plus event/scancode/audio constants.
+--
+-- Event polling uses SDL_PollEvent/SDL_WaitEvent with a preallocated SDL_Event
+-- buffer (no FFI callbacks are required, since Lu's FFI has no callback
+-- bridge). Key events expose best-effort scancode/key fields read from the
+-- SDL_KeyboardEvent layout (scancode offset 28, keycode offset 32).
+
+local M = {}
+
+local function sdl_candidates()
+  local list = {}
+  local env = os.getenv("SDL3_LIBRARY")
+  if env ~= nil and env ~= "" then
+    table.insert(list, env)
+  end
+  local plat = os.platform()
+  if plat == "windows" then
+    table.insert(list, "SDL3.dll")
+    table.insert(list, "SDL3")
+  elseif plat == "macos" then
+    table.insert(list, "libSDL3.dylib")
+    table.insert(list, "libSDL3.0.dylib")
+    table.insert(list, "/opt/homebrew/lib/libSDL3.dylib")
+    table.insert(list, "/usr/local/lib/libSDL3.dylib")
+  else
+    table.insert(list, "libSDL3.so.0")
+    table.insert(list, "libSDL3.so")
+  end
+  return list
+end
+
+local function sdl_load()
+  local list = sdl_candidates()
+  for i = 1, #list do
+    local lib = ffi.load(list[i])
+    if lib ~= nil then
+      return lib, list[i]
+    end
+  end
+  return nil, nil
+end
+
+local lib, libname = sdl_load()
+if lib == nil then
+  error("sdl3: SDL3 library not found (install SDL3 or set SDL3_LIBRARY to the SDL3 shared library path); this module is optional and only needed for graphical programs")
+end
+
+local function need(name)
+  local p = ffi.sym(lib, name)
+  if p == nil then
+    error("sdl3: required SDL3 symbol '" .. name .. "' was not found in " .. (libname or "SDL3") .. " (SDL3 version too old?)")
+  end
+  return p
+end
+
+local fn_Init = need("SDL_Init")
+local fn_Quit = need("SDL_Quit")
+local fn_GetError = need("SDL_GetError")
+local fn_CreateWindow = need("SDL_CreateWindow")
+local fn_DestroyWindow = need("SDL_DestroyWindow")
+local fn_CreateRenderer = need("SDL_CreateRenderer")
+local fn_DestroyRenderer = need("SDL_DestroyRenderer")
+local fn_SetRenderDrawColor = need("SDL_SetRenderDrawColor")
+local fn_RenderClear = need("SDL_RenderClear")
+local fn_RenderPresent = need("SDL_RenderPresent")
+local fn_RenderFillRect = need("SDL_RenderFillRect")
+local fn_PollEvent = need("SDL_PollEvent")
+local fn_WaitEvent = need("SDL_WaitEvent")
+local fn_GetKeyboardState = need("SDL_GetKeyboardState")
+local fn_GetMouseState = need("SDL_GetMouseState")
+local fn_Delay = need("SDL_Delay")
+local fn_GetTicks = need("SDL_GetTicks")
+local fn_OpenAudioDeviceStream = need("SDL_OpenAudioDeviceStream")
+local fn_ResumeAudioStreamDevice = need("SDL_ResumeAudioStreamDevice")
+local fn_PauseAudioStreamDevice = need("SDL_PauseAudioStreamDevice")
+local fn_PutAudioStreamData = need("SDL_PutAudioStreamData")
+local fn_DestroyAudioStream = need("SDL_DestroyAudioStream")
+
+-- Initialization flags (SDL_InitFlags)
+M.INIT_AUDIO = 0x10
+M.INIT_VIDEO = 0x20
+M.INIT_JOYSTICK = 0x200
+M.INIT_GAMEPAD = 0x2000
+M.INIT_EVENTS = 0x4000
+
+-- Window flags
+M.WINDOW_FULLSCREEN = 0x1
+M.WINDOW_HIDDEN = 0x8
+M.WINDOW_BORDERLESS = 0x10
+M.WINDOW_RESIZABLE = 0x20
+
+-- Event types
+M.EVENT_QUIT = 0x100
+M.EVENT_KEY_DOWN = 0x300
+M.EVENT_KEY_UP = 0x301
+
+-- Audio formats (SDL_AudioFormat)
+M.AUDIO_U8 = 0x0008
+M.AUDIO_S16LE = 0x8010
+M.AUDIO_S32LE = 0x8020
+M.AUDIO_F32LE = 0x8120
+
+-- Common SDL scancodes (SDL_Scancode)
+M.scancode = {
+  A = 4, B = 5, C = 6, D = 7, E = 8, F = 9, G = 10, H = 11, I = 12,
+  J = 13, K = 14, L = 15, M = 16, N = 17, O = 18, P = 19, Q = 20,
+  R = 21, S = 22, T = 23, U = 24, V = 25, W = 26, X = 27, Y = 28, Z = 29,
+  D1 = 30, D2 = 31, D3 = 32, D4 = 33, D5 = 34, D6 = 35, D7 = 36,
+  D8 = 37, D9 = 38, D0 = 39,
+  RETURN = 40, ESCAPE = 41, BACKSPACE = 42, TAB = 43, SPACE = 44,
+  RIGHT = 79, LEFT = 80, DOWN = 81, UP = 82,
+}
+
+local event_buf = nil
+local mouse_buf = nil
+
+function M.get_error()
+  local ok, msg = pcall(function() return ffi.call(fn_GetError, "s") end)
+  if ok and msg ~= nil then
+    return msg
+  end
+  return "unknown SDL error"
+end
+
+function M.init(flags)
+  local f = flags or (M.INIT_VIDEO + M.INIT_AUDIO)
+  if ffi.call(fn_Init, "iu", f) ~= 0 then
+    error("sdl3.init failed: " .. M.get_error())
+  end
+  return true
+end
+
+function M.quit()
+  ffi.call(fn_Quit, "v")
+  return nil
+end
+
+function M.create_window(title, width, height, flags)
+  local w = ffi.call(fn_CreateWindow, "ipiii", title, width, height, flags or 0)
+  if w == 0 then
+    error("sdl3.create_window failed: " .. M.get_error())
+  end
+  return w
+end
+
+function M.destroy_window(win)
+  if win ~= nil and win ~= 0 then
+    ffi.call(fn_DestroyWindow, "vp", win)
+  end
+  return nil
+end
+
+function M.create_renderer(win)
+  local r = ffi.call(fn_CreateRenderer, "ipp", win, 0)
+  if r == 0 then
+    error("sdl3.create_renderer failed: " .. M.get_error())
+  end
+  return r
+end
+
+function M.destroy_renderer(ren)
+  if ren ~= nil and ren ~= 0 then
+    ffi.call(fn_DestroyRenderer, "vp", ren)
+  end
+  return nil
+end
+
+function M.set_draw_color(ren, r, g, b, a)
+  local alpha = a
+  if alpha == nil then
+    alpha = 255
+  end
+  if ffi.call(fn_SetRenderDrawColor, "ipiiii", ren, r, g, b, alpha) ~= 0 then
+    error("sdl3.set_draw_color failed: " .. M.get_error())
+  end
+  return nil
+end
+
+function M.render_clear(ren)
+  if ffi.call(fn_RenderClear, "ip", ren) ~= 0 then
+    error("sdl3.render_clear failed: " .. M.get_error())
+  end
+  return nil
+end
+
+function M.render_present(ren)
+  ffi.call(fn_RenderPresent, "vp", ren)
+  return nil
+end
+
+function M.render_fill_rect(ren, x, y, w, h)
+  local rect = ffi.alloc(16)
+  ffi.write_f32(rect, x, 0)
+  ffi.write_f32(rect, y, 4)
+  ffi.write_f32(rect, w, 8)
+  ffi.write_f32(rect, h, 12)
+  if ffi.call(fn_RenderFillRect, "ipp", ren, rect) ~= 0 then
+    error("sdl3.render_fill_rect failed: " .. M.get_error())
+  end
+  return nil
+end
+
+function M.poll_event()
+  if event_buf == nil then
+    event_buf = ffi.alloc(128)
+  end
+  if ffi.call(fn_PollEvent, "ip", event_buf) == 0 then
+    return nil
+  end
+  local evtype = ffi.read_u32(event_buf, 0)
+  local ev = { type = evtype }
+  if evtype == M.EVENT_QUIT then
+    ev.name = "quit"
+  elseif evtype == M.EVENT_KEY_DOWN or evtype == M.EVENT_KEY_UP then
+    if evtype == M.EVENT_KEY_DOWN then
+      ev.name = "key_down"
+      ev.down = true
+    else
+      ev.name = "key_up"
+      ev.down = false
+    end
+    ev.scancode = ffi.read_i32(event_buf, 28)
+    ev.key = ffi.read_i32(event_buf, 32)
+  else
+    ev.name = "other"
+  end
+  return ev
+end
+
+function M.poll_events()
+  local out = {}
+  local ev = M.poll_event()
+  while ev ~= nil do
+    table.insert(out, ev)
+    ev = M.poll_event()
+  end
+  return out
+end
+
+function M.wait_event()
+  if event_buf == nil then
+    event_buf = ffi.alloc(128)
+  end
+  local ok = ffi.call(fn_WaitEvent, "ip", event_buf)
+  if ok == 0 then
+    return nil
+  end
+  -- Reuse poll_event parsing: push the event back is not possible, so parse
+  -- the already-filled buffer with the same layout reads as poll_event.
+  local evtype = ffi.read_u32(event_buf, 0)
+  local ev = { type = evtype }
+  if evtype == M.EVENT_QUIT then
+    ev.name = "quit"
+  elseif evtype == M.EVENT_KEY_DOWN or evtype == M.EVENT_KEY_UP then
+    if evtype == M.EVENT_KEY_DOWN then
+      ev.name = "key_down"
+      ev.down = true
+    else
+      ev.name = "key_up"
+      ev.down = false
+    end
+    ev.scancode = ffi.read_i32(event_buf, 28)
+    ev.key = ffi.read_i32(event_buf, 32)
+  else
+    ev.name = "other"
+  end
+  return ev
+end
+
+function M.key_down(scancode)
+  local state = ffi.call(fn_GetKeyboardState, "ip", 0)
+  if state == 0 then
+    return false
+  end
+  return ffi.read_u8(state, scancode) ~= 0
+end
+
+function M.mouse_state()
+  if mouse_buf == nil then
+    mouse_buf = ffi.alloc(8)
+  end
+  local buttons = ffi.call(fn_GetMouseState, "ipp", mouse_buf, ffi.ptr_add(mouse_buf, 4))
+  return {
+    x = ffi.read_f32(mouse_buf, 0),
+    y = ffi.read_f32(mouse_buf, 4),
+    buttons = buttons,
+  }
+end
+
+function M.audio_open(freq, channels, format)
+  local spec = ffi.alloc(12)
+  ffi.write_u32(spec, format or M.AUDIO_S16LE, 0)
+  ffi.write_u32(spec, channels or 2, 4)
+  ffi.write_u32(spec, freq or 44100, 8)
+  local stream = ffi.call(fn_OpenAudioDeviceStream, "iuppp", 0xFFFFFFFF, spec, 0, 0)
+  if stream == 0 then
+    error("sdl3.audio_open failed: " .. M.get_error())
+  end
+  return stream
+end
+
+function M.audio_resume(stream)
+  if ffi.call(fn_ResumeAudioStreamDevice, "ip", stream) == 0 then
+    error("sdl3.audio_resume failed: " .. M.get_error())
+  end
+  return nil
+end
+
+function M.audio_pause(stream)
+  ffi.call(fn_PauseAudioStreamDevice, "vp", stream)
+  return nil
+end
+
+function M.audio_queue(stream, data)
+  local payload = data
+  if type(payload) ~= "string" then
+    error("sdl3.audio_queue expects a string of PCM bytes")
+  end
+  if ffi.call(fn_PutAudioStreamData, "ippi", stream, payload, #payload) == 0 then
+    error("sdl3.audio_queue failed: " .. M.get_error())
+  end
+  return nil
+end
+
+function M.audio_close(stream)
+  if stream ~= nil and stream ~= 0 then
+    ffi.call(fn_DestroyAudioStream, "vp", stream)
+  end
+  return nil
+end
+
+function M.delay(ms)
+  ffi.call(fn_Delay, "vi", ms)
+  return nil
+end
+
+function M.ticks()
+  return ffi.call(fn_GetTicks, "i")
+end
+
+M.library = libname
+
+return M
