@@ -204,6 +204,7 @@ print(t:method(5))
   print(select("#", 1, 2, 3))     -- 3
   print(select(2, "a", "b", "c")) -- b, c
   print(table.unpack({10, 20}))   -- 10, 20
+  print(pcall(function() return 1, 2 end)) -- true, 1, 2
   ```
   - In a return list, assignment/local list, call argument list or table
     constructor, only the **last** expression expands; other expressions yield
@@ -222,6 +223,14 @@ print(t:method(5))
   - `table.pack(...)` stores values in `1..n` plus the count field `n`;
     `table.unpack(t[, i[, j]])` expands `t[i..j]` (overflow-safe bounds, at
     most 64 values).
+  - `pcall(f, ...)` and `xpcall(f, msgh, ...)` are protected calls. On success
+    they return `true` followed by all results of `f`; on failure `pcall`
+    returns `false, err` while `xpcall` calls `msgh(err)` protected and returns
+    `false, handler_result` (or `false, handler_error` if the handler raises).
+    In a single-value context only the boolean status is kept. The status
+    value counts toward the 64-value return limit, so at most 63 results can be
+    forwarded on success. See `STDLIB.md` for catchable errors and threading
+    semantics.
   - Functions that can return multiple or zero values use a dedicated `Ret`
     calling convention (small inline result plus heap spill for larger return
     lists); single-return non-zero functions keep the existing fast path.
@@ -423,15 +432,19 @@ d[string.lower("K")] = 1
 - No user-defined metatables or operator overloading beyond the struct
   prototype mechanism.
 - `require` accepts string literal module names only (no dynamic path builder).
-- Standard library omissions: `string.gsub`/Lua patterns, JSON, `pcall`/`xpcall`,
-  coroutines, `goto`, and FFI callbacks.
+- Standard library omissions: `string.gsub`/Lua patterns, JSON, coroutines,
+  `goto`, and FFI callbacks.
 - At most 64 return values / arguments per call; exceeding this raises a clean
   runtime error (`too many return values (limit 64)` / `too many arguments
   (limit 64)`). Multi-return recursion is limited to depth 4096 with a clean
   `runtime error: stack overflow`.
-- Runtime type errors inside dynamic operations terminate the process with
-  `runtime error: ...` (plus a stack traceback with `-debug`); there is no
-  exception handling.
+- Protected calls `pcall`/`xpcall` catch normal runtime errors (`error`,
+  `assert` failures, dynamic type errors, bounds/index errors and limit
+  errors) and return a status plus result/error value. Uncaught errors still
+  terminate the process with `runtime error: ...` (plus a stack traceback with
+  `-debug`). Protected-call frames and error state are thread-local, so worker
+  threads catch errors independently. Out-of-memory and allocator failures
+  remain process-fatal. See `STDLIB.md` for details.
 - Native compilation is host-only and requires a host C compiler
   (`gcc`, `cc`, or `clang`).
 - Threads share GC-managed objects: automatic GC is paused while worker threads

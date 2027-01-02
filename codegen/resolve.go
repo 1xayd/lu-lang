@@ -201,6 +201,7 @@ var builtinNames = map[string]bool{
 	"rawget": true, "rawset": true,
 	"io": true, "os": true, "ffi": true, "require": true, "__setproto": true,
 	"thread": true, "gc": true, "buffer": true, "debug": true,
+	"pcall": true, "xpcall": true,
 }
 
 func isBuiltinMethod(ns, name string) bool {
@@ -1271,7 +1272,7 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 	case *ast.CallExpr:
 		if name := r.builtinCallName(fn, x); name != "" {
 			switch name {
-			case "table.unpack", "thread.join", "thread.with":
+			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall":
 				return nil, true
 			case "select":
 				if len(x.Args) > 0 {
@@ -2011,6 +2012,10 @@ func builtinReturn(name string, ts []Type) Type {
 		return Type{K: KNil}
 	case "require":
 		return Type{K: KAny}
+	case "pcall", "xpcall":
+		// Protected calls return (true, results...) or (false, err); in a
+		// single-value context only the boolean status is visible.
+		return Type{K: KAny}
 	case "assert":
 		return first
 	case "type", "tostring", "debug.traceback", "buffer.to_string",
@@ -2648,6 +2653,13 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 		return nil
 	case "assert":
 		return arity(1, 2)
+	case "pcall":
+		// The callee is checked at runtime: non-functions (including dynamic
+		// values or numbers) are valid and make pcall return false, err.
+		return arity(1, -1)
+	case "xpcall":
+		// Both the callee and the message handler are checked at runtime.
+		return arity(2, -1)
 	case "select":
 		if err := arity(1, -1); err != nil {
 			return err
