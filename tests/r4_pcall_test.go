@@ -1,4 +1,4 @@
-package main
+﻿package tests
 
 import (
 	"bytes"
@@ -27,7 +27,7 @@ func round4RunProgram(t *testing.T, src string) (string, string, int) {
 		name = "prog.exe"
 	}
 	out := filepath.Join(dir, name)
-	if err := compileC(csrc, out, false); err != nil {
+	if err := testCompileC(t, csrc, out); err != nil {
 		t.Fatalf("C compile failed: %v\nsource:\n%s", err, src)
 	}
 	cmd := exec.Command(out)
@@ -294,3 +294,4 @@ print("after")
 		t.Fatalf("uncaught error did not stop execution; stdout=%q", stdout)
 	}
 }
+

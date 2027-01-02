@@ -45,14 +45,18 @@ LICENSE                 Unlicense (public domain)
 lexer/ parser/ ast/     front-end (tokens, AST, parser)
 ir/                     portable LUBC bytecode container
 codegen/                resolver/type inference + typed C emitter + runtime
-tests/                  language tests (-- EXPECT:) and tests/perf/ microbenchmarks
+tests/                  Lu -- EXPECT: tests, Go integration tests and perf/
 lib/sdl3.lu             optional SDL3 binding module (requires SDL3 only at runtime)
 examples/               small standalone demo programs
 bench/                  benchmarks grouped by language (lu/, c/, zig/, go/)
 docs/                   language, stdlib, runtime, build and GitHub guides
 legacy/assembler/       old unused x86-64 assembler / ELF64 / PE64 code
-main.go, main_test.go   lucc CLI driver and tests
-regression_test.go      bug-report, security/safety and CLI regression tests
+main.go                 lucc CLI driver
+main_test.go            Lu test-suite runner and performance smoke test
+modules_test.go         module/DLL/debugger integration tests
+build_cache_test.go     build-cache unit and CLI tests
+round2_frontend_test.go driver/frontend regression tests
+r4_tooling_test.go      embed/build-cache tooling regression tests
 ```
 
 ## Language
@@ -283,21 +287,17 @@ Tests live in `tests/*.lu` with `-- EXPECT:` lines; `main_test.go` also runs a
 10M-loop performance smoke test on `tests/perf/loop10m.lu`
 (`LU_MAX_LOOP10M_MS` can enforce a bound). `modules_test.go` covers project
 folders, embedded modules, DLL module builds, circular/missing modules, and the
-debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`,
-`parser/round2_parser_test.go`, `round2_frontend_test.go`,
-`codegen/round2_backend_test.go`, `r3_frontend_test.go`, `r3_resolve_test.go`,
-`codegen/round3_a2_test.go`, `codegen/round3_a3_test.go`,
-`codegen/round3_a4_test.go`, `r4_pcall_test.go`,
-`codegen/round4_pcall_resolve_test.go` and `ir/codec_test.go` cover the audit
-bug reports and round-2/round-3/round-4 fixes (parser/type-inference/runtime/
-ABI, protected `pcall`/`xpcall` calls), malformed-input/codec safety,
-RCE-hardening and CLI regressions; `tests/25_round2_backend.lu` is the
-end-to-end round-2 suite. `tests/26_defer.lu` and `tests/27_coroutines.lu`
-cover defers and coroutines; `round5_integration_test.go` covers FFI callbacks
-(real C helper DLL), the `lucc embed` C host API (compiled C host), uncaught
-defer cleanup and the package-manager CLI; `codegen/round5_packages_test.go`
-covers manifests, semver constraints, lock determinism and path/git installs.
-See `tests/README.md` and `examples/README.md`.
+debugger/stack-trace line reporting. `tests/regression_test.go`,
+`tests/r3_frontend_test.go`, `tests/r3_resolve_test.go`,
+`tests/r4_pcall_test.go`, `tests/r4_language_test.go`,
+`tests/r4_stdlib_test.go`, `tests/r5_stdlib_test.go`,
+`tests/round5_integration_test.go` and the `codegen/*_test.go`,
+`parser/*_test.go`, `lexer/lexer_test.go`, `ir/codec_test.go` suites cover the
+audit bug reports and round-2/3/4 fixes (parser/type-inference/runtime/ABI,
+protected `pcall`/`xpcall`, callbacks, embedding, packages and stdlib).
+`tests/25_round2_backend.lu`, `tests/26_defer.lu` and
+`tests/27_coroutines.lu` add end-to-end language coverage. See
+`tests/README.md` and `examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on

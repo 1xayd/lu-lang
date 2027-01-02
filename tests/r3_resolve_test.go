@@ -1,4 +1,4 @@
-package main
+﻿package tests
 
 import (
 	"bytes"
@@ -20,7 +20,7 @@ func r3a3RunC(t *testing.T, csrc string) (string, string, bool) {
 		name = "prog.exe"
 	}
 	out := filepath.Join(dir, name)
-	if err := compileC(csrc, out, false); err != nil {
+	if err := testCompileC(t, csrc, out); err != nil {
 		t.Fatalf("compile C failed: %v", err)
 	}
 	cmd := exec.Command(out)
@@ -284,3 +284,4 @@ func TestRound3A3ProjectModuleChunkTracebackName(t *testing.T) {
 		t.Fatalf("unexpected module traceback: %s", stderr)
 	}
 }
+

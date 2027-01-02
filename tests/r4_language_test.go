@@ -1,4 +1,4 @@
-package main
+﻿package tests
 
 import (
 	"os/exec"
@@ -125,3 +125,4 @@ print("deepcb", ffi.call(sym("call_cb2"), "ipii", cbDeep, 10, 0))
 		t.Fatalf("defer yield error should replace the body error, stderr: %s", stderr)
 	}
 }
+

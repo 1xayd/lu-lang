@@ -9,6 +9,17 @@ import (
 	"testing"
 )
 
+func findTestCC(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"gcc", "cc", "clang"} {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
+	}
+	t.Skip("no C compiler (gcc/cc/clang) found on PATH")
+	return ""
+}
+
 func r4ToolWrite(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

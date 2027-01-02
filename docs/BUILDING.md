@@ -151,22 +151,22 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
   output, and runs `TestLoop10MPerformance` on `tests/perf/loop10m.lu` (set
   `LU_MAX_LOOP10M_MS` to enforce a bound). Other perf microbenchmarks live in
   `tests/perf/`; `examples/` holds standalone demos.
-- `regression_test.go`, `lexer/lexer_test.go`, `parser/round2_parser_test.go`,
+- `tests/regression_test.go`, `lexer/lexer_test.go`, `parser/round2_parser_test.go`,
   `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
   `ir/codec_test.go` add compile-error, runtime-error, lexer/parser,
   type-inference, codegen-shape, bytecode-codec and safety/RCE-hardening
   regressions covering the first two audit rounds.
-- `r3_frontend_test.go`, `r3_resolve_test.go`,
+- `tests/r3_frontend_test.go`, `tests/r3_resolve_test.go`,
   `codegen/round3_a2_test.go`, `codegen/round3_a3_test.go` and
   `codegen/round3_a4_test.go` cover the round-3 audit fixes (CLI/build/modules,
   debug paths, resolver/prelude/stdlib validation, runtime/threads/GC and call
   ABI/builtin expansion).
 - `codegen/round4_pcall_resolve_test.go` (resolver/validation/return-shape/
-  shadowing) and `r4_pcall_test.go` (end-to-end `pcall`/`xpcall` behavior,
-  forwarding, expansion, threads, mutex cleanup, 64-value limit and uncaught
-  error regressions) cover the round-4 protected-call work.
+  shadowing) and `tests/r4_pcall_test.go` (end-to-end `pcall`/`xpcall`
+  behavior, forwarding, expansion, threads, mutex cleanup, 64-value limit and
+  uncaught error regressions) cover the round-4 protected-call work.
 - `tests/25_round2_backend.lu` exercises the round-2 fixes end-to-end.
-- `codegen/round5_stdlib_test.go` and `r5_stdlib_test.go` cover the round-5
+- `codegen/round5_stdlib_test.go` and `tests/r5_stdlib_test.go` cover the round-5
   standard library: `utf8` (multibyte/CJK/emoji/invalid UTF-8, case mapping,
   limited normalization), Lua patterns (`match`/`gmatch`/`matches`/`gsub`,
   captures, quantifiers, `%b`/`%f`, replacement strings/functions/tables,
@@ -180,6 +180,9 @@ $go = 'C:\Users\1xayd1\go\pkg\mod\golang.org\toolchain@v0.0.1-go1.25.4.windows-a
 - `modules_test.go` tests project folders, embedded modules, per-module shared
   library builds/loading, missing/circular module errors, debugger
   breakpoints/trace, and stack-trace line reporting.
+- Go integration tests now live primarily under `tests/` (`tests/*_test.go`
+  with shared helpers); the root package retains only CLI-runner, module,
+  driver-frontend, build-cache and embed-tooling tests.
 - `tests/21_multi_struct.lu`, `22_builtins_stdlib.lu`, `23_threads.lu` and
   `24_ffi.lu` cover multiple returns, structs, buffers/vectors/matrices,
   extended stdlib, threads/GC API and generic FFI calls.

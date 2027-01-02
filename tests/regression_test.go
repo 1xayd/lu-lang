@@ -1,4 +1,4 @@
-package main
+﻿package tests
 
 import (
 	"bytes"
@@ -97,16 +97,7 @@ func TestCompileTolerantInputs(t *testing.T) {
 }
 
 func TestBugReportRuntimeErrorsAndCLI(t *testing.T) {
-	lucc := "lucc_regtest.exe"
-	build := exec.Command("go", "build", "-o", lucc, ".")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build lucc: %v\n%s", err, out)
-	}
-	defer os.Remove(lucc)
-	luccAbs, err := filepath.Abs(lucc)
-	if err != nil {
-		t.Fatal(err)
-	}
+	luccAbs := buildTestCompiler(t)
 
 	dir := t.TempDir()
 	writeSrc := func(name, src string) string {
@@ -252,3 +243,4 @@ print(ffi.sym(lib, "GetTickCount64"))
 		t.Fatalf("fallback executable missing: %v", err)
 	}
 }
+

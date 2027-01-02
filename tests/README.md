@@ -39,6 +39,10 @@
 - `modules_test.go` covers project folders with `require`, embedded module
   runs, per-module shared-library builds (`.dll`/`.so`), missing/circular
   module errors, `-debug` stack traces, `-trace`, and the interactive debugger.
+- Go integration tests in this directory (`*_test.go`) share helpers in
+  `test_helpers_test.go`; they build a temporary `lucc` from the repository
+  root and exercise CLI/runtime behavior. Root-package tests remain for driver
+  internals, module/DLL builds, build-cache units and embed tooling.
 - `regression_test.go`, `lexer/lexer_test.go`, `parser/round2_parser_test.go`,
   `round2_frontend_test.go`, `codegen/round2_backend_test.go` and
   `ir/codec_test.go` add compile-error, runtime-error, malformed-source,

@@ -1,4 +1,4 @@
-package main
+﻿package tests
 
 import (
 	"bytes"
@@ -42,7 +42,7 @@ func r5RootRun(t *testing.T, exe, dir string, env []string, args ...string) (str
 // when SDL3 is not installed (or its load path when SDL3 happens to exist).
 func TestRound5ArgparseCLIAndSDLModule(t *testing.T) {
 	lucc := buildTestCompiler(t)
-	sdlSrc, err := os.ReadFile(filepath.Join("lib", "sdl3.lu"))
+	sdlSrc, err := os.ReadFile(filepath.Join("..", "lib", "sdl3.lu"))
 	if err != nil {
 		t.Fatalf("read lib/sdl3.lu: %v", err)
 	}
@@ -86,7 +86,7 @@ print("sdl", sdl.library)
 	}
 
 	// require("sdl3") also resolves through LU_PATH (no local lib/ folder).
-	absLib, err := filepath.Abs("lib")
+	absLib, err := filepath.Abs(filepath.Join("..", "lib"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,3 +153,4 @@ func TestRound5ArityErrorLine(t *testing.T) {
 		t.Fatalf("unexpected diagnostic:\n%s", errb)
 	}
 }
+
