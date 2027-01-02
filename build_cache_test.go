@@ -39,18 +39,18 @@ func TestBuildCacheUnit(t *testing.T) {
 	if err := os.WriteFile(src, []byte("artifact-data"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Put(k1, src); err != nil {
+	if err := c.Put(k1, "native", src); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
 	out := filepath.Join(dir, "out", "copy.bin")
-	if !c.Get(k1, out) {
+	if !c.Get(k1, "native", out) {
 		t.Fatal("Get should hit after Put")
 	}
 	got, err := os.ReadFile(out)
 	if err != nil || string(got) != "artifact-data" {
 		t.Fatalf("cached copy mismatch: %q %v", string(got), err)
 	}
-	if c.Get(c.Key("native", []byte("miss"), "target=windows"), filepath.Join(dir, "miss.bin")) {
+	if c.Get(c.Key("native", []byte("miss"), "target=windows"), "native", filepath.Join(dir, "miss.bin")) {
 		t.Fatal("Get should miss for unknown key")
 	}
 	t.Setenv("LU_NO_CACHE", "1")

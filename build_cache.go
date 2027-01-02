@@ -12,7 +12,17 @@ import (
 // luccCacheVersion is bumped whenever the generated code layout or cache
 // format changes; the generated C source is also part of every key, so a
 // compiler change automatically invalidates native entries.
-const luccCacheVersion = "lucc-cache-v1"
+const luccCacheVersion = "lucc-cache-v2"
+
+// Cache entries are self-validating: an 8-byte magic, a format version byte,
+// the artifact kind, and a SHA-256 digest of the payload precede the payload.
+// Entries written by older versions or damaged by disk/editor corruption are
+// rejected (and removed) instead of being copied to build outputs.
+const (
+	cacheMagic         = "LUCCACH1"
+	cacheFormatVersion = 1
+	cacheHeaderFixed   = len(cacheMagic) + 1 + 1 + sha256.Size
+)
 
 // buildCache stores compiled artifacts keyed by compiler version, generated C
 // source (which embeds the Lu source and all options), target and artifact
@@ -57,13 +67,67 @@ func (c *buildCache) entryPath(key string) string {
 	return filepath.Join(c.dir, key+".bin")
 }
 
-// Get copies a cached artifact to outPath, reporting whether it was present.
-func (c *buildCache) Get(key, outPath string) bool {
+// encodeCacheEntry wraps an artifact with the magic/version/kind/SHA-256
+// header validated by Get.
+func encodeCacheEntry(kind string, payload []byte) []byte {
+	if len(kind) > 255 {
+		kind = kind[:255]
+	}
+	h := sha256.Sum256(payload)
+	out := make([]byte, 0, cacheHeaderFixed+len(kind)+len(payload))
+	out = append(out, cacheMagic...)
+	out = append(out, cacheFormatVersion, byte(len(kind)))
+	out = append(out, kind...)
+	out = append(out, h[:]...)
+	out = append(out, payload...)
+	return out
+}
+
+// decodeCacheEntry validates a cache entry for kind and returns its payload.
+func decodeCacheEntry(data []byte, kind string) ([]byte, bool) {
+	if len(data) < cacheHeaderFixed || string(data[:len(cacheMagic)]) != cacheMagic {
+		return nil, false
+	}
+	off := len(cacheMagic)
+	if data[off] != cacheFormatVersion {
+		return nil, false
+	}
+	off++
+	kindLen := int(data[off])
+	off++
+	if len(data) < cacheHeaderFixed+kindLen {
+		return nil, false
+	}
+	if string(data[off:off+kindLen]) != kind {
+		return nil, false
+	}
+	off += kindLen
+	var want [sha256.Size]byte
+	copy(want[:], data[off:off+sha256.Size])
+	off += sha256.Size
+	payload := data[off:]
+	got := sha256.Sum256(payload)
+	if got != want || len(payload) == 0 {
+		return nil, false
+	}
+	return payload, true
+}
+
+// Get copies a cached artifact to outPath, reporting whether a valid entry was
+// present. Corrupted/incompatible entries are ignored and removed so the
+// caller rebuilds and replaces them.
+func (c *buildCache) Get(key, kind, outPath string) bool {
 	if c == nil || !c.enabled {
 		return false
 	}
-	data, err := os.ReadFile(c.entryPath(key))
-	if err != nil || len(data) == 0 {
+	entry := c.entryPath(key)
+	data, err := os.ReadFile(entry)
+	if err != nil {
+		return false
+	}
+	payload, ok := decodeCacheEntry(data, kind)
+	if !ok {
+		_ = os.Remove(entry)
 		return false
 	}
 	dir := filepath.Dir(outPath)
@@ -75,8 +139,8 @@ func (c *buildCache) Get(key, outPath string) bool {
 		return false
 	}
 	tmpName := tmp.Name()
-	ok := true
-	if _, err := tmp.Write(data); err != nil {
+	ok = true
+	if _, err := tmp.Write(payload); err != nil {
 		ok = false
 	}
 	if err := tmp.Close(); err != nil {
@@ -88,18 +152,15 @@ func (c *buildCache) Get(key, outPath string) bool {
 	}
 	_ = os.Chmod(tmpName, 0o755)
 	if err := os.Rename(tmpName, outPath); err != nil {
-		_ = os.Remove(outPath)
-		if err2 := os.Rename(tmpName, outPath); err2 != nil {
-			os.Remove(tmpName)
-			return false
-		}
+		os.Remove(tmpName)
+		return false
 	}
 	return true
 }
 
 // Put stores the artifact at srcPath under key. Failures are non-fatal: the
 // cache is a best-effort optimization.
-func (c *buildCache) Put(key, srcPath string) error {
+func (c *buildCache) Put(key, kind, srcPath string) error {
 	if c == nil || !c.enabled {
 		return nil
 	}
@@ -107,6 +168,7 @@ func (c *buildCache) Put(key, srcPath string) error {
 	if err != nil || len(data) == 0 {
 		return err
 	}
+	entry := encodeCacheEntry(kind, data)
 	if err := os.MkdirAll(c.dir, 0o755); err != nil {
 		return err
 	}
@@ -115,7 +177,7 @@ func (c *buildCache) Put(key, srcPath string) error {
 		return err
 	}
 	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := tmp.Write(entry); err != nil {
 		tmp.Close()
 		os.Remove(tmpName)
 		return err
@@ -126,11 +188,8 @@ func (c *buildCache) Put(key, srcPath string) error {
 	}
 	final := c.entryPath(key)
 	if err := os.Rename(tmpName, final); err != nil {
-		_ = os.Remove(final)
-		if err2 := os.Rename(tmpName, final); err2 != nil {
-			os.Remove(tmpName)
-			return err2
-		}
+		os.Remove(tmpName)
+		return err
 	}
 	return nil
 }
@@ -143,12 +202,12 @@ func compileCCached(csrc, outPath string, shared bool, target string, cache *bui
 	key := cache.Key("native", []byte(csrc),
 		"shared="+strconv.FormatBool(shared),
 		"target="+target)
-	if cache.Get(key, outPath) {
+	if cache.Get(key, "native", outPath) {
 		return nil
 	}
 	if err := compileC(csrc, outPath, shared); err != nil {
 		return err
 	}
-	_ = cache.Put(key, outPath)
+	_ = cache.Put(key, "native", outPath)
 	return nil
 }
