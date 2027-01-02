@@ -405,7 +405,7 @@ static int gc_ptr_marked(void* p) {
 static int gc_val_collectable(Val v) {
     switch (v.tag) {
     case T_STR: case T_TABLE: case T_FUNC: case T_FILE: case T_LIB:
-    case T_THREAD: case T_MUTEX: case T_BUFFER: case T_CHANNEL:
+    case T_THREAD: case T_MUTEX: case T_BUFFER: case T_CHANNEL: case T_CORO:
         return v.u.p != NULL;
     default:
         return 0;
@@ -537,17 +537,27 @@ static void gc_collect(void) {
         }
         if (w->hcount <= 0) { w->hash = NULL; w->hcap = 0; w->hdel = 0; w->hcount = 0; }
     }
-    /* Keep only live weak tables in the registry before sweeping. */
+    /* Keep only live weak tables in the registry before sweeping. Tables
+     * whose mark bit is not set died this cycle and must be unlinked before
+     * their slot can be freed and reused. */
     {
         Tbl** pp = &gc_weak_list;
         while (*pp) {
             Tbl* w = *pp;
+            int in_chunk = 0;
+            for (GCChunk* c = gc_chunks; c; c = c->next) {
+                if ((unsigned char*)w >= c->start + sizeof(GCHdr) && (unsigned char*)w < c->bump) { in_chunk = 1; break; }
+            }
+            if (!in_chunk) { *pp = NULL; break; }
             GCHdr* h = ((GCHdr*)w) - 1;
-            if (h->magic == GC_MAGIC && ((h->state >> GC_KIND_SHIFT) & GC_KIND_MASK) == GC_KIND_TABLE) {
+            Tbl* next = w->weak_next;
+            if (h->magic == GC_MAGIC &&
+                ((h->state >> GC_KIND_SHIFT) & GC_KIND_MASK) == GC_KIND_TABLE &&
+                (h->state & GC_KIND_MASK) == 2) {
                 w->weak_registered = 1;
                 pp = &w->weak_next;
             } else {
-                *pp = w->weak_next;
+                *pp = next;
             }
         }
         *pp = NULL;
@@ -706,6 +716,10 @@ typedef struct RtProtectFrame {
 static RT_THREAD_LOCAL RtProtectFrame* rt_protect_top = NULL;
 static RT_THREAD_LOCAL RtCleanup* rt_defer_top = NULL;
 static RT_THREAD_LOCAL int rt_cb_depth = 0;
+/* Depth of nested table-backed __index/__newindex metamethod traversal.
+ * Guards against cyclic metatable chains; reset whenever an error unwinds. */
+#define RT_META_MAX 64
+static RT_THREAD_LOCAL int rt_meta_depth = 0;
 /* Error traceback capture. rt_last_err/rt_last_trace hold the most recently
  * caught error and its originating traceback snapshot. While an xpcall handler
  * runs, rt_handler_trace holds the traceback of the error being handled. */
@@ -786,6 +800,7 @@ static void rt_record_error(Val err) {
  * while the C stack is almost exhausted. Protected calls receive a normal
  * "stack overflow" string error and unwind via longjmp. */
 static void rt_stack_overflow(void) {
+    rt_meta_depth = 0;
     if (rt_protect_top) {
         int saved_paused = gc_paused;
         gc_paused = 1;
@@ -801,6 +816,7 @@ static void rt_stack_overflow(void) {
     _exit(1);
 }
 static void rt_throw_msg(const char* m) {
+    rt_meta_depth = 0;
     Val e = rt_box_str(rt_str_lit(m, (int64_t)strlen(m)));
     if (rt_protect_top) {
         rt_record_error(e);
@@ -905,6 +921,7 @@ static void rt_print_val(Val v) { Str* s = rt_tostr(v); if (s->len) fwrite(s->da
 static void rt_print_tab(void) { fputc('\t', stdout); }
 static void rt_print_nl(void) { fputc('\n', stdout); }
 static void rt_throw_val(Val err) {
+    rt_meta_depth = 0;
     if (rt_protect_top) {
         rt_record_error(err);
         rt_protect_top->err = err;
@@ -1085,7 +1102,7 @@ static int rt_key_eq(Val a, Val b) {
     case T_TABLE: return a.u.t == b.u.t;
     case T_FUNC: return a.u.fn == b.u.fn;
     case T_PTR: case T_FILE: case T_LIB: return a.u.p == b.u.p;
-    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_SOCKET: case T_WATCHER: return a.u.p == b.u.p;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_CORO: case T_SOCKET: case T_WATCHER: return a.u.p == b.u.p;
     }
     return 0;
 }
@@ -1098,7 +1115,7 @@ static uint64_t rt_key_hash(Val k) {
     case T_TABLE: return ((uint64_t)(uintptr_t)k.u.t) >> 3;
     case T_FUNC: return ((uint64_t)(uintptr_t)k.u.fn) >> 3;
     case T_PTR: case T_FILE: case T_LIB: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
-    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_SOCKET: case T_WATCHER: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
+    case T_BUFFER: case T_THREAD: case T_MUTEX: case T_CHANNEL: case T_CORO: case T_SOCKET: case T_WATCHER: return ((uint64_t)(uintptr_t)k.u.p) >> 3;
     default: return 1;
     }
 }
@@ -1135,7 +1152,12 @@ static Val rt_meta_index(Tbl* t, Val k) {
     if (!m) return rt_nil();
     Val idx = rt_tbl_own_cstr(m, "__index");
     if (idx.tag == T_NIL) return rt_nil();
-    if (idx.tag == T_TABLE) return rt_index_get(idx, k);
+    if (idx.tag == T_TABLE) {
+        if (++rt_meta_depth > RT_META_MAX) { rt_meta_depth = 0; rt_die_msg("'__index' chain too long; possible loop"); }
+        Val r = rt_index_get(idx, k);
+        rt_meta_depth--;
+        return r;
+    }
     if (idx.tag == T_FUNC) {
         Val args[2];
         args[0] = rt_box_table(t);
@@ -1235,10 +1257,12 @@ static void rt_tbl_arr_to_val(Tbl* t) {
     t->arr = na; t->barr = NULL; t->arrkind = LU_ARR_VAL;
 }
 static inline __attribute__((always_inline)) Val rt_tbl_arr_get(Tbl* t, int64_t i) {
+    if (!t || i < 0 || i >= t->arrlen) return rt_nil();
     if (t->arrkind == LU_ARR_BOOL) return rt_bool_arr_get(t->barr[i]);
     return t->arr[i];
 }
 static inline __attribute__((always_inline)) void rt_tbl_arr_set(Tbl* t, int64_t i, Val v) {
+    if (!t || i < 0 || i >= t->arrcap) rt_die_msg("internal: table array write out of bounds");
     if (t->arrkind == LU_ARR_BOOL) {
         if (v.tag == T_BOOL || v.tag == T_NIL) { t->barr[i] = rt_bool_arr_code(v); return; }
         rt_tbl_arr_to_val(t);
@@ -1347,7 +1371,12 @@ static void rt_tbl_set_meta(Tbl* t, Val k, Val v) {
         Val old = rt_tbl_get_raw(t, k);
         if (old.tag == T_NIL) {
             Val ni = rt_tbl_own_cstr(t->meta, "__newindex");
-            if (ni.tag == T_TABLE) { rt_index_set(ni, k, v); return; }
+            if (ni.tag == T_TABLE) {
+                if (++rt_meta_depth > RT_META_MAX) { rt_meta_depth = 0; rt_die_msg("'__newindex' chain too long; possible loop"); }
+                rt_index_set(ni, k, v);
+                rt_meta_depth--;
+                return;
+            }
             if (ni.tag == T_FUNC) {
                 Val args[3];
                 args[0] = rt_box_table(t);
@@ -1457,15 +1486,32 @@ static void rt_tbl_setproto(Tbl* t, Tbl* p) {
     }
     t->proto = p;
 }
+/* Raw array growth used by table.insert: appends slots up to need filling
+ * them with init, migrating any hash entries in the new range. Bypasses
+ * metatable __newindex hooks so table.insert never writes through a redirect
+ * target or past the allocated array capacity. */
+static void rt_tbl_arr_extend_raw(Tbl* t, int64_t need, Val init) {
+    int64_t oldlen = t->arrlen;
+    if (need <= oldlen) return;
+    if (t->arrkind == 0)
+        t->arrkind = (init.tag == T_BOOL || init.tag == T_NIL) ? LU_ARR_BOOL : LU_ARR_VAL;
+    if (t->arrkind == LU_ARR_BOOL && init.tag != T_BOOL && init.tag != T_NIL)
+        rt_tbl_arr_to_val(t);
+    if (need > t->arrcap) rt_tbl_grow_arr(t, need);
+    if (t->arrkind == LU_ARR_BOOL) memset(t->barr + oldlen, 0, (size_t)(need - oldlen));
+    else for (int64_t i = oldlen; i < need; i++) t->arr[i] = rt_nil();
+    t->arrlen = need;
+    if (t->hcount > 0) rt_tbl_migrate_hash(t, oldlen, need);
+}
 static void rt_tbl_insert(Tbl* t, Val v) {
     int64_t n = t->arrlen;
-    rt_tbl_set_i(t, n + 1, rt_box_bool(false));
+    rt_tbl_arr_extend_raw(t, n + 1, rt_nil());
     rt_tbl_arr_set(t, n, v);
 }
 static void rt_tbl_insert_at(Tbl* t, Val v, int64_t pos) {
     int64_t n = t->arrlen;
     if (pos < 1 || pos > n + 1) rt_die_msg("position out of bounds");
-    rt_tbl_set_i(t, n + 1, rt_box_bool(false));
+    rt_tbl_arr_extend_raw(t, n + 1, rt_nil());
     for (int64_t i = n; i >= pos; i--) rt_tbl_arr_set(t, i, rt_tbl_arr_get(t, i - 1));
     rt_tbl_arr_set(t, pos - 1, v);
 }
@@ -3091,17 +3137,25 @@ static Ret rt_thread_with_ret(Val mv, Val fn, int argc, Val* argv) {
     pf.prev = rt_protect_top;
     pf.dbg_top = rt_dbg_top;
     pf.mret_depth = rt_mret_depth;
+    pf.defer_mark = rt_defer_top;
+    pf.call_depth = rt_call_depth;
+    pf.trace = rt_nil();
     pf.err = rt_nil();
     rt_protect_top = &pf;
     if (setjmp(pf.jb) == 0) {
         Ret r = rt_call_multi(fn, argc, argv);
         rt_protect_top = pf.prev;
+        rt_dbg_top = pf.dbg_top;
+        rt_mret_depth = pf.mret_depth;
+        rt_call_depth = pf.call_depth;
         rt_mu_unlock(m);
         return r;
     }
     rt_protect_top = pf.prev;
     rt_dbg_top = pf.dbg_top;
     rt_mret_depth = pf.mret_depth;
+    rt_call_depth = pf.call_depth;
+    rt_tail_state.pending = 0;
     rt_mu_unlock(m);
     rt_throw_val(pf.err);
     Ret r = rt_ret_empty();
@@ -3732,9 +3786,19 @@ static Val rt_tbl_weak(Val tv, Val mv) {
     Tbl* t = tv.u.t;
     t->weakmode = mode;
     if (!t->weak_registered) {
+        /* Guard against a stale registry entry for a reused slot: never link
+         * a table that is already reachable from gc_weak_list. */
+        int present = 0;
+        for (Tbl* w = gc_weak_list; w; w = w->weak_next) {
+            if (w == t) { present = 1; break; }
+        }
+        if (!present) {
+            t->weak_next = gc_weak_list;
+            gc_weak_list = t;
+        } else {
+            t->weak_next = NULL;
+        }
         t->weak_registered = 1;
-        t->weak_next = gc_weak_list;
-        gc_weak_list = t;
     }
     return tv;
 }
@@ -3834,9 +3898,13 @@ static Val rt_ffi_call_generic(Val fn, Val sigv, int argc, Val* argv) {
     if (ret != 'i' && ret != 'p' && ret != 's' && ret != 'd' && ret != 'v' && ret != 'u') rt_die_msg("ffi.call return type must be i, p, s, d, u or v");
     if (n > 4) {
         if (mask == 0 && n <= 8) {
-            if (ret == 'd') rt_die_msg("ffi.call: double return with more than 4 all-integer arguments is not supported");
             int64_t a[8] = {0};
             for (int i = 0; i < n; i++) a[i] = rt_ffi_arg(argv[i]);
+            if (ret == 'd') {
+                typedef double (*F)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);
+                double r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]);
+                return rt_box_float(r);
+            }
             typedef int64_t (*F)(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);
             int64_t r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7]);
             if (ret == 'v') return rt_nil();
@@ -3845,13 +3913,19 @@ static Val rt_ffi_call_generic(Val fn, Val sigv, int argc, Val* argv) {
             return rt_box_int(r);
         }
         if (n <= 6 && mask == ((1u << n) - 1u)) {
-            if (ret != 'd' && ret != 'v') rt_die_msg("ffi.call: integer/pointer return with more than 4 all-double arguments is not supported");
             double a[6] = {0};
             for (int i = 0; i < n; i++) a[i] = rt_num_d(argv[i]);
-            typedef double (*F)(double,double,double,double,double,double);
-            double r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5]);
-            if (ret == 'v') return rt_nil();
-            return rt_box_float(r);
+            if (ret == 'd' || ret == 'v') {
+                typedef double (*F)(double,double,double,double,double,double);
+                double r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5]);
+                if (ret == 'v') return rt_nil();
+                return rt_box_float(r);
+            }
+            typedef int64_t (*F)(double,double,double,double,double,double);
+            int64_t r = ((F)fn.u.p)(a[0],a[1],a[2],a[3],a[4],a[5]);
+            if (ret == 'p') return rt_box_ptr((void*)(intptr_t)r);
+            if (ret == 's') return rt_ffi_cstr_val((const char*)(intptr_t)r);
+            return rt_box_int(r);
         }
         rt_die_msg("ffi.call supports at most 4 mixed arguments (8 integer or 6 double)");
         return rt_nil();
@@ -4063,7 +4137,10 @@ func boxExpr(expr string, t Type) string {
 	case KFunc:
 		return fmt.Sprintf("rt_box_func(%s)", expr)
 	case KNil, KUnknown:
-		return "rt_nil()"
+		// KNil/KUnknown values are represented as boxed Val expressions at
+		// runtime (cType maps them to Val); preserve the actual runtime value
+		// instead of discarding it as a literal nil.
+		return expr
 	}
 	return expr
 }
@@ -4325,6 +4402,7 @@ func (g *cgen) analyzeTailCalls() {
 			body = fn.Lit.Body
 		}
 		found := false
+		hasDefer := false
 		var walkList func([]ast.Stmt)
 		var walkStmt func(ast.Stmt)
 		walkList = func(stmts []ast.Stmt) {
@@ -4333,12 +4411,14 @@ func (g *cgen) analyzeTailCalls() {
 			}
 		}
 		walkStmt = func(st ast.Stmt) {
-			if found {
-				return
-			}
 			switch s := st.(type) {
+			case *ast.DeferStmt:
+				// A function with its own pending defers must not pop its
+				// frame via a tail call: returning normally runs the defers
+				// after the return expression has been evaluated.
+				hasDefer = true
 			case *ast.ReturnStmt:
-				if len(s.Values) == 1 && g.tailCallEligible(fn, s.Values[0]) {
+				if !found && len(s.Values) == 1 && g.tailCallEligible(fn, s.Values[0]) {
 					found = true
 				}
 			case *ast.GroupStmt:
@@ -4361,7 +4441,7 @@ func (g *cgen) analyzeTailCalls() {
 			}
 		}
 		walkList(body)
-		fn.TailCalls = found
+		fn.TailCalls = found && !hasDefer
 	}
 }
 
@@ -4411,9 +4491,17 @@ func (g *cgen) genTcall(fn *FuncInfo) {
 	fmt.Fprintf(&sb, "    %s r = fn_%d(%s);\n", retC, fn.ID, strings.Join(rawArgs, ", "))
 	if fn.Multi {
 		sb.WriteString("    while (rt_tail_state.pending) r = rt_tail_step_multi();\n")
+	} else if fn.ReturnType.K == KAny || fn.ReturnType.K == KNil || fn.ReturnType.K == KUnknown {
+		sb.WriteString("    while (rt_tail_state.pending) r = rt_tail_step_single();\n")
 	} else {
 		conv := tailConvertC(fn.ReturnType, "tv")
-		fmt.Fprintf(&sb, "    while (rt_tail_state.pending) { Val tv = rt_tail_step_single(); r = %s; }\n", conv)
+		// Intermediate tail hops return dummy zero values of the typed ABI;
+		// convert only the final value once the chain has drained.
+		fmt.Fprintf(&sb, "    if (rt_tail_state.pending) {\n")
+		fmt.Fprintf(&sb, "        Val tv = rt_tail_step_single();\n")
+		fmt.Fprintf(&sb, "        while (rt_tail_state.pending) tv = rt_tail_step_single();\n")
+		fmt.Fprintf(&sb, "        r = %s;\n", conv)
+		fmt.Fprintf(&sb, "    }\n")
 	}
 	sb.WriteString("    return r;\n}\n\n")
 	g.funcsB.WriteString(sb.String())
@@ -9849,7 +9937,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 		dm := g.beginDeferScope()
 		g.line("%s = 1;", idx)
 		g.line("L%d: ;", condL)
-		g.line("if (!(%s <= rt_len_tbl(%s))) goto L%d;", idx, tbl, breakL)
+		g.line("if (!(%s <= (%s)->arrlen)) goto L%d;", idx, tbl, breakL)
 		if len(syms) > 0 {
 			g.assignLoopVar(syms[0], idx, Type{K: KInt})
 		}
@@ -9887,7 +9975,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	arrDone := g.newLabel()
 	g.line("%s = 0;", idx)
 	g.line("L%d: ;", condL)
-	g.line("if (!(%s < rt_len_tbl(%s))) goto L%d;", idx, tbl, arrDone)
+	g.line("if (!(%s < (%s)->arrlen)) goto L%d;", idx, tbl, arrDone)
 	key := g.newTemp("Val")
 	g.line("%s = rt_box_int(%s + 1);", key, idx)
 	val := g.newTemp("Val")

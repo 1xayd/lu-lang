@@ -216,6 +216,7 @@ type resolver struct {
 	gotoTarget  map[*ast.GotoStmt]*labelDecl
 	gotoCtxs    []*gotoFuncCtx
 	localDepth  int
+	depthStack  []int
 	nextLabelID int
 }
 
@@ -580,12 +581,15 @@ func ResolveProgramWithFile(p *ast.Program, file string) (*resolver, error) {
 	}
 	for _, fn := range r.funcs {
 		for _, s := range fn.Locals {
+			// Parameters/captured variables can receive runtime values that
+			// were not statically inferred (dynamic callers, pcall, closures).
+			// Never finalize them as scalar nil values.
+			if s.Type.K == KNil && (s.Param || s.Captured) {
+				s.Type = Type{K: KAny}
+				continue
+			}
 			if s.Type.K == KUnknown {
-				if s.Param || s.Vararg || !s.HasInit {
-					s.Type = Type{K: KAny}
-				} else {
-					s.Type = Type{K: KAny}
-				}
+				s.Type = Type{K: KAny}
 			}
 		}
 		if fn.ReturnType.K == KUnknown {
@@ -795,6 +799,7 @@ func exprLineOf(e ast.Expr) int {
 
 func (r *resolver) pushScope(fn *FuncInfo) {
 	r.scopes = append(r.scopes, map[string]*Symbol{})
+	r.depthStack = append(r.depthStack, r.localDepth)
 	if n := len(r.gotoCtxs); n > 0 {
 		ctx := r.gotoCtxs[n-1]
 		idx := len(ctx.blocks)
@@ -805,6 +810,10 @@ func (r *resolver) pushScope(fn *FuncInfo) {
 
 func (r *resolver) popScope() {
 	r.scopes = r.scopes[:len(r.scopes)-1]
+	if n := len(r.depthStack); n > 0 {
+		r.localDepth = r.depthStack[n-1]
+		r.depthStack = r.depthStack[:n-1]
+	}
 	if n := len(r.gotoCtxs); n > 0 {
 		ctx := r.gotoCtxs[n-1]
 		if ctx.curBlock >= 0 {
@@ -1185,8 +1194,8 @@ func (r *resolver) resolveFunc(lit *ast.FuncLit, name string) *FuncInfo {
 		r.resolveStmt(fn, st)
 	}
 	r.resolveGotoCtx(fn)
-	r.gotoCtxs = r.gotoCtxs[:len(r.gotoCtxs)-1]
 	r.popScope()
+	r.gotoCtxs = r.gotoCtxs[:len(r.gotoCtxs)-1]
 	r.curFunc = oldFunc
 	r.breakDepth = oldBreak
 	r.loopDepth = oldLoopDepth
@@ -1727,6 +1736,10 @@ func (r *resolver) inferLastValueTypes(fn *FuncInfo, e ast.Expr) ([]Type, bool) 
 			}
 			return []Type{r.inferCall(fn, x)}, false
 		}
+		// Infer call arguments even when the result is consumed through the
+		// multi-assignment/expansion path, so callee parameters see every call
+		// site (e.g. id(nil) alone must not leave a parameter typed nil).
+		_ = r.inferCall(fn, x)
 		ct := r.exprType(fn, x.Callee)
 		if ct.K == KFunc && ct.Fn != nil {
 			f2 := ct.Fn
