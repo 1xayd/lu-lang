@@ -1,0 +1,54 @@
+-- Round-5 standard library smoke test (UTF-8, patterns, JSON, compression,
+-- random, date, filesystem, logging).
+print(utf8.len("héllo 世界"), utf8.upper("héllo"), utf8.valid("ok"))
+-- EXPECT: 8.000000	HÉLLO	true
+print(utf8.sub("aé中😀z", 2, 4), utf8.codepoint("😀"))
+-- EXPECT: é中😀	128512.000000
+print(utf8.normalize("e" .. utf8.char(0x301), "NFC") == "é")
+-- EXPECT: true
+print(string.match("v1.2.3", "(%d+)%.(%d+)%.(%d+)"))
+-- EXPECT: 1	2	3
+print(string.match("x=42", "(%w+)=(%d+)"))
+-- EXPECT: x	42
+print(("hello world"):gsub("(%w+) (%w+)", "%2 %1"))
+-- EXPECT: world hello	1.000000
+print(json.encode({name = "lu", tags = {"fast", "small"}, version = 5}))
+-- EXPECT: {"name":"lu","tags":["fast","small"],"version":5}
+local d = json.decode('{"a":[1,2,3],"b":{"ok":true}}')
+print(d.a[3], d.b.ok, json.encode(d) == '{"a":[1,2,3],"b":{"ok":true}}')
+-- EXPECT: 3.000000	true	true
+local text = string.rep("round5 stdlib ", 500)
+local gz = compress.gzip(text)
+print(#gz < #text, compress.gunzip(gz) == text, compress.crc32("123456789"))
+-- EXPECT: true	true	3421780262.000000
+local z = compress.zlib(text)
+print(compress.unzlib(z) == text)
+-- EXPECT: true
+random.seed(123)
+local x = random.int(1, 1000000)
+random.seed(123)
+print(x == random.int(1, 1000000), #random.bytes(5))
+-- EXPECT: true	5.000000
+print(date.iso8601(0), date.utc("%Y-%m-%d", 86400), date.parse("2024-02-29T12:34:56Z"))
+-- EXPECT: 1970-01-01T00:00:00Z	1970-01-02	1709210096.000000
+local base = fs.temp_dir("lut26_")
+local f = fs.join(base, "sub", "a.txt")
+fs.makedirs(fs.dirname(f))
+fs.atomic_write(f, "hello")
+print(fs.is_file(f), fs.size(f), io.readfile(f), fs.basename(f), fs.ext(f))
+-- EXPECT: true	5.000000	hello	a.txt	.txt
+print(fs.remove(base), fs.exists(base))
+-- EXPECT: true	false
+local lbase = fs.temp_dir("lut26log_")
+log.set_timestamp(false)
+log.set_level("warn")
+local lp = fs.join(lbase, "app.log")
+log.set_sink(lp)
+log.info("skipped")
+log.warn("careful", 5)
+log.error("boom")
+log.set_sink(nil)
+log.set_level("info")
+print(string.format("%q", io.readfile(lp)))
+-- EXPECT: "[WARN] careful 5\n[ERROR] boom\n"
+fs.remove(lbase)

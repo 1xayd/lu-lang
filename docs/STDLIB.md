@@ -14,7 +14,7 @@ expanded arguments raise `runtime error: too many arguments (limit 64)`.
 | Function | Notes |
 |---|---|
 | `print(...)` | prints arguments separated by tabs, then newline; numbers use six decimals |
-| `type(v)` | `"number"`, `"string"`, `"boolean"`, `"nil"`, `"table"`, `"function"`, `"pointer"`, `"file"`, `"buffer"`, `"thread"`, `"mutex"`, `"channel"` |
+| `type(v)` | `"number"`, `"string"`, `"boolean"`, `"nil"`, `"table"`, `"function"`, `"pointer"`, `"file"`, `"buffer"`, `"thread"`, `"mutex"`, `"channel"`, `"socket"`, `"watcher"` |
 | `tostring(v)` | converts to `Str*` (numbers fixed six decimals) |
 | `tonumber(v)` | number passthrough; parses decimal or `0x` hex integers and decimal floats from the whole string (surrounding ASCII whitespace trimmed), returns `nil` on malformed input, overflow, `inf`/`nan`, or embedded NUL |
 | `assert(cond [, msg])` | raises `msg` (or `"assertion failed"`) when `cond` is falsy (catchable by `pcall`/`xpcall`); returns its first argument on success |
@@ -114,8 +114,17 @@ end for `sub`.
 | `string.replace(s, old, new)` / `s:replace(...)` | replace all non-overlapping occurrences of literal `old` (empty `old` returns `s`) |
 | `string.pad_left(s, width [, pad])` / `pad_right` | pad to `width` bytes with the first byte of `pad` (default space) |
 | `string.hex(s)` / `string.unhex(s)` | lowercase hex encoding of bytes / decode hex string (returns `nil` on odd length or non-hex characters) |
+| `string.match(s, pat [, init])` | Lua-pattern match: all captures as multiple values (or the whole match when there are no captures); single-value contexts see the first value, `nil` when there is no match |
+| `string.gmatch(s, pat [, init])` | returns a zero-argument iterator function; each call yields the next match (first capture when present, else whole match), `nil` when exhausted |
+| `string.matches(s, pat [, init])` | array table of every non-overlapping match (first capture or whole match) |
+| `string.gsub(s, pat, repl [, n])` | returns `new_string, count` (multi-return); `repl` is a string (`%0`..`%9`, `%%`), a table (lookup by first capture or match; `nil`/`false` keeps the original), or a function (called with captures or the whole match; `nil`/`false` keeps the original) |
 
-Not implemented: pattern matching (`string.match`, `gmatch`, `gsub`).
+Plain `string.find` remains a byte-substring search. The pattern engine
+(see "Patterns" below) implements Lua patterns: character classes `. %a %c %d
+%g %l %p %s %u %w %x %z`, sets `[...]`, `[^...]`, ranges, `* + - ?`, anchors
+`^`/`$`, captures `(...)` and position captures `()`, back-references `%1`..`%9`,
+balanced matches `%bxy` and frontier matches `%f[set]`. Malformed patterns and
+invalid replacement escapes raise catchable runtime errors.
 
 ## `table`
 
@@ -187,6 +196,8 @@ without one. Use `print` for stdout.
 | `os.timestamp()` | Unix epoch time in milliseconds (integer) |
 | `os.mkdir(path)` | creates a directory, returns boolean success |
 | `os.listdir(path)` | array table of directory entry names (excluding `.`/`..`), or `nil` on failure |
+| `os.date(fmt [, epoch])` | `strftime` formatting in local time; prefix `fmt` with `!` for UTC, e.g. `os.date("!%Y-%m-%d", 0)` |
+| `os.difftime(a, b)` | `a - b` as a float (seconds) |
 
 ## `buffer` — byte buffers
 
@@ -371,3 +382,402 @@ Limits:
 - Passing `NULL` as a string pointer (use `ffi.call` with integer `0`/pointer)
   is recommended for optional C string outputs; Lu strings are always
   NUL-terminated but immutable.
+
+# Round-5 standard library
+
+The namespaces below are ordinary builtin namespaces: functions are resolved
+at compile time, argument counts are checked statically, and the C runtime is
+always embedded in generated programs (no extra libraries or link flags are
+needed — networking dynamically loads `ws2_32.dll` on Windows and uses POSIX
+sockets elsewhere). Byte-string builtins keep their original behavior; the
+new Unicode-aware operations live in `utf8`.
+
+## `utf8` — Unicode-aware strings
+
+Lu strings remain byte strings (`#s`, `s[i]`, `string.sub`, `string.upper` and
+friends are byte-oriented and unchanged). `utf8.*` adds code-point-oriented
+operations. Invalid UTF-8 bytes are counted as one unit each by
+`utf8.len`/`utf8.sub` (never an error); `utf8.valid` reports whether the whole
+string is well-formed UTF-8 (overlong forms, surrogates and values above
+U+10FFFF are rejected). `utf8.codepoint`/`utf8.char`/`utf8.normalize` raise
+clean, catchable errors on invalid input.
+
+| Function | Notes |
+|---|---|
+| `utf8.len(s)` | number of code points (invalid bytes count as one each) |
+| `utf8.sub(s, i [, j])` | code-point substring `i..j` (1-based, negative indices count from the end, defaults `j = utf8.len(s)`) |
+| `utf8.codepoint(s [, i])` | code point at code-point index `i` (default 1; negative allowed); errors on invalid UTF-8 or out-of-range index |
+| `utf8.char(cp, ...)` | encodes integer code points (0..0x10FFFF, excluding surrogates) into a string; invalid code points error |
+| `utf8.upper(s)`, `utf8.lower(s)` | Unicode-aware case mapping for ASCII, Latin-1 Supplement, Latin Extended-A, Greek and Cyrillic; other characters pass through unchanged (`ß` has no uppercase expansion; `İ` lowercases to `i` + U+0307) |
+| `utf8.valid(s)` | boolean: true when `s` is well-formed UTF-8 |
+| `utf8.chars(s)` | array table of per-character substrings (usable with `ipairs`) |
+| `utf8.codepoints(s)` | array table of code-point integers |
+| `utf8.offset(s, n)` | 1-based byte offset of code point `n` (negative counts from the end); `0` when out of range |
+| `utf8.reverse(s)` | reverses code points (not bytes) |
+| `utf8.normalize(s [, form])` | Unicode normalization; `form` is `"NFC"` (default), `"NFD"`, `"NFKC"` or `"NFKD"`; invalid form or invalid UTF-8 errors |
+
+Normalization is a **documented limited implementation** (not full Unicode
+tables): canonical decomposition/composition covers Latin-1 Supplement, Latin
+Extended-A, accented Greek and common accented Cyrillic letters, with canonical
+ordering of the combining marks U+0300–U+036F (class 230 before/after U+0327,
+U+0328 class 202). `NFKC`/`NFKD` additionally fold fullwidth ASCII
+(U+FF01–U+FF5E), no-break/common spaces, U+2010–U+2015 hyphens, and the `ﬁ`/
+`ﬂ` ligatures. Characters outside these ranges pass through unchanged.
+
+```lua
+print(utf8.len("aé中😀z"))            -- 5
+print(utf8.sub("aé中😀z", 2, 4))      -- é中😀
+print(utf8.upper("héllo ω"))          -- HÉLLO Ω
+for i, ch in ipairs(utf8.chars("hé😀")) do print(i, ch) end
+```
+
+## Patterns — `string.match` / `gmatch` / `matches` / `gsub`
+
+Lua-style patterns (a subset of PCRE, matching the Lua 5.3/5.4 pattern
+language) are implemented in the runtime:
+
+- **Classes:** `.` (any byte), `%a` letter, `%c` control, `%d` digit, `%g`
+  printable non-space, `%l` lower, `%p` punctuation, `%s` space, `%u` upper,
+  `%w` alphanumeric, `%x` hex digit, `%z` zero byte. Uppercase letters are the
+  complements (`%D`, `%S`, ...). `%` followed by a non-alphanumeric escapes
+  that character (`%.`, `%%`, `%+`, ...).
+- **Sets:** `[...]` with ranges (`[a-z]`), negation (`[^...]`), and classes
+  inside sets (`[%d%s]`).
+- **Quantifiers:** `*` (0+, greedy), `+` (1+, greedy), `-` (0+, lazy), `?`
+  (optional).
+- **Anchors:** leading `^` anchors at `init`; trailing `$` anchors at the end
+  of the string. An anchor elsewhere is literal.
+- **Captures:** `(...)` numbered left to right (up to 32), `()` position
+  captures (1-based byte position as an integer), and back-references `%1`..`%9`.
+- **Special:** `%bxy` balanced match (`%b()`), `%f[set]` frontier pattern.
+
+Semantics:
+
+| Call | Result |
+|---|---|
+| `string.match(s, pat [, init])` | all captures as multiple values (or the whole match if there are no captures); `nil` when no match. In a single-value context only the first value is visible; as the last argument of a call/`print` it expands. |
+| `string.gmatch(s, pat [, init])` | a zero-argument iterator function; each call returns the first capture (or the whole match), or `nil` when exhausted. Empty matches advance by one byte. `^` is not an anchor in `gmatch`. |
+| `string.matches(s, pat [, init])` | array table of all matches (convenient with `ipairs`). |
+| `string.gsub(s, pat, repl [, n])` | returns `new_string, count` (always two values; expands in multi-value positions). At most `n` replacements (default all). |
+| `string.find(h, n)` | unchanged: plain byte-substring search returning a 1-based index or `-1`. |
+
+`gsub` replacement forms:
+
+- **String:** `%0` is the whole match, `%1`..`%9` are captures, `%%` is a
+  literal `%`; any other `%` usage raises an error.
+- **Table:** looked up with the first capture (or the whole match when there
+  are no captures). A `nil` or `false` value keeps the original match;
+  strings/numbers are inserted converted to text.
+- **Function:** called with the captures (or the whole match). Returning `nil`
+  or `false` keeps the original match; returning a boolean, table or function
+  raises an error.
+
+The whole pattern is matched at each position; a leading `^` restricts the
+attempt to the start position and `.` matches newline bytes (`\n` included).
+`string.match`, `gmatch`, `matches` and `gsub` are also available as string
+methods (`s:match(pat)`, `s:gsub(pat, repl)`, ...). Invalid patterns raise
+catchable runtime errors such as `malformed pattern (ends with '%')`,
+`malformed pattern (missing ']')`, `unfinished capture`,
+`invalid capture index`, `malformed pattern (missing arguments to '%b')` and
+`missing '[' after '%f' in pattern`.
+
+## `json`
+
+| Function | Notes |
+|---|---|
+| `json.encode(v)` | compact JSON text; accepts `nil` (`null`), booleans, integers, floats, strings, and tables. Non-finite floats, cyclic tables, functions and other unsupported values raise clean errors. |
+| `json.encode_pretty(v [, indent])` | pretty-printed JSON (2-space indent by default; `indent` is accepted for API symmetry and clamped to 0..16) |
+| `json.decode(s)` | parses JSON text into `nil`/boolean/integer-or-float/string/table; malformed input, trailing data, invalid escapes, lone surrogates and deeply nested input (>256) raise `json.decode: ... at position N` |
+
+Encoding rules:
+
+- Strings are escaped (`\" \\ \b \f \n \r \t`, other control bytes below
+  0x20 as `\u00XX`); bytes ≥ 0x80 are emitted as-is (UTF-8 passthrough).
+- Integers use plain decimal digits (`5`); floats use the shortest of
+  `%.15g`/`%.17g` that round-trips and always contain `.` or an exponent
+  (`2.0`), so float values decode back as floats. `NaN`/`Infinity` error.
+- Tables with a non-empty array part and no hash entries encode as JSON
+  arrays. Empty tables encode as `{}`. All other tables encode as objects:
+  array indices become `"1".."N"` keys, hash keys must be strings (integer,
+  float and boolean keys are converted to text), and keys are sorted
+  lexicographically so output is deterministic.
+- Immutable value nesting is limited to 256 levels; cycles are detected and
+  reported (`json.encode: cannot encode cyclic table`).
+
+Decoding accepts standard JSON (`\uXXXX` including UTF-16 surrogate pairs,
+`\/`, scientific notation, arbitrary whitespace) and returns integers for
+integer literals that fit `int64` and floats otherwise.
+
+## `compress` — gzip / zlib / raw DEFLATE
+
+Implemented in C without external dependencies (RFC 1951 DEFLATE with
+fixed-Huffman LZ77 compression and a stored-block fallback on incompressible
+data, plus a full inflater for stored/fixed/dynamic blocks; RFC 1952 gzip and
+RFC 1950 zlib framing with CRC32/Adler-32 verification). Output is standard
+gzip/zlib data (interoperable with `gzip`, Python `gzip`/`zlib`, etc.).
+
+| Function | Notes |
+|---|---|
+| `compress.gzip(data)` | gzip-compressed string; deterministic (MTIME = 0, OS = Unix) |
+| `compress.gunzip(data)` | decompress gzip; errors: `compress.gunzip: invalid gzip magic`, `truncated gzip data`, `corrupt deflate stream`, `CRC32 mismatch`, `length mismatch`, ... |
+| `compress.zlib(data)` | zlib-wrapped (RFC 1950) compressed string |
+| `compress.unzlib(data)` | decompress zlib; verifies header check bits and Adler-32; errors `compress.unzlib: ...` |
+| `compress.deflate(data)` / `compress.inflate(data)` | raw DEFLATE stream (no gzip/zlib wrapper) |
+| `compress.crc32(data)` | CRC-32 (IEEE) as integer (e.g. `"123456789"` → `3421780262`) |
+| `compress.adler32(data)` | Adler-32 as integer |
+
+All errors are catchable with `pcall`. Compression ratio comes from LZ77
+matches with fixed Huffman codes; it is modest compared to zlib's dynamic
+Huffman/optimal parsing, and incompressible input is stored with a small
+constant overhead.
+
+## `net` — TCP/UDP sockets
+
+Sockets are opaque handles (`type(s) == "socket"`). Operations are blocking
+and raise catchable runtime errors on failure (e.g. `net: tcp_connect failed
+(error 10061)`). On Windows Winsock is loaded dynamically from `ws2_32.dll` at
+first use, so no extra link flags are required; if it cannot be loaded,
+operations raise `net: Winsock initialization failed (ws2_32.dll unavailable)`.
+On POSIX systems the standard BSD socket API is used. The GC does not close
+sockets automatically — call `net.close(s)` (idempotent).
+
+| Function | Notes |
+|---|---|
+| `net.tcp_listen(host, port [, backlog])` | creates a listening socket bound to `host` (empty or `""` = all interfaces; `"127.0.0.1"`, `"0.0.0.0"`, `"::1"`, names) and `port` (`0` picks an ephemeral port; port may be an integer or numeric string). Default backlog 16 |
+| `net.tcp_accept(listener)` | blocks until a connection arrives; returns a connected socket |
+| `net.tcp_connect(host, port)` | connects to a TCP server; returns a connected socket |
+| `net.send(sock, data)` | writes all bytes of `data` (non-strings are formatted like `log` values); returns bytes sent |
+| `net.recv(sock [, maxlen])` | reads up to `maxlen` bytes (default 4096); returns `""` on orderly EOF, raises on timeout/errors (`net.recv: timeout`) |
+| `net.recv_exact(sock, n)` | reads exactly `n` bytes; returns `nil` if EOF occurs early |
+| `net.settimeout(sock, ms)` | sets receive/send timeouts in milliseconds (`0` = blocking); affects subsequent `recv`/`send` calls |
+| `net.close(sock)` | closes the socket; subsequent calls on it raise `... socket is closed` |
+| `net.address(sock)` | table `{host = "127.0.0.1", port = N}` for the local endpoint (works on listeners to learn the ephemeral port) |
+| `net.peer(sock)` | table `{host, port}` for the remote endpoint |
+| `net.resolve(host)` | first resolved IPv4 (else IPv6) address string, or `nil` |
+| `net.udp_bind(host, port)` | binds a UDP socket and returns it |
+| `net.udp_sendto(sock, host, port, data)` | sends one datagram; returns bytes sent |
+| `net.udp_recvfrom(sock [, maxlen])` | blocks for a datagram; returns `{data = "...", host = "...", port = N}` |
+| `net.udp_connect(host, port)` | creates a connected UDP socket |
+| `net.udp_send(sock, data)` / `net.udp_recv(sock [, maxlen])` | send/receive on a connected UDP socket (same as `net.send`/`net.recv`) |
+
+Servers typically run in a worker thread:
+
+```lua
+local srv = net.tcp_listen("127.0.0.1", 0)
+local port = net.address(srv).port
+local worker = thread.spawn(function()
+  local c = net.tcp_accept(srv)
+  local msg = net.recv(c, 1024)
+  net.send(c, "echo:" .. msg)
+  net.close(c)
+end)
+local c = net.tcp_connect("127.0.0.1", port)
+net.send(c, "ping")
+print(net.recv(c, 1024))   -- echo:ping
+net.close(c)
+thread.join(worker)
+net.close(srv)
+```
+
+## `http` — minimal HTTP/1.1 client
+
+Plain HTTP only (`http://`); HTTPS raises `http: https is not supported (no
+TLS support)`. Requests are sent with `Connection: close` and the response is
+read until the server closes the connection. Response bodies are handled for
+both `Content-Length` and `Transfer-Encoding: chunked`. Errors (bad URL,
+connection failure, timeout) are catchable runtime errors.
+
+| Function | Result |
+|---|---|
+| `http.get(url [, timeout_ms])` | table `{status = <int>, body = <string>, headers = {<lowercase name> = value, ...}}` |
+| `http.post(url, body [, content_type [, timeout_ms]])` | same result table; sends `Content-Type` (default `text/plain; charset=utf-8`) and `Content-Length` |
+| `http.request(method, url [, body [, headers [, timeout_ms]]])` | generic request; `headers` is an optional table of extra request headers (string keys/values) |
+
+Non-2xx responses are returned normally (status is not an error). Header names
+in the result table are lowercase (`res.headers["content-type"]`); status
+lines with 3-digit codes are required. The client is intentionally small: no
+redirects, cookies, proxies, keep-alive, compression or TLS.
+
+## `random`
+
+Thread-local deterministic PRNG (xorshift64* seeded through SplitMix64).
+`random.seed(n)` resets the calling thread's stream; identical seeds and call
+sequences produce identical results on every platform. Each thread starts from
+the same fixed default stream until it is seeded, so seed every worker thread
+that needs an independent stream.
+
+| Function | Notes |
+|---|---|
+| `random.seed(n)` | seed the thread's generator (integer or integral float) |
+| `random.int(lo, hi)`, `random.range(lo, hi)` | uniform integer in `[lo, hi]` inclusive (unbiased rejection sampling); errors when `lo > hi` or the range spans all 2^64 values |
+| `random.float()` / `random.float(hi)` / `random.float(lo, hi)` | float in `[0,1)` / `[0,hi)` / `[lo,hi)` |
+| `random.bool()` | random boolean |
+| `random.choice(t)` | uniform random element from the array part of table `t` (or from hash entries when the array part is empty); errors on empty tables |
+| `random.shuffle(t)` | in-place Fisher-Yates shuffle of the array part; returns `t` |
+| `random.bytes(n)` | string of `n` random bytes (`n >= 0`) |
+| `random.next()` | raw 63-bit non-negative integer |
+
+## `date` — dates, times, formatting
+
+| Function | Notes |
+|---|---|
+| `date.now()` | current Unix time in seconds (integer) |
+| `date.millis()` | wall-clock milliseconds since the Unix epoch (integer) |
+| `date.format(fmt [, epoch])` | local-time `strftime` formatting of `epoch` (default now), up to 4095 result bytes |
+| `date.utc(fmt [, epoch])` | same in UTC |
+| `date.parts([epoch [, utc]])` | table `{year, month(1-12), day, hour, min, sec, wday(1=Sunday..7), yday(1-based), isdst, epoch}`; `utc` defaults to `false` |
+| `date.from_parts(tbl [, utc])` | epoch seconds from a parts-like table (`year`, `month`, `day` required; `hour`, `min`, `sec` default 0; optional `isdst`); local time via `mktime`, or UTC via pure civil-date arithmetic |
+| `date.iso8601([epoch])` | UTC `"YYYY-MM-DDTHH:MM:SSZ"` (default now) |
+| `date.parse(s)` | parses `"YYYY-MM-DD"` optionally followed by `T`/`t`/space and `"HH:MM"`, optional `":SS"`, optional fractional seconds, and optional `Z` or `±HH:MM` offset (no offset = UTC); returns epoch seconds; malformed input raises `date.parse: ...` |
+
+`os.date(fmt [, epoch])` is equivalent to `date.format` but a leading `!` in
+`fmt` switches to UTC; `os.difftime(a, b)` returns `a - b` as a float.
+
+## `log` — leveled logging
+
+| Function | Notes |
+|---|---|
+| `log.set_level(level)` | `"debug"`, `"info"`, `"warn"`, `"error"`, `"off"` or integers 0..4; unknown values raise an error |
+| `log.get_level()` | current level name (`"debug"`/`"info"`/`"warn"`/`"error"`/`"off"`) |
+| `log.set_timestamp(on)` | enable/disable a leading UTC `YYYY-MM-DDTHH:MM:SSZ ` timestamp (default disabled for deterministic output) |
+| `log.set_sink(path)` | append subsequent log lines to file `path` (opens in append mode); `nil` or `""` restores stderr |
+| `log.close_sink()` | closes the file sink and restores stderr |
+| `log.log(level, ...)` | emit at the given level if it passes the current threshold |
+| `log.debug(...)`, `log.info(...)`, `log.warn(...)`, `log.error(...)` | emit at fixed levels; all are filtered by `set_level` and none of them throw |
+
+Output format: `[LEVEL] arg1 arg2 ...\n` (plus timestamp prefix when enabled).
+Arguments are converted with natural formatting: integers print without
+decimals (`1`), floats use `%.15g`, strings are unquoted, `nil`/`true`/`false`
+as-is, other values via `tostring`. The default sink is stderr and the default
+level is `info`; lines are flushed immediately. `log.error` does **not** raise
+an error.
+
+## `fs` — filesystem helpers
+
+Paths are ordinary strings; both `/` and `\` are accepted as separators on
+Windows. Mutating helpers return booleans (`true` on success) unless noted;
+query helpers raise clean errors when a required path is missing.
+
+| Function | Notes |
+|---|---|
+| `fs.join(a, b, ...)` | joins path components with `/`, collapsing duplicate separators and skipping empty components (always concatenates; it does not discard earlier components for absolute later ones) |
+| `fs.basename(p)` / `fs.dirname(p)` / `fs.ext(p)` | path parts; `ext` includes the dot (`.gz`), `""` when there is no extension (dotfiles like `.hidden` have none), `dirname("a") == "."` |
+| `fs.abspath(p)` | absolute path (`GetFullPathNameA` on Windows, `realpath`/cwd join on POSIX) |
+| `fs.exists(p)`, `fs.is_file(p)`, `fs.is_dir(p)`, `fs.is_symlink(p)` | boolean queries (`is_symlink` uses `lstat`; symlinks to files report true for `is_file`) |
+| `fs.size(p)` | size in bytes; errors if the path does not exist |
+| `fs.mkdir(p)` | create a single directory; `false` if it already exists or creation fails |
+| `fs.makedirs(p)` | create `p` and any missing parents; `true` if the directory exists afterward |
+| `fs.remove(p)` | recursive remove of a file, symlink or directory tree; `false` if `p` does not exist or removal fails (symlinks are unlinked, never followed) |
+| `fs.copy(src, dst)` | copies a file or recursively copies a directory tree; copying a file into an existing directory places it at `dst/basename(src)`; symlinks are recreated on POSIX and unsupported on Windows (`false`) |
+| `fs.rename(src, dst)` | atomic replace-on-same-volume rename (`MoveFileExA(..., MOVEFILE_REPLACE_EXISTING)` on Windows, `rename` on POSIX) |
+| `fs.atomic_write(path, data)` | writes to `path.lutmp.<rand>` in the same directory, flushes/closes, then atomically renames over `path`; returns boolean (non-string `data` is formatted like `log` values) |
+| `fs.listdir(p)` | sorted array table of entry names; errors if `p` cannot be opened as a directory |
+| `fs.walk(root)` | sorted array table of every entry below `root` as `/`-separated relative paths (files and directories, recursive; symlinked directories are listed but not descended into) |
+| `fs.temp_file([prefix])` | creates a unique empty temporary file and returns its path (uses `GetTempFileNameA` on Windows, `$TMPDIR`/`/tmp` + `mkstemp` on POSIX) |
+| `fs.temp_dir([prefix])` | creates a unique temporary directory and returns its path |
+| `fs.symlink(target, link)` | creates a file symlink (POSIX `symlink()`, Windows `CreateSymbolicLinkA`; returns `false` if unavailable or privileges are missing) |
+| `fs.watch(dir)` | returns a polling watcher handle (`type(w) == "watcher"`) holding a snapshot of the tree |
+| `fs.watch_poll(w)` | rescans the tree and returns an array table of changes since the previous poll: `{path = <relative>, kind = "created"|"modified"|"deleted"}` sorted by path; updates the snapshot |
+| `fs.watch_close(w)` | frees the watcher snapshot; later polls raise `fs.watch_poll: watcher is closed` |
+
+The polling watcher compares size and mtime (nanosecond precision on POSIX,
+100 ns FILETIME resolution on Windows) of every entry, so content changes that
+preserve both size and timestamp are not reported. `fs.watch_poll` itself
+blocks while scanning; combine it with `thread.sleep` in a loop.
+
+## `test` — Lu-level test framework (prelude)
+
+The `test` namespace is implemented in Lu as a prelude that is injected only
+into programs mentioning `test` (like the vector/matrix prelude). Tests are
+registered at top level and executed by `test.run()`; failures are caught with
+`pcall`, reported, and do not stop the process. Output is deterministic:
+
+```
+PASS suite > adds
+FAIL suite > subtracts
+  "expected 2 to be 3"
+test: 1 passed, 1 failed, 2 total
+```
+
+| Function | Notes |
+|---|---|
+| `test.describe(name, fn)` | groups tests registered by `fn` under `name` (nested names join with `" > "`); hooks registered inside apply to tests defined in that block |
+| `test.it(name, fn)`, `test.test(name, fn)` | register a test |
+| `test.before(fn)`, `test.after(fn)` | per-test hooks inside `describe` (run before/after each test in the block; after hooks run in reverse order even when the test fails); hook errors fail the test (`"..."` message) |
+| `test.setup(fn)`, `test.teardown(fn)` | hooks run once before the first test / after the last test of `test.run()` |
+| `test.expect(v)` | returns an expectation object with methods: `to_be(x)`, `to_equal(x)`, `not_to_be(x)`, `to_be_truthy()`, `to_be_falsy()`, `to_be_nil()`, `to_contain(x)` (substring for strings, array value for tables), `to_be_close(x [, eps])` (default `eps = 1e-9`). Each returns the expectation for chaining and raises an assertion error on failure |
+| `test.ok(cond [, msg])`, `test.eq(a, b [, msg])`, `test.neq(a, b [, msg])` | simple assertions; failures raise with the optional message plus formatted values |
+| `test.raises(fn [, substr])` | asserts that `fn()` raises an error (and, when `substr` is given, that the formatted error contains it); returns the error value |
+| `test.run()` | runs setup hooks, every registered test with its hooks, and teardown hooks; prints `PASS`/`FAIL` lines and the summary; returns `{passed, failed, total, failures}` where each failure is `{name, error}` |
+| `test.reset()` | clears registered tests, hooks and prefixes |
+| `test.benchmark(name, fn [, iterations])` | calls `fn(i)` for `i = 1..n` (default 1000), measures CPU time with `os.clock()`, prints `benchmark <name>: <n> iterations in <ms> ms (<ns>/op)` and returns `{name, iterations, seconds, ms, ns_per_op}` |
+
+Values in assertion messages are formatted with `string.format("%q", v)` for
+strings/numbers/booleans/nil and by type name otherwise (`1` prints as `1`,
+`"a"` as `"a"`). Like all preludes, `test` is a global table: declare tests
+before calling `test.run()`. Handlers are ordinary Lu closures, so they can
+capture locals and state.
+
+## `argparse` — argument parsing (prelude)
+
+Also implemented as an injectable Lu prelude. `argparse.new(name,
+description)` returns a parser object with prototype `argparse`; methods
+return the parser for chaining.
+
+| Method | Notes |
+|---|---|
+| `p:flag(short, long, help)` | boolean flag (e.g. `p:flag("-v", "--verbose", "verbose output")`; either name may be `nil`); result field is the long name (or short if no long) without leading dashes and with `-` replaced by `_`; absent flags are `false` |
+| `p:option(short, long, default, help)` | value-taking option (`-o VALUE`, `--output VALUE`, `--output=VALUE`, attached short `-oVALUE`); result defaults to `default` (`nil` when omitted) |
+| `p:positional(name, help [, required])` | positional argument consumed in declaration order (`required` defaults to `true`; optional positionals are `nil` when absent); field name derived like options |
+| `p:parse([args])` | parses an array of argument strings (default: `os.args()` skipping `argv[0]`) and returns a result table; `--` ends option parsing; `-h`/`--help` (unless declared) raises an error containing the help text; unknown options, missing values, missing required positionals and extra positionals raise errors whose message includes the usage line |
+| `p:usage()` | `Usage: <name> [options] <input> [extra]` line (positional names in `<>` when required and `[]` when optional) |
+| `p:help()` | full help text with description, `Options:` (including implicit `-h, --help`) and `Arguments:` sections |
+
+`p:parse` errors are ordinary Lu errors, so CLI-style handling is
+`local ok, err = pcall(function() return p:parse() end)` or by letting the
+error terminate the program with the usage message on stderr. The parser is
+strict: option values are always strings, flags are booleans, and unknown
+tokens raise instead of being ignored.
+
+## Optional SDL3 binding (`lib/sdl3.lu`)
+
+`lib/sdl3.lu` is an optional Lu module (not built into the compiler or
+runtime) that wraps a useful subset of SDL3 through `ffi.load`/`ffi.sym`/
+`ffi.call`. SDL3 is **not** needed to build or test Lu; programs that never
+`require("sdl3")` are unaffected. `require("sdl3")` searches the project root,
+`<root>/lib`, `<exe-dir>/lib` and `LU_PATH` entries.
+
+- If SDL3 is not installed, `require("sdl3")` raises:
+  `sdl3: SDL3 library not found (install SDL3 or set SDL3_LIBRARY to the SDL3 shared library path); this module is optional and only needed for graphical programs`.
+- If the library loads but a required symbol is missing, it raises
+  `sdl3: required SDL3 symbol '<name>' was not found ...`.
+- Library candidates: `SDL3_LIBRARY` env var, then `SDL3.dll`/`SDL3`
+  (Windows), `libSDL3.dylib`/Homebrew paths (macOS), `libSDL3.so.0`/
+  `libSDL3.so` (Linux).
+
+API (handles are opaque integers, `0` means failure/NULL):
+
+| Function | SDL3 call |
+|---|---|
+| `sdl3.init([flags])` / `sdl3.quit()` | `SDL_Init` (default `INIT_VIDEO + INIT_AUDIO`) / `SDL_Quit`; init raises with `SDL_GetError()` on failure |
+| `sdl3.create_window(title, w, h [, flags])` / `sdl3.destroy_window(win)` | `SDL_CreateWindow` / `SDL_DestroyWindow` |
+| `sdl3.create_renderer(win)` / `sdl3.destroy_renderer(ren)` | `SDL_CreateRenderer` / `SDL_DestroyRenderer` |
+| `sdl3.set_draw_color(ren, r, g, b [, a])` | `SDL_SetRenderDrawColor` (alpha defaults to 255) |
+| `sdl3.render_clear(ren)`, `sdl3.render_present(ren)` | `SDL_RenderClear`, `SDL_RenderPresent` |
+| `sdl3.render_fill_rect(ren, x, y, w, h)` | builds an `SDL_FRect` (4 floats) in native memory and calls `SDL_RenderFillRect` |
+| `sdl3.poll_event()`, `sdl3.poll_events()` | `SDL_PollEvent` into a preallocated 128-byte `SDL_Event`; returns `nil` or `{type=..., name="quit"|"key_down"|"key_up"|"other", scancode=..., key=..., down=...}` (event array for `poll_events`) |
+| `sdl3.wait_event()` | `SDL_WaitEvent` (same event table shape) |
+| `sdl3.key_down(scancode)` | `SDL_GetKeyboardState` polled without callbacks |
+| `sdl3.mouse_state()` | `SDL_GetMouseState` → `{x, y, buttons}` (float coordinates) |
+| `sdl3.audio_open([freq [, channels [, format]]])` | `SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL)` (defaults 44100 Hz, 2 channels, `AUDIO_S16LE`) |
+| `sdl3.audio_resume(stream)`, `sdl3.audio_pause(stream)`, `sdl3.audio_close(stream)` | `SDL_ResumeAudioStreamDevice`, `SDL_PauseAudioStreamDevice`, `SDL_DestroyAudioStream` |
+| `sdl3.audio_queue(stream, data)` | `SDL_PutAudioStreamData(stream, data, #data)` for a PCM byte string |
+| `sdl3.delay(ms)`, `sdl3.ticks()`, `sdl3.get_error()` | `SDL_Delay`, `SDL_GetTicks`, `SDL_GetError` |
+| constants | `INIT_*`, `WINDOW_*` (FULLSCREEN/HIDDEN/BORDERLESS/RESIZABLE), `EVENT_QUIT`/`EVENT_KEY_DOWN`/`EVENT_KEY_UP`, `AUDIO_U8`/`AUDIO_S16LE`/`AUDIO_S32LE`/`AUDIO_F32LE`, `sdl3.scancode.{A..Z,D0..D9,RETURN,ESCAPE,BACKSPACE,TAB,SPACE,LEFT,RIGHT,UP,DOWN}` |
+
+Limitations: events are polled only (no FFI callbacks); `SDL_Event` parsing
+reads the type at offset 0 and, for key events, best-effort `scancode` (offset
+28) / `key` (offset 32) fields of SDL3's `SDL_KeyboardEvent` layout; only the
+documented functions are bound; audio uses SDL3's stream API; there is no
+window surface/vulkan/GPU binding. Tested only on the missing-library error
+path in CI (SDL3 is not required to build or test Lu).

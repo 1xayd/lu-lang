@@ -56,13 +56,23 @@
   return limit and uncaught-error regressions) and
   `codegen/round4_pcall_resolve_test.go` (builtin recognition, arity,
   non-function acceptance, return-shape expansion and shadowing).
-- Round-5 coverage lives in `round5_integration_test.go` (defer on uncaught
-  errors, FFI callbacks with a compiled C helper shared library, the
-  `lucc embed` C host API compiled and run as a native C host, and the package
-  manager CLI end to end) and `codegen/round5_packages_test.go` (semver
-  constraints, manifest parse/format/validation, deterministic lock formatting,
-  path and local-git dependency installation, cycles/conflicts/missing deps,
-  and `lucc add`/`remove` library operations).
+- Round-5 language/tooling coverage lives in `round5_integration_test.go`
+  (defer on uncaught errors, FFI callbacks with a compiled C helper shared
+  library, the `lucc embed` C host API compiled and run as a native C host, and
+  the package manager CLI end to end) and `codegen/round5_packages_test.go`
+  (semver constraints, manifest parse/format/validation, deterministic lock
+  formatting, path and local-git dependency installation, cycles/conflicts/
+  missing deps, and `lucc add`/`remove` library operations).
+- Round-5 standard-library coverage lives in `codegen/round5_stdlib_test.go`
+  (utf8, Lua patterns, JSON, gzip/zlib/DEFLATE compression, TCP/UDP/HTTP
+  loopback networking, random/date/log, filesystem helpers, test/argparse
+  preludes, compile-time arity/namespace diagnostics and an all-builtins C
+  emit-type syntax check) and `r5_stdlib_test.go` (CLI project build with
+  argparse using real process arguments, module search via `<root>/lib` and
+  `LU_PATH`, the optional `lib/sdl3.lu` missing-library error path, and the
+  test prelude through `lucc run`). `tests/26_defer.lu` / `tests/27_coroutines.lu`
+  cover cleanup/coroutines and `tests/26_round5_stdlib.lu` smoke-tests the new
+  namespaces.
 - `tests/perf/` holds performance microbenchmarks that are not part of the
   output-check test suite:
   - `loop10m.lu` — used by `TestLoop10MPerformance` / `BenchmarkLoop10M`
