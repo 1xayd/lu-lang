@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"bytes"
@@ -243,4 +243,3 @@ print(ffi.sym(lib, "GetTickCount64"))
 		t.Fatalf("fallback executable missing: %v", err)
 	}
 }
-

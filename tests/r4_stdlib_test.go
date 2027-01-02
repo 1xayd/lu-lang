@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"os"
@@ -86,4 +86,3 @@ print(okh, string.starts_with(eh, "Usage: solo"))
 		t.Fatalf("raw C compiler error leaked:\n%s", errBad)
 	}
 }
-

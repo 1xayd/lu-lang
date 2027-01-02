@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"os"
@@ -636,4 +636,3 @@ return M
 		t.Fatalf("main semantic error lacks file context:\n%s", errb)
 	}
 }
-

@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"bytes"
@@ -284,4 +284,3 @@ func TestRound3A3ProjectModuleChunkTracebackName(t *testing.T) {
 		t.Fatalf("unexpected module traceback: %s", stderr)
 	}
 }
-

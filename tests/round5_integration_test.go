@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"os"
@@ -487,4 +487,3 @@ func TestPackageManagerCLIEndToEnd(t *testing.T) {
 		t.Errorf("removed package directory still present (err=%v)", err)
 	}
 }
-

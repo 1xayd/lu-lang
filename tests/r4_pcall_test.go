@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"bytes"
@@ -294,4 +294,3 @@ print("after")
 		t.Fatalf("uncaught error did not stop execution; stdout=%q", stdout)
 	}
 }
-

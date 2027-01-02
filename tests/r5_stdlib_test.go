@@ -1,4 +1,4 @@
-﻿package tests
+package tests
 
 import (
 	"bytes"
@@ -153,4 +153,3 @@ func TestRound5ArityErrorLine(t *testing.T) {
 		t.Fatalf("unexpected diagnostic:\n%s", errb)
 	}
 }
-
