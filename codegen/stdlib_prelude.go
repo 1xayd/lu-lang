@@ -76,18 +76,13 @@ function test.it(name, fn)
   if test._prefix ~= "" then
     full = test._prefix .. " > " .. name
   end
-  local befores = {}
-  local afters = {}
+  -- Keep references to the enclosing describe frames so hooks registered
+  -- later in the same block still apply to tests defined earlier.
+  local frames = {}
   for i = 1, #test._stack do
-    local fr = test._stack[i]
-    for j = 1, #fr.befores do
-      table.insert(befores, fr.befores[j])
-    end
-    for j = 1, #fr.afters do
-      table.insert(afters, fr.afters[j])
-    end
+    frames[i] = test._stack[i]
   end
-  table.insert(test._tests, { name = full, fn = fn, befores = befores, afters = afters })
+  table.insert(test._tests, { name = full, fn = fn, frames = frames })
 end
 
 function test.test(name, fn)
@@ -202,47 +197,72 @@ function test.run()
   local passed = 0
   local failed = 0
   local failures = {}
+  local setupErr = nil
   for i = 1, #test._setups do
     local ok, err = pcall(test._setups[i])
     if not ok then
+      setupErr = err
       print("SETUP FAILED: " .. test_fmt(err))
-      return { passed = 0, failed = 0, total = 0, failures = failures, error = err }
+      break
     end
   end
-  for i = 1, #test._tests do
-    local rec = test._tests[i]
-    local terr = nil
-    for j = 1, #rec.befores do
-      local ok, err = pcall(rec.befores[j])
-      if not ok then
-        terr = err
-        break
+  if setupErr ~= nil then
+    failed = failed + 1
+    table.insert(failures, { name = "setup", error = setupErr })
+  else
+    for i = 1, #test._tests do
+      local rec = test._tests[i]
+      local befores = {}
+      local afters = {}
+      local frames = rec.frames or {}
+      for fi = 1, #frames do
+        local fr = frames[fi]
+        for j = 1, #fr.befores do
+          table.insert(befores, fr.befores[j])
+        end
+        for j = 1, #fr.afters do
+          table.insert(afters, fr.afters[j])
+        end
       end
-    end
-    if terr == nil then
-      local ok, err = pcall(rec.fn)
-      if not ok then
-        terr = err
+      local terr = nil
+      for j = 1, #befores do
+        local ok, err = pcall(befores[j])
+        if not ok then
+          terr = err
+          break
+        end
       end
-    end
-    for j = #rec.afters, 1, -1 do
-      local ok, err = pcall(rec.afters[j])
-      if not ok and terr == nil then
-        terr = err
+      if terr == nil then
+        local ok, err = pcall(rec.fn)
+        if not ok then
+          terr = err
+        end
       end
-    end
-    if terr == nil then
-      passed = passed + 1
-      print("PASS " .. rec.name)
-    else
-      failed = failed + 1
-      print("FAIL " .. rec.name)
-      print("  " .. test_fmt(terr))
-      table.insert(failures, { name = rec.name, error = terr })
+      for j = #afters, 1, -1 do
+        local ok, err = pcall(afters[j])
+        if not ok and terr == nil then
+          terr = err
+        end
+      end
+      if terr == nil then
+        passed = passed + 1
+        print("PASS " .. rec.name)
+      else
+        failed = failed + 1
+        print("FAIL " .. rec.name)
+        print("  " .. test_fmt(terr))
+        table.insert(failures, { name = rec.name, error = terr })
+      end
     end
   end
   for i = 1, #test._teardowns do
-    pcall(test._teardowns[i])
+    local ok, err = pcall(test._teardowns[i])
+    if not ok then
+      failed = failed + 1
+      print("FAIL teardown")
+      print("  " .. test_fmt(err))
+      table.insert(failures, { name = "teardown", error = err })
+    end
   end
   print(string.format("test: %d passed, %d failed, %d total", passed, failed, passed + failed))
   return { passed = passed, failed = failed, total = passed + failed, failures = failures }
@@ -381,22 +401,38 @@ function argparse:help()
     table.insert(lines, "")
     table.insert(lines, self._desc)
   end
-  if #self._flags + #self._options > 0 then
-    table.insert(lines, "")
-    table.insert(lines, "Options:")
+  local has_h = false
+  local has_help = false
+  for i = 1, #self._flags do
+    local f = self._flags[i]
+    if f.short == "-h" or f.long == "-h" then has_h = true end
+    if f.short == "--help" or f.long == "--help" then has_help = true end
+  end
+  for i = 1, #self._options do
+    local o = self._options[i]
+    if o.short == "-h" or o.long == "-h" then has_h = true end
+    if o.short == "--help" or o.long == "--help" then has_help = true end
+  end
+  table.insert(lines, "")
+  table.insert(lines, "Options:")
+  if not has_h and not has_help then
     table.insert(lines, "  -h, --help  show this help message")
-    for i = 1, #self._flags do
-      local f = self._flags[i]
-      table.insert(lines, "  " .. argparse_two_names(f.short, f.long) .. "  " .. f.help)
+  elseif has_h and not has_help then
+    table.insert(lines, "      --help  show this help message")
+  elseif not has_h and has_help then
+    table.insert(lines, "  -h          show this help message")
+  end
+  for i = 1, #self._flags do
+    local f = self._flags[i]
+    table.insert(lines, "  " .. argparse_two_names(f.short, f.long) .. "  " .. f.help)
+  end
+  for i = 1, #self._options do
+    local o = self._options[i]
+    local line = "  " .. argparse_two_names(o.short, o.long) .. " <value>  " .. o.help
+    if o.default ~= nil then
+      line = line .. " (default: " .. argparse_fmt(o.default) .. ")"
     end
-    for i = 1, #self._options do
-      local o = self._options[i]
-      local line = "  " .. argparse_two_names(o.short, o.long) .. " <value>  " .. o.help
-      if o.default ~= nil then
-        line = line .. " (default: " .. argparse_fmt(o.default) .. ")"
-      end
-      table.insert(lines, line)
-    end
+    table.insert(lines, line)
   end
   if #self._positionals > 0 then
     table.insert(lines, "")
@@ -445,18 +481,6 @@ function argparse:parse(args)
       result[self._positionals[posIndex].field] = tok
     elseif tok == "--" then
       onlyPos = true
-    elseif tok == "-h" or tok == "--help" then
-      local handled = false
-      for j = 1, #self._flags do
-        local f = self._flags[j]
-        if f.short == tok or f.long == tok then
-          handled = true
-          result[f.field] = true
-        end
-      end
-      if not handled then
-        error(self:help())
-      end
     elseif string.starts_with(tok, "-") and #tok > 1 then
       local eq = string.find(tok, "=")
       local name = tok
@@ -469,6 +493,9 @@ function argparse:parse(args)
       for j = 1, #self._flags do
         local f = self._flags[j]
         if f.short == name or f.long == name then
+          if inlineVal ~= nil then
+            error("argparse: flag " .. name .. " does not take a value\n" .. argparse_usage(self))
+          end
           result[f.field] = true
           matched = true
           break
@@ -505,6 +532,11 @@ function argparse:parse(args)
         end
       end
       if not matched then
+        -- Implicit help applies only when -h/--help was not declared as a
+        -- flag or option (declared aliases were handled above).
+        if inlineVal == nil and (tok == "-h" or tok == "--help") then
+          error(self:help())
+        end
         error("argparse: unknown option " .. name .. "\n" .. argparse_usage(self))
       end
     else

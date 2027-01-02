@@ -1,13 +1,18 @@
 # Lu Standard Library
 
-Builtins are resolved at compile time. Unknown arguments cause runtime errors
-when they reach dynamic helpers; statically invalid operations are rejected
-during compilation/type inference. Call arguments follow Lua expansion rules
-for every builtin: only the last argument expands if it yields multiple
-values (e.g. `math.max(table.unpack(t))`, `string.char(...)`, `io.write(f, ...)`,
-`table.insert(t, ...)`, `ffi.call*`); fixed-arity builtins evaluate expanded
-extra values for side effects and ignore the extras. More than 64 fixed or
-expanded arguments raise `runtime error: too many arguments (limit 64)`.
+Builtins are resolved at compile time. Statically known wrong-type arguments
+to both core and round-5 namespace builtins (for example `utf8.len(123)`,
+`string.match("a", 1)`, `json.encode_pretty({1}, "x")`) are rejected during
+type inference with a clean `type error: <builtin> argument N must be ...`
+diagnostic instead of reaching the C compiler. Unknown/dynamic arguments cause
+runtime errors when they reach dynamic helpers; statically invalid operations
+are rejected during compilation/type inference. Call arguments follow Lua
+expansion rules for every builtin: only the last argument expands if it yields
+multiple values (e.g. `math.max(table.unpack(t))`, `string.char(...)`,
+`io.write(f, ...)`, `table.insert(t, ...)`, `ffi.call*`); fixed-arity builtins
+evaluate expanded extra values for side effects and ignore the extras. More
+than 64 fixed or expanded arguments raise
+`runtime error: too many arguments (limit 64)`.
 
 ## Core builtins
 
@@ -427,7 +432,7 @@ clean, catchable errors on invalid input.
 | `utf8.sub(s, i [, j])` | code-point substring `i..j` (1-based, negative indices count from the end, defaults `j = utf8.len(s)`) |
 | `utf8.codepoint(s [, i])` | code point at code-point index `i` (default 1; negative allowed); errors on invalid UTF-8 or out-of-range index |
 | `utf8.char(cp, ...)` | encodes integer code points (0..0x10FFFF, excluding surrogates) into a string; invalid code points error |
-| `utf8.upper(s)`, `utf8.lower(s)` | Unicode-aware case mapping for ASCII, Latin-1 Supplement, Latin Extended-A, Greek and Cyrillic; other characters pass through unchanged (`ß` has no uppercase expansion; `İ` lowercases to `i` + U+0307) |
+| `utf8.upper(s)`, `utf8.lower(s)` | Unicode-aware case mapping for ASCII, Latin-1 Supplement, Latin Extended-A, Greek and Cyrillic; other characters and invalid UTF-8 bytes pass through unchanged (`ß` has no uppercase expansion; `İ` lowercases to `i` + U+0307) |
 | `utf8.valid(s)` | boolean: true when `s` is well-formed UTF-8 |
 | `utf8.chars(s)` | array table of per-character substrings (usable with `ipairs`) |
 | `utf8.codepoints(s)` | array table of code-point integers |
@@ -439,7 +444,10 @@ Normalization is a **documented limited implementation** (not full Unicode
 tables): canonical decomposition/composition covers Latin-1 Supplement, Latin
 Extended-A, accented Greek and common accented Cyrillic letters, with canonical
 ordering of the combining marks U+0300–U+036F (class 230 before/after U+0327,
-U+0328 class 202). `NFKC`/`NFKD` additionally fold fullwidth ASCII
+U+0328 class 202). Composition follows canonical blocking rules: a combining
+mark composes with the preceding starter only when no intervening mark has an
+equal or higher combining class, so `a` + cedilla + acute normalizes to
+`á` + cedilla. `NFKC`/`NFKD` additionally fold fullwidth ASCII
 (U+FF01–U+FF5E), no-break/common spaces, U+2010–U+2015 hyphens, and the `ﬁ`/
 `ﬂ` ligatures. Characters outside these ranges pass through unchanged.
 
@@ -458,8 +466,9 @@ language) are implemented in the runtime:
 - **Classes:** `.` (any byte), `%a` letter, `%c` control, `%d` digit, `%g`
   printable non-space, `%l` lower, `%p` punctuation, `%s` space, `%u` upper,
   `%w` alphanumeric, `%x` hex digit, `%z` zero byte. Uppercase letters are the
-  complements (`%D`, `%S`, ...). `%` followed by a non-alphanumeric escapes
-  that character (`%.`, `%%`, `%+`, ...).
+  complements (`%D` = non-digit, `%S` = non-space, `%W` = non-alphanumeric,
+  ...), both outside and inside `[...]` sets; `%` followed by a
+  non-alphanumeric escapes that character (`%.`, `%%`, `%+`, ...).
 - **Sets:** `[...]` with ranges (`[a-z]`), negation (`[^...]`), and classes
   inside sets (`[%d%s]`).
 - **Quantifiers:** `*` (0+, greedy), `+` (1+, greedy), `-` (0+, lazy), `?`
@@ -486,10 +495,14 @@ Semantics:
   literal `%`; any other `%` usage raises an error.
 - **Table:** looked up with the first capture (or the whole match when there
   are no captures). A `nil` or `false` value keeps the original match;
-  strings/numbers are inserted converted to text.
-- **Function:** called with the captures (or the whole match). Returning `nil`
-  or `false` keeps the original match; returning a boolean, table or function
-  raises an error.
+  strings and numbers are inserted converted to text (numbers use natural
+  formatting, e.g. `5`, not `5.000000`); any other value raises
+  `invalid replacement value (a ...)`.
+- **Function:** called with the captures (or the whole match), up to all 32
+  captures. Returning `nil` or `false` keeps the original match; returning a
+  string or number inserts it; returning a boolean `true`, table or function
+  raises `invalid replacement value (a ...)`.
+- **Number:** a numeric replacement is formatted naturally (`5`, `1.5`).
 
 The whole pattern is matched at each position; a leading `^` restricts the
 attempt to the start position and `.` matches newline bytes (`\n` included).
@@ -505,7 +518,7 @@ catchable runtime errors such as `malformed pattern (ends with '%')`,
 | Function | Notes |
 |---|---|
 | `json.encode(v)` | compact JSON text; accepts `nil` (`null`), booleans, integers, floats, strings, and tables. Non-finite floats, cyclic tables, functions and other unsupported values raise clean errors. |
-| `json.encode_pretty(v [, indent])` | pretty-printed JSON (2-space indent by default; `indent` is accepted for API symmetry and clamped to 0..16) |
+| `json.encode_pretty(v [, indent])` | pretty-printed JSON; `indent` is the number of spaces per nesting level (default 2, clamped to 0..16; `0` emits line breaks without indentation) |
 | `json.decode(s)` | parses JSON text into `nil`/boolean/integer-or-float/string/table; malformed input, trailing data, invalid escapes, lone surrogates and deeply nested input (>256) raise `json.decode: ... at position N` |
 
 Encoding rules:
@@ -519,7 +532,10 @@ Encoding rules:
   arrays. Empty tables encode as `{}`. All other tables encode as objects:
   array indices become `"1".."N"` keys, hash keys must be strings (integer,
   float and boolean keys are converted to text), and keys are sorted
-  lexicographically so output is deterministic.
+  lexicographically so output is deterministic. If two distinct table keys
+  serialize to the same JSON key (for example integer `1` and string `"1"`),
+  encoding raises `json.encode: duplicate object key` instead of emitting
+  duplicate keys.
 - Immutable value nesting is limited to 256 levels; cycles are detected and
   reported (`json.encode: cannot encode cyclic table`).
 
@@ -562,9 +578,9 @@ sockets automatically — call `net.close(s)` (idempotent).
 
 | Function | Notes |
 |---|---|
-| `net.tcp_listen(host, port [, backlog])` | creates a listening socket bound to `host` (empty or `""` = all interfaces; `"127.0.0.1"`, `"0.0.0.0"`, `"::1"`, names) and `port` (`0` picks an ephemeral port; port may be an integer or numeric string). Default backlog 16 |
+| `net.tcp_listen(host, port [, backlog])` | creates a listening socket bound to `host` (empty or `""` = all interfaces, bound to the IPv4 wildcard `"0.0.0.0"` so IPv4 loopback clients connect; `"127.0.0.1"`, `"::1"`, names) and `port` (`0` picks an ephemeral port; port may be an integer or numeric string). Default backlog 16. `host` must be a string |
 | `net.tcp_accept(listener)` | blocks until a connection arrives; returns a connected socket |
-| `net.tcp_connect(host, port)` | connects to a TCP server; returns a connected socket |
+| `net.tcp_connect(host, port)` | connects to a TCP server (`host` must be a string; `""` means `"localhost"`); returns a connected socket |
 | `net.send(sock, data)` | writes all bytes of `data` (non-strings are formatted like `log` values); returns bytes sent |
 | `net.recv(sock [, maxlen])` | reads up to `maxlen` bytes (default 4096); returns `""` on orderly EOF, raises on timeout/errors (`net.recv: timeout`) |
 | `net.recv_exact(sock, n)` | reads exactly `n` bytes; returns `nil` if EOF occurs early |
@@ -573,10 +589,10 @@ sockets automatically — call `net.close(s)` (idempotent).
 | `net.address(sock)` | table `{host = "127.0.0.1", port = N}` for the local endpoint (works on listeners to learn the ephemeral port) |
 | `net.peer(sock)` | table `{host, port}` for the remote endpoint |
 | `net.resolve(host)` | first resolved IPv4 (else IPv6) address string, or `nil` |
-| `net.udp_bind(host, port)` | binds a UDP socket and returns it |
-| `net.udp_sendto(sock, host, port, data)` | sends one datagram; returns bytes sent |
+| `net.udp_bind(host, port)` | binds a UDP socket and returns it (`host` must be a string; `""` binds the IPv4 wildcard `"0.0.0.0"`) |
+| `net.udp_sendto(sock, host, port, data)` | sends one datagram; returns bytes sent (`host` must be a string) |
 | `net.udp_recvfrom(sock [, maxlen])` | blocks for a datagram; returns `{data = "...", host = "...", port = N}` |
-| `net.udp_connect(host, port)` | creates a connected UDP socket |
+| `net.udp_connect(host, port)` | creates a connected UDP socket (`host` must be a string) |
 | `net.udp_send(sock, data)` / `net.udp_recv(sock [, maxlen])` | send/receive on a connected UDP socket (same as `net.send`/`net.recv`) |
 
 Servers typically run in a worker thread:
@@ -603,8 +619,16 @@ net.close(srv)
 Plain HTTP only (`http://`); HTTPS raises `http: https is not supported (no
 TLS support)`. Requests are sent with `Connection: close` and the response is
 read until the server closes the connection. Response bodies are handled for
-both `Content-Length` and `Transfer-Encoding: chunked`. Errors (bad URL,
-connection failure, timeout) are catchable runtime errors.
+both `Content-Length` and `Transfer-Encoding: chunked`; a truncated or
+malformed chunked body raises `http: truncated chunked response body` /
+`http: malformed chunked response body`. A URL with a query but no path is
+sent in origin form (`GET /?x=1`), and IPv6 hosts are bracketed in the `Host`
+header (`Host: [::1]:8080`). URLs containing ASCII control bytes or spaces,
+methods that are not valid tokens, invalid header names/values (including raw
+CR/LF), or malformed ports raise `http: ...` errors before any request is
+sent. A connection reset while reading raises a catchable `http: connection
+reset (error N)` error. Errors (bad URL, connection failure, timeout, reset)
+are catchable runtime errors.
 
 | Function | Result |
 |---|---|
@@ -645,9 +669,9 @@ that needs an independent stream.
 | `date.format(fmt [, epoch])` | local-time `strftime` formatting of `epoch` (default now), up to 4095 result bytes |
 | `date.utc(fmt [, epoch])` | same in UTC |
 | `date.parts([epoch [, utc]])` | table `{year, month(1-12), day, hour, min, sec, wday(1=Sunday..7), yday(1-based), isdst, epoch}`; `utc` defaults to `false` |
-| `date.from_parts(tbl [, utc])` | epoch seconds from a parts-like table (`year`, `month`, `day` required; `hour`, `min`, `sec` default 0; optional `isdst`); local time via `mktime`, or UTC via pure civil-date arithmetic |
+| `date.from_parts(tbl [, utc])` | epoch seconds from a parts-like table (`year`, `month`, `day` required; `hour`, `min`, `sec` default 0; optional `isdst`); local time via `mktime`, or UTC via pure civil-date arithmetic. Fields are read as 64-bit integers and range-checked before use: `year` in `-9999..9999`, `month` 1..12, `day` valid for the month/leap year, `hour` 0..23, `min` 0..59, `sec` 0..60; out-of-range values raise `date.from_parts: ...` |
 | `date.iso8601([epoch])` | UTC `"YYYY-MM-DDTHH:MM:SSZ"` (default now) |
-| `date.parse(s)` | parses `"YYYY-MM-DD"` optionally followed by `T`/`t`/space and `"HH:MM"`, optional `":SS"`, optional fractional seconds, and optional `Z` or `±HH:MM` offset (no offset = UTC); returns epoch seconds; malformed input raises `date.parse: ...` |
+| `date.parse(s)` | parses `"YYYY-MM-DD"` optionally followed by `T`/`t`/space and `"HH:MM"`, optional `":SS"`, optional fractional seconds, and optional `Z` or `±HH:MM`/`±HHMM` offset (no offset = UTC); returns epoch seconds. Calendar dates are validated against the month/leap year, offsets require hours `0..23` and minutes `0..59`, and a trailing `:` or stray characters raise `date.parse: ...` |
 
 `os.date(fmt [, epoch])` is equivalent to `date.format` but a leading `!` in
 `fmt` switches to UTC; `os.difftime(a, b)` returns `a - b` as a float.
@@ -679,22 +703,22 @@ query helpers raise clean errors when a required path is missing.
 
 | Function | Notes |
 |---|---|
-| `fs.join(a, b, ...)` | joins path components with `/`, collapsing duplicate separators and skipping empty components (always concatenates; it does not discard earlier components for absolute later ones) |
-| `fs.basename(p)` / `fs.dirname(p)` / `fs.ext(p)` | path parts; `ext` includes the dot (`.gz`), `""` when there is no extension (dotfiles like `.hidden` have none), `dirname("a") == "."` |
+| `fs.join(a, b, ...)` | joins path components with `/`, collapsing every run of `/`/`\` separators (including inside components) and skipping empty components (always concatenates; it does not discard earlier components for absolute later ones; UNC `//` prefixes are collapsed to `/`) |
+| `fs.basename(p)` / `fs.dirname(p)` / `fs.ext(p)` | path parts; `ext` includes the dot (`.gz`), `""` when there is no extension (dotfiles like `.hidden` and whole components `.`/`..`/`...` have none), `dirname("a") == "."`. On Windows drive roots are handled: `basename("C:\") == ""`, `dirname("C:\") == "C:\"`, `dirname("C:\a") == "C:\"` |
 | `fs.abspath(p)` | absolute path (`GetFullPathNameA` on Windows, `realpath`/cwd join on POSIX) |
 | `fs.exists(p)`, `fs.is_file(p)`, `fs.is_dir(p)`, `fs.is_symlink(p)` | boolean queries (`is_symlink` uses `lstat`; symlinks to files report true for `is_file`) |
 | `fs.size(p)` | size in bytes; errors if the path does not exist |
 | `fs.mkdir(p)` | create a single directory; `false` if it already exists or creation fails |
 | `fs.makedirs(p)` | create `p` and any missing parents; `true` if the directory exists afterward |
 | `fs.remove(p)` | recursive remove of a file, symlink or directory tree; `false` if `p` does not exist or removal fails (symlinks are unlinked, never followed) |
-| `fs.copy(src, dst)` | copies a file or recursively copies a directory tree; copying a file into an existing directory places it at `dst/basename(src)`; symlinks are recreated on POSIX and unsupported on Windows (`false`) |
+| `fs.copy(src, dst)` | copies a file or recursively copies a directory tree; copying a file into an existing directory places it at `dst/basename(src)`; returns `false` without touching the source when `src` and `dst` resolve to the same file or directory (including hardlinks/symlinks) or when `dst` is inside the source directory tree; symlinks are recreated on POSIX and unsupported on Windows (`false`) |
 | `fs.rename(src, dst)` | atomic replace-on-same-volume rename (`MoveFileExA(..., MOVEFILE_REPLACE_EXISTING)` on Windows, `rename` on POSIX) |
 | `fs.atomic_write(path, data)` | writes to `path.lutmp.<rand>` in the same directory, flushes/closes, then atomically renames over `path`; returns boolean (non-string `data` is formatted like `log` values) |
-| `fs.listdir(p)` | sorted array table of entry names; errors if `p` cannot be opened as a directory |
+| `fs.listdir(p)` | sorted array table of entry names; errors if `p` cannot be opened as a directory (including `""` and, on Windows, paths containing `*`/`?`) |
 | `fs.walk(root)` | sorted array table of every entry below `root` as `/`-separated relative paths (files and directories, recursive; symlinked directories are listed but not descended into) |
 | `fs.temp_file([prefix])` | creates a unique empty temporary file and returns its path (uses `GetTempFileNameA` on Windows, `$TMPDIR`/`/tmp` + `mkstemp` on POSIX) |
 | `fs.temp_dir([prefix])` | creates a unique temporary directory and returns its path |
-| `fs.symlink(target, link)` | creates a file symlink (POSIX `symlink()`, Windows `CreateSymbolicLinkA`; returns `false` if unavailable or privileges are missing) |
+| `fs.symlink(target, link)` | creates a symlink at `link` pointing to `target` (POSIX `symlink(target, link)`, Windows `CreateSymbolicLinkA(link, target, flags)` with the directory flag when `target` is a directory; returns `false` if unavailable or privileges are missing) |
 | `fs.watch(dir)` | returns a polling watcher handle (`type(w) == "watcher"`) holding a snapshot of the tree |
 | `fs.watch_poll(w)` | rescans the tree and returns an array table of changes since the previous poll: `{path = <relative>, kind = "created"|"modified"|"deleted"}` sorted by path; updates the snapshot |
 | `fs.watch_close(w)` | frees the watcher snapshot; later polls raise `fs.watch_poll: watcher is closed` |
@@ -720,10 +744,10 @@ test: 1 passed, 1 failed, 2 total
 
 | Function | Notes |
 |---|---|
-| `test.describe(name, fn)` | groups tests registered by `fn` under `name` (nested names join with `" > "`); hooks registered inside apply to tests defined in that block |
-| `test.it(name, fn)`, `test.test(name, fn)` | register a test |
+| `test.describe(name, fn)` | groups tests registered by `fn` under `name` (nested names join with `" > "`); hooks registered anywhere in the block apply to every test in that block, even tests registered before the hook |
+| `test.it(name, fn)`, `test.test(name, fn)` | register a test (hooks are resolved from the enclosing blocks when `test.run()` executes) |
 | `test.before(fn)`, `test.after(fn)` | per-test hooks inside `describe` (run before/after each test in the block; after hooks run in reverse order even when the test fails); hook errors fail the test (`"..."` message) |
-| `test.setup(fn)`, `test.teardown(fn)` | hooks run once before the first test / after the last test of `test.run()` |
+| `test.setup(fn)`, `test.teardown(fn)` | hooks run once before the first test / after the last test of `test.run()`. A setup failure skips tests, is reported as a `setup` failure and counted, and teardown hooks still run; teardown failures are reported as `teardown` failures and counted |
 | `test.expect(v)` | returns an expectation object with methods: `to_be(x)`, `to_equal(x)`, `not_to_be(x)`, `to_be_truthy()`, `to_be_falsy()`, `to_be_nil()`, `to_contain(x)` (substring for strings, array value for tables), `to_be_close(x [, eps])` (default `eps = 1e-9`). Each returns the expectation for chaining and raises an assertion error on failure |
 | `test.ok(cond [, msg])`, `test.eq(a, b [, msg])`, `test.neq(a, b [, msg])` | simple assertions; failures raise with the optional message plus formatted values |
 | `test.raises(fn [, substr])` | asserts that `fn()` raises an error (and, when `substr` is given, that the formatted error contains it); returns the error value |
@@ -748,9 +772,9 @@ return the parser for chaining.
 | `p:flag(short, long, help)` | boolean flag (e.g. `p:flag("-v", "--verbose", "verbose output")`; either name may be `nil`); result field is the long name (or short if no long) without leading dashes and with `-` replaced by `_`; absent flags are `false` |
 | `p:option(short, long, default, help)` | value-taking option (`-o VALUE`, `--output VALUE`, `--output=VALUE`, attached short `-oVALUE`); result defaults to `default` (`nil` when omitted) |
 | `p:positional(name, help [, required])` | positional argument consumed in declaration order (`required` defaults to `true`; optional positionals are `nil` when absent); field name derived like options |
-| `p:parse([args])` | parses an array of argument strings (default: `os.args()` skipping `argv[0]`) and returns a result table; `--` ends option parsing; `-h`/`--help` (unless declared) raises an error containing the help text; unknown options, missing values, missing required positionals and extra positionals raise errors whose message includes the usage line |
+| `p:parse([args])` | parses an array of argument strings (default: `os.args()` skipping `argv[0]`) and returns a result table; `--` ends option parsing; `-h`/`--help` raises an error containing the help text unless that alias is declared as a flag or option (declared aliases are parsed normally); `--flag=value` on a boolean flag raises an error; unknown options, missing values, missing required positionals and extra positionals raise errors whose message includes the usage line |
 | `p:usage()` | `Usage: <name> [options] <input> [extra]` line (positional names in `<>` when required and `[]` when optional) |
-| `p:help()` | full help text with description, `Options:` (including implicit `-h, --help`) and `Arguments:` sections |
+| `p:help()` | full help text with description, an `Options:` section (always present, including the implicit `-h, --help`; the implicit entry is omitted for aliases the parser declared itself) and `Arguments:` |
 
 `p:parse` errors are ordinary Lu errors, so CLI-style handling is
 `local ok, err = pcall(function() return p:parse() end)` or by letting the
