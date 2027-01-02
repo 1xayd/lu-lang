@@ -89,8 +89,17 @@ Flags may appear before or after the source file.
   `LU_CACHE_DIR`, disable with `LU_NO_CACHE=1` or `-no-cache`). Keys include
   the cache version, generated C source (which embeds Lu source and options),
   target, artifact kind and `CC`, so edits to source, flags, compiler output or
-  `CC` miss the cache while unchanged repeat builds are copies. Cache writes are
-  atomic temp-file renames and failures are ignored. Project `build` generates
+  `CC` miss the cache while unchanged repeat builds are copies. Every entry is
+  wrapped in a magic/format-version/kind header with a SHA-256 payload digest;
+  a truncated, edited or kind-mismatched entry is treated as a miss (and
+  removed), so a corrupted cache can never be copied to an output or reported
+  as a successful build. Bytecode sources are still semantically checked even
+  on a cache hit. Cache writes are atomic temp-file renames and failures are
+  ignored. Project `build` generates
+  module C and compiles every module shared library plus the main executable
+  in parallel (up to `min(8, max(2, NumCPU))` compiler jobs); outputs are
+  printed in the stable module-then-executable order and failures are reported
+  in that order.
   module C and compiles every module shared library plus the main executable
   in parallel (up to `min(8, max(2, NumCPU))` compiler jobs); outputs are
   printed in the stable module-then-executable order and failures are reported

@@ -8,6 +8,11 @@ lucc embed app.lu -o embed_out            # produces embed_out/app.dll|libapp.so
 lucc embed myproject -o myproj_embed -debug
 ```
 
+For a `.lu` file input the `.lu` suffix is stripped before naming the library.
+For a directory input the full folder name is kept (only characters outside
+`[A-Za-z0-9_-]` become `_`), so `lucc embed my.mod` writes
+`my.mod_embed/my_mod.dll` rather than colliding with a separate `my` project.
+
 The embedded chunk is **precompiled** into the shared library: `lu_run` does
 not compile source at runtime, it executes the compiled top-level chunk (with
 all `require`d modules embedded). The library is self-contained (runtime, GC,
@@ -46,8 +51,11 @@ const char* lu_last_error(LuState* st);
 initializes the embedded runtime (GC, module registry, callback pool, string
 literals, static roots). Multiple states in the same loaded library share the
 same compiled globals; treat the runtime as a singleton and call `lu_run` once
-per process. `lu_state_free` only releases the handle; runtime globals and
-loaded FFI libraries stay alive until process exit.
+per process. If that shared top-level chunk fails, every later state (including
+states created after the failure) reports the same failure from `lu_run`
+instead of pretending the process-wide globals were initialized. `lu_state_free`
+only releases the handle; runtime globals and loaded FFI libraries stay alive
+until process exit.
 
 ### `lu_run`
 
@@ -56,7 +64,9 @@ Runs the embedded top-level chunk once.
 - returns `0` on success; calling it again after success is a no-op returning `0`;
 - returns `1` on an uncaught Lu error. The message is stored in the state and
   returned by `lu_last_error(st)`. Pending top-level `defer`s run during the
-  unwind before `lu_run` returns.
+  unwind before `lu_run` returns. A failed run does not leak call depth: later
+  states and (after a successful run) later `lu_call`s are unaffected by the
+  unwind.
 
 ### `lu_call`
 
@@ -66,9 +76,10 @@ Calls a **top-level global function** by name after `lu_run` succeeded.
 - On success, up to `retcap` results are written to `rets`; the return value is
   the total number of results (including results not written because `retcap`
   was too small). Multiple returns are supported.
-- On error (missing name, global is not a function, Lu error, bad marshalling),
-  `-1` is returned and `err` receives a NUL-terminated message truncated to
-  `errcap-1` (and `lu_last_error` is updated).
+- On error (missing name, global is not a function, Lu error, bad marshalling,
+  invalid argc/`argv`/`rets`), `-1` is returned and `err` receives a
+  NUL-terminated message truncated to `errcap-1`; `lu_last_error(st)` is updated
+  for every failure, including errors that happen before a Lu function runs.
 - Only global functions are reachable: declare them with `function name(...)`
   (or `name = function(...)`). Top-level `local function` bindings are private
   to the chunk.
@@ -80,7 +91,7 @@ Marshalling:
 | `LU_NIL` | `nil` | tag only |
 | `LU_INT` | integer | `u.i` |
 | `LU_FLOAT` | float | `u.f` |
-| `LU_BOOL` | boolean | `u.b`/`u.i` non-zero is true (use `u.b` when reading; the struct's union shares storage with `u.i`) |
+| `LU_BOOL` | boolean | `u.b` (canonical, 0 = false, non-zero = true; the upper bytes of the union are ignored) |
 | `LU_STRING` | string | `u.s` NUL-terminated bytes (embedded NULs truncate) |
 | `LU_POINTER` | pointer | `u.p` |
 

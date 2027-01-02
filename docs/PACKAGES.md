@@ -35,14 +35,28 @@ local-pkg = "../local-pkg"        # bare string = path dependency
 - `version = "..."` is an optional semantic-version constraint checked against
   the dependency's own `lu.project` `version`. If the dependency has no
   `version` while a constraint is given, resolution fails.
+- Source identity is the **resolved canonical location**, not the literal
+  relative spec. Path dependencies are made absolute, cleaned and
+  symlink-resolved; local git repositories are canonicalised the same way. Two
+  declarations of one dependency name that reach different directories
+  therefore conflict (`dependency name conflict for "a": path:../shared (-> ...)
+  vs path:../shared (-> ...)`), while equivalent specs that reach the same
+  directory are one source. Relative specs remain in `lu.lock`/messages as
+  display metadata.
+- Dependency names live in a flat, case-insensitive namespace on Windows and
+  macOS. Names that differ only by case (`Pkg` vs `pkg`) are rejected as a
+  conflict instead of silently overwriting one installed directory.
 - Comments start with `#`.
 
 ## Semantic versions and constraints
 
 Dependency versions are semantic versions `MAJOR.MINOR.PATCH` (a leading `v`,
 1-2 component shorthand like `1.2`, and `-prerelease`/`+build` suffixes are
-accepted; ordering compares major/minor/patch). Constraints are comma-separated
-conjunctions (AND):
+accepted). Ordering compares major/minor/patch and then the pre-release per
+SemVer 2.0.0: `1.0.0-alpha < 1.0.0-beta < 1.0.0`, numeric identifiers compare
+numerically and sort before alphanumeric ones, and build metadata is ignored.
+`=1.0.0` therefore does not match `1.0.0-alpha`; write `=1.0.0-alpha` to pin a
+pre-release explicitly. Constraints are comma-separated conjunctions (AND):
 
 | Constraint | Meaning |
 |---|---|
@@ -70,14 +84,18 @@ lucc remove <name> [--dir project-dir] [-update]   # alias: lucc rm
   from the current directory for `lu.project`, like `add`/`remove`), resolves
   the full dependency graph, installs every package into
   `<project>/.lu/packages/<name>/`, prunes packages no longer in the graph, and
-  writes `<project>/lu.lock`.
+  writes `<project>/lu.lock`. Resolution happens in a staging directory; the
+  live packages and lock file are only replaced after the whole graph
+  validates, so a failed install leaves the previous contents and lock intact.
 - `add`: adds/replaces a dependency in `lu.project`, then installs. Relative
   paths are interpreted from the current directory and stored relative to the
   project directory. A positional source containing `://`, starting with
   `git@`, or ending in `.git` is treated as a git dependency; anything else is
-  a path.
+  a path. If the install fails, the previous `lu.project` bytes are restored.
 - `remove`: removes the dependency from `lu.project`, deletes its installed
-  directory, and rewrites `lu.lock`/packages for the remaining graph.
+  directory, and rewrites `lu.lock`/packages for the remaining graph. A failed
+  install also restores the previous manifest, so the project never ends up
+  with a manifest the package tree does not match.
 
 Running `lucc run` / `compile` / `build` / `embed` does **not** install
 dependencies automatically; a missing declared dependency produces a clean
@@ -109,6 +127,12 @@ This works uniformly for `run`, `compile`, `build`, `debug`, `embed`, and
     `.git`, `.lu`, `node_modules`, and `lu.lock`);
   - git deps: the tree at the resolved commit exported with `git archive`
     (no `.git` directory).
+- Installs are staged under `.lu/install-*` and committed by moving the old
+  package tree aside and then swapping the staged tree in; `lu.lock` is
+  written atomically last. Validation failures (missing source, version
+  mismatch, source conflict, cycle) abort before the live tree or lock is
+  touched. Copying a directory onto itself, into itself, or from inside its
+  own destination is rejected before anything is deleted.
 - `.lu/cache/git/<hash>/` is a bare mirror cache of each git URL used for
   resolving refs and exporting commits. `install` updates mirrors with
   `git remote update --prune`; local git repository paths work without network.
@@ -153,7 +177,10 @@ Determinism and pinning:
 - Version constraint mismatch against the dependency's manifest version.
 - Cyclic dependencies (`cyclic dependency: a -> b -> a`).
 - Dependency name conflicts (two different sources claiming the same package
-  name: `dependency name conflict for "x": ...`).
+  name, including names that differ only by case on Windows/macOS:
+  `dependency name conflict for "x": ...`).
+- A failed `install` leaves the previous `.lu/packages` contents and `lu.lock`
+  unchanged; a failed `add`/`remove` also restores the previous `lu.project`.
 - A package directory without a recognizable entry file fails at `require`
   time with `module not found`.
 

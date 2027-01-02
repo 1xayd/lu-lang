@@ -19,7 +19,13 @@ func TestSemVerAndConstraints(t *testing.T) {
 		{"1.10.0", "1.9.9", 1},
 		{"v2.0.0", "1.99.99", 1},
 		{"1.2", "1.2.0", 0},
-		{"1.2.3-beta", "1.2.3", 0},
+		{"1.2.3-beta", "1.2.3", -1},
+		{"1.2.3", "1.2.3-beta", 1},
+		{"1.2.3-alpha", "1.2.3-alpha", 0},
+		{"1.2.3-alpha", "1.2.3-beta", -1},
+		{"1.2.3-alpha.2", "1.2.3-alpha.10", -1},
+		{"1.2.3-alpha.1", "1.2.3-alpha", 1},
+		{"1.2.3-1", "1.2.3-alpha", -1},
 	}
 	for _, c := range cases {
 		va, err := ParseSemVer(c.a)

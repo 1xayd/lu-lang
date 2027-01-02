@@ -66,7 +66,9 @@ void lu_state_free(LuState* st);
 
 /* Run the embedded top-level chunk once. Returns 0 on success and 1 on an
  * uncaught Lu error (message available from lu_last_error). Calling lu_run
- * again after a successful run is a no-op that returns 0. */
+ * again after a successful run is a no-op that returns 0. Because all states
+ * in one process share the compiled globals, a failed top-level chunk also
+ * fails every other (including newly created) state with the same message. */
 int lu_run(LuState* st);
 
 /* Call a top-level global function by name.
@@ -118,6 +120,8 @@ typedef int64_t (*LuNativeFn)(int64_t, int64_t, int64_t, int64_t, int64_t, int64
 typedef struct LuState { int ran; int failed; char last_error[1024]; Ret last_ret; } LuState;
 static int lu_embed_inited = 0;
 static int lu_embed_ran = 0;
+static int lu_embed_failed = 0;
+static char lu_embed_error[1024];
 static void lu_embed_init(void);
 static void lu_embed_body(void);
 static void lu_set_error_n(LuState* st, const char* msg, size_t n) {
@@ -134,6 +138,31 @@ static void lu_fill_err(char* err, size_t errcap, const char* msg) {
     if (n >= errcap) n = errcap - 1;
     memcpy(err, msg, n);
     err[n] = 0;
+}
+/* Record an API error in both the caller's buffer and the state's
+ * lu_last_error (every lu_call failure path uses this). */
+static void lu_fail(LuState* st, char* err, size_t errcap, const char* msg) {
+    lu_fill_err(err, errcap, msg);
+    if (st) lu_set_error_n(st, msg, strlen(msg));
+}
+/* Push/pop a protected frame mirroring rt_pcall_ret: call depth, debug top,
+ * multi-return depth and pending tail state are saved so a longjmp unwind
+ * cannot leak native recursion depth into later calls. */
+static void lu_pf_push(RtProtectFrame* pf) {
+    pf->prev = rt_protect_top;
+    pf->dbg_top = rt_dbg_top;
+    pf->mret_depth = rt_mret_depth;
+    pf->defer_mark = rt_defer_top;
+    pf->call_depth = rt_call_depth;
+    pf->trace = rt_nil();
+    pf->err = rt_nil();
+    rt_protect_top = pf;
+}
+static void lu_pf_pop(RtProtectFrame* pf) {
+    rt_protect_top = pf->prev;
+    rt_dbg_top = pf->dbg_top;
+    rt_mret_depth = pf->mret_depth;
+    rt_call_depth = pf->call_depth;
 }
 static LuValue lu_to_value(Val v) {
     LuValue out;
@@ -154,7 +183,7 @@ static Val lu_from_value(const LuValue* in) {
     case LU_E_NIL: return rt_nil();
     case LU_E_INT: return rt_box_int(in->u.i);
     case LU_E_FLOAT: return rt_box_float(in->u.f);
-    case LU_E_BOOL: return rt_box_bool(in->u.i != 0);
+    case LU_E_BOOL: return rt_box_bool(in->u.b != 0);
     case LU_E_STRING: { const char* s = in->u.s ? in->u.s : ""; return rt_box_str(rt_str_lit(s, (int64_t)strlen(s))); }
     case LU_E_POINTER: return rt_box_ptr(in->u.p);
     default: rt_die_msg("lu_call: unsupported LuValue tag"); return rt_nil();
@@ -175,32 +204,36 @@ LU_E_API int lu_run(LuState* st) {
     if (!st) return 1;
     if (st->ran) return 0;
     if (st->failed) return 1;
+    if (lu_embed_failed) {
+        st->failed = 1;
+        lu_set_error_n(st, lu_embed_error, strlen(lu_embed_error));
+        return 1;
+    }
     if (lu_embed_ran) { st->ran = 1; return 0; }
     st->last_error[0] = 0;
-    lu_embed_ran = 1;
     RtProtectFrame pf;
-    pf.prev = rt_protect_top;
-    pf.dbg_top = rt_dbg_top;
-    pf.mret_depth = rt_mret_depth;
-    pf.defer_mark = rt_defer_top;
-    pf.err = rt_nil();
-    rt_protect_top = &pf;
+    lu_pf_push(&pf);
     if (setjmp(pf.jb) == 0) {
         lu_embed_body();
-        rt_protect_top = pf.prev;
-        rt_dbg_top = pf.dbg_top;
-        rt_mret_depth = pf.mret_depth;
+        lu_pf_pop(&pf);
+        lu_embed_ran = 1;
         st->ran = 1;
         return 0;
     }
-    rt_protect_top = pf.prev;
-    rt_dbg_top = pf.dbg_top;
-    rt_mret_depth = pf.mret_depth;
     Val e = pf.err;
+    lu_pf_pop(&pf);
+    rt_tail_state.pending = 0;
     rt_defer_unwind(pf.defer_mark, &e);
     Str* es = rt_tostr(e);
     lu_set_error_n(st, (const char*)es->data, (size_t)es->len);
     st->failed = 1;
+    /* The compiled globals are process-wide: remember the failure so fresh
+     * states created after this point do not report a successful run. */
+    lu_embed_failed = 1;
+    size_t en = (size_t)es->len;
+    if (en >= sizeof(lu_embed_error)) en = sizeof(lu_embed_error) - 1;
+    memcpy(lu_embed_error, es->data, en);
+    lu_embed_error[en] = 0;
     return 1;
 }
 LU_E_API int lu_register_native(LuState* st, const char* name, LuNativeFn fn) {
@@ -219,43 +252,40 @@ LU_E_API int lu_call(LuState* st, const char* name, int argc, const LuValue* arg
     if (err && errcap) err[0] = 0;
     char msg[512];
     if (!st) { lu_fill_err(err, errcap, "lu_call: NULL state"); return -1; }
-    if (!st->ran) { lu_fill_err(err, errcap, "lu_call: lu_run has not completed successfully"); return -1; }
-    if (argc < 0 || argc > 64) { lu_fill_err(err, errcap, "lu_call: argc out of range (0..64)"); return -1; }
-    if (argc > 0 && !argv) { lu_fill_err(err, errcap, "lu_call: argv is NULL"); return -1; }
+    if (!st->ran) {
+        const char* m = "lu_call: lu_run has not completed successfully";
+        if (st->failed && st->last_error[0]) m = st->last_error;
+        lu_fill_err(err, errcap, m);
+        return -1;
+    }
+    if (argc < 0 || argc > 64) { lu_fail(st, err, errcap, "lu_call: argc out of range (0..64)"); return -1; }
+    if (argc > 0 && !argv) { lu_fail(st, err, errcap, "lu_call: argv is NULL"); return -1; }
     if (retcap < 0) retcap = 0;
-    if (retcap > 0 && !rets) { lu_fill_err(err, errcap, "lu_call: rets is NULL"); return -1; }
-    if (!name) { lu_fill_err(err, errcap, "lu_call: name is NULL"); return -1; }
+    if (retcap > 0 && !rets) { lu_fail(st, err, errcap, "lu_call: rets is NULL"); return -1; }
+    if (!name) { lu_fail(st, err, errcap, "lu_call: name is NULL"); return -1; }
     Val fn;
     if (!lu_embed_lookup(name, &fn)) {
         snprintf(msg, sizeof(msg), "lu_call: function '%.200s' not found", name);
-        lu_fill_err(err, errcap, msg);
+        lu_fail(st, err, errcap, msg);
         return -1;
     }
     if (fn.tag != T_FUNC || !fn.u.fn) {
         snprintf(msg, sizeof(msg), "lu_call: global '%.200s' is not a function", name);
-        lu_fill_err(err, errcap, msg);
+        lu_fail(st, err, errcap, msg);
         return -1;
     }
     Val a[64];
     RtProtectFrame pf;
-    pf.prev = rt_protect_top;
-    pf.dbg_top = rt_dbg_top;
-    pf.mret_depth = rt_mret_depth;
-    pf.defer_mark = rt_defer_top;
-    pf.err = rt_nil();
-    rt_protect_top = &pf;
+    lu_pf_push(&pf);
     if (setjmp(pf.jb) == 0) {
         for (int i = 0; i < argc; i++) a[i] = lu_from_value(&argv[i]);
         Ret r = rt_call_multi(fn, argc, a);
-        rt_protect_top = pf.prev;
-        rt_dbg_top = pf.dbg_top;
-        rt_mret_depth = pf.mret_depth;
+        lu_pf_pop(&pf);
         st->last_ret = r;
     } else {
-        rt_protect_top = pf.prev;
-        rt_dbg_top = pf.dbg_top;
-        rt_mret_depth = pf.mret_depth;
         Val e = pf.err;
+        lu_pf_pop(&pf);
+        rt_tail_state.pending = 0;
         rt_defer_unwind(pf.defer_mark, &e);
         Str* es = rt_tostr(e);
         size_t n = (size_t)es->len;

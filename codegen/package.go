@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -448,7 +449,8 @@ func (v SemVer) String() string {
 
 // ParseSemVer parses X.Y.Z (also accepting a leading "v" and 1-2 components,
 // missing components defaulting to 0). Pre-release (-...) and build (+...)
-// suffixes are accepted; prerelease is kept for equality only.
+// suffixes are accepted; build metadata is ignored for ordering while the
+// pre-release participates in comparison and constraint matching.
 func ParseSemVer(s string) (SemVer, error) {
 	orig := s
 	s = strings.TrimSpace(s)
@@ -483,7 +485,10 @@ func ParseSemVer(s string) (SemVer, error) {
 	return v, nil
 }
 
-// CompareSemVer returns -1, 0 or 1 comparing a and b by major/minor/patch.
+// CompareSemVer returns -1, 0 or 1 comparing a and b by major/minor/patch and
+// pre-release identifiers (SemVer 2.0.0 precedence: a release sorts after any
+// of its pre-releases; dot-separated numeric identifiers compare numerically
+// and sort before alphanumeric ones).
 func CompareSemVer(a, b SemVer) int {
 	if a.Major != b.Major {
 		if a.Major < b.Major {
@@ -499,6 +504,53 @@ func CompareSemVer(a, b SemVer) int {
 	}
 	if a.Patch != b.Patch {
 		if a.Patch < b.Patch {
+			return -1
+		}
+		return 1
+	}
+	return comparePrerelease(a.Pre, b.Pre)
+}
+
+// comparePrerelease compares dot-separated pre-release identifier lists.
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "" {
+		return 1 // release > pre-release
+	}
+	if b == "" {
+		return -1
+	}
+	as := strings.Split(a, ".")
+	bs := strings.Split(b, ".")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		x, y := as[i], bs[i]
+		xn, xerr := strconv.ParseUint(x, 10, 64)
+		yn, yerr := strconv.ParseUint(y, 10, 64)
+		switch {
+		case xerr == nil && yerr == nil:
+			if xn != yn {
+				if xn < yn {
+					return -1
+				}
+				return 1
+			}
+		case xerr == nil:
+			return -1 // numeric identifiers have lower precedence
+		case yerr == nil:
+			return 1
+		default:
+			if x != y {
+				if x < y {
+					return -1
+				}
+				return 1
+			}
+		}
+	}
+	if len(as) != len(bs) {
+		if len(as) < len(bs) {
 			return -1
 		}
 		return 1
@@ -739,22 +791,109 @@ func loadProjectManifest(dir string) (*Manifest, error) {
 }
 
 type resolvedPkg struct {
-	Name    string
-	Source  string
-	Version string
-	Commit  string
-	Digest  string
+	Name     string
+	Source   string // display spec from the manifest that first resolved it
+	Identity string // canonical source identity (absolute/case-folded)
+	Version  string
+	Commit   string
+	Digest   string
 }
 
 type installCtx struct {
 	rootDir  string
-	pkgDir   string
+	pkgDir   string // staging directory used while resolving
+	finalDir string // real .lu/packages destination
 	cacheDir string
 	lock     *LockFile
 	update   bool
-	resolved map[string]*resolvedPkg
-	visiting map[string]int
+	resolved map[string]*resolvedPkg // key: folded dependency name
+	visiting map[string]int          // key: folded dependency name
+	origins  map[string]bool         // canonical paths currently being resolved
 	stack    []string
+}
+
+// foldDepCase reports whether dependency names must be compared
+// case-insensitively because the default filesystem is (Windows/macOS).
+func foldDepCase(goos string) bool {
+	return goos == "windows" || goos == "darwin"
+}
+
+func depNameKey(name string) string {
+	if foldDepCase(runtime.GOOS) {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
+// canonicalDependencyPath resolves p to an absolute, symlink-resolved, cleaned
+// path (falling back to a cleaned absolute path when it does not exist yet).
+func canonicalDependencyPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = p
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	return filepath.Clean(abs)
+}
+
+// canonicalDepKey returns the case-folded path key used for identity/cycle
+// checks.
+func canonicalDepKey(p string) string {
+	key := filepath.ToSlash(canonicalDependencyPath(p))
+	if foldDepCase(runtime.GOOS) {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+// describeDepSource renders a dependency source for conflict diagnostics,
+// including the resolved canonical location when it differs from the display
+// spec (two different directories can share the same relative path text).
+func describeDepSource(display, identity string) string {
+	if strings.HasPrefix(identity, "path:") {
+		return fmt.Sprintf("%s (-> %s)", display, strings.TrimPrefix(identity, "path:"))
+	}
+	return display
+}
+
+// dependencyIdentity returns the canonical identity used to compare dependency
+// sources. Display specs (relative manifest paths) are kept separately for
+// lu.lock and error messages.
+func dependencyIdentity(dep Dependency, originDir string) string {
+	if dep.Path != "" {
+		p := dep.Path
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(originDir, p)
+		}
+		key := filepath.ToSlash(canonicalDependencyPath(p))
+		if foldDepCase(runtime.GOOS) {
+			key = strings.ToLower(key)
+		}
+		return "path:" + key
+	}
+	u := dep.Git
+	if !looksLikeRemoteURL(u) {
+		p := u
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(originDir, p)
+		}
+		u = filepath.ToSlash(canonicalDependencyPath(p))
+		if foldDepCase(runtime.GOOS) {
+			u = strings.ToLower(u)
+		}
+	}
+	s := "git:" + u
+	switch {
+	case dep.Tag != "":
+		s += "#tag=" + dep.Tag
+	case dep.Branch != "":
+		s += "#branch=" + dep.Branch
+	case dep.Rev != "":
+		s += "#rev=" + dep.Rev
+	}
+	return s
 }
 
 func (c *installCtx) lockEntryFor(name, source string) (LockPackage, bool) {
@@ -785,14 +924,31 @@ func InstallProject(dir string, update bool) (*LockFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	finalDir := PackagesDir(absRoot)
+	luDir := filepath.Dir(finalDir)
+	if err := os.MkdirAll(luDir, 0o755); err != nil {
+		return nil, err
+	}
+	// Resolve and materialize the whole graph into a staging directory first.
+	// The live .lu/packages tree and lu.lock are only replaced after every
+	// dependency validated, so a failed install cannot leave incompatible
+	// package contents next to an old lock.
+	stageDir, err := os.MkdirTemp(luDir, "install-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stageDir)
 	ctx := &installCtx{
 		rootDir:  absRoot,
-		pkgDir:   PackagesDir(absRoot),
+		pkgDir:   stageDir,
+		finalDir: finalDir,
 		cacheDir: filepath.Join(absRoot, ".lu", "cache", "git"),
 		update:   update,
 		resolved: map[string]*resolvedPkg{},
 		visiting: map[string]int{},
+		origins:  map[string]bool{},
 	}
+	ctx.origins[canonicalDepKey(absRoot)] = true
 	if !update {
 		if data, err := os.ReadFile(filepath.Join(absRoot, LockFileName)); err == nil {
 			lf, perr := ParseLock(string(data))
@@ -802,31 +958,22 @@ func InstallProject(dir string, update bool) (*LockFile, error) {
 			ctx.lock = lf
 		}
 	}
-	if err := os.MkdirAll(ctx.pkgDir, 0o755); err != nil {
-		return nil, err
-	}
 	if err := ctx.resolveManifest(manifest, absRoot); err != nil {
 		return nil, err
 	}
-	// Prune packages that are no longer part of the dependency graph.
-	entries, _ := os.ReadDir(ctx.pkgDir)
-	for _, e := range entries {
-		if _, ok := ctx.resolved[e.Name()]; ok {
-			continue
-		}
-		if e.IsDir() {
-			_ = os.RemoveAll(filepath.Join(ctx.pkgDir, e.Name()))
-		}
-	}
 	lf := &LockFile{Version: 1}
+	byName := make([]*resolvedPkg, 0, len(ctx.resolved))
 	for _, rp := range ctx.resolved {
+		byName = append(byName, rp)
+	}
+	sort.Slice(byName, func(i, j int) bool { return byName[i].Name < byName[j].Name })
+	for _, rp := range byName {
 		lf.Packages = append(lf.Packages, LockPackage{
 			Name: rp.Name, Source: rp.Source, Version: rp.Version, Commit: rp.Commit, Digest: rp.Digest,
 		})
 	}
-	sort.Slice(lf.Packages, func(i, j int) bool { return lf.Packages[i].Name < lf.Packages[j].Name })
 	lockPath := filepath.Join(absRoot, LockFileName)
-	if err := os.WriteFile(lockPath, []byte(FormatLock(lf)), 0o644); err != nil {
+	if err := commitInstall(stageDir, finalDir, lockPath, FormatLock(lf)); err != nil {
 		return nil, err
 	}
 	return lf, nil
@@ -841,21 +988,124 @@ func (c *installCtx) resolveManifest(m *Manifest, originDir string) error {
 	return nil
 }
 
+// writeFileAtomic replaces path with data using a temporary file in the same
+// directory and a rename, so readers never observe a partially written file.
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".lu-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	return nil
+}
+
+// commitInstall swaps the staged packages into the live packages directory and
+// then writes lu.lock. Existing packages are moved aside first so any failure
+// can restore the previous tree; the lock is only replaced after the packages
+// are in place.
+func commitInstall(stageDir, pkgDir, lockPath, lockData string) error {
+	parent := filepath.Dir(pkgDir)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	backupDir, err := os.MkdirTemp(parent, "packages-backup-*")
+	if err != nil {
+		return err
+	}
+	var oldNames, newNames []string
+	restore := func() {
+		for _, name := range newNames {
+			_ = os.RemoveAll(filepath.Join(pkgDir, name))
+		}
+		for _, name := range oldNames {
+			_ = os.Rename(filepath.Join(backupDir, name), filepath.Join(pkgDir, name))
+		}
+		_ = os.RemoveAll(backupDir)
+	}
+	if entries, rerr := os.ReadDir(pkgDir); rerr == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if err := os.Rename(filepath.Join(pkgDir, name), filepath.Join(backupDir, name)); err != nil {
+				restore()
+				return err
+			}
+			oldNames = append(oldNames, name)
+		}
+	} else if !os.IsNotExist(rerr) {
+		_ = os.RemoveAll(backupDir)
+		return rerr
+	}
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		restore()
+		return err
+	}
+	entries, err := os.ReadDir(stageDir)
+	if err != nil {
+		restore()
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if err := os.Rename(filepath.Join(stageDir, name), filepath.Join(pkgDir, name)); err != nil {
+			restore()
+			return err
+		}
+		newNames = append(newNames, name)
+	}
+	if err := writeFileAtomic(lockPath, []byte(lockData), 0o644); err != nil {
+		restore()
+		return err
+	}
+	return os.RemoveAll(backupDir)
+}
+
 func (c *installCtx) resolveDep(dep Dependency, originDir string) error {
 	if err := ValidateDependency(&dep); err != nil {
 		return err
 	}
-	srcSpec, lockSource := dependencySourceStrings(dep)
-	_ = srcSpec
-	if c.visiting[dep.Name] == 1 {
+	_, displaySource := dependencySourceStrings(dep)
+	identity := dependencyIdentity(dep, originDir)
+	nameKey := depNameKey(dep.Name)
+	if c.visiting[nameKey] == 1 {
 		chain := append(append([]string{}, c.stack...), dep.Name)
 		return fmt.Errorf("cyclic dependency: %s", strings.Join(chain, " -> "))
 	}
-	if rp, ok := c.resolved[dep.Name]; ok {
-		if rp.Source != lockSource {
-			return fmt.Errorf("dependency name conflict for %q: %s vs %s", dep.Name, rp.Source, lockSource)
+	if rp, ok := c.resolved[nameKey]; ok {
+		if rp.Identity != identity {
+			if foldDepCase(runtime.GOOS) && strings.EqualFold(rp.Name, dep.Name) && rp.Name != dep.Name {
+				return fmt.Errorf("dependency name conflict for %q: %q and %q differ only by case on a case-insensitive filesystem", dep.Name, rp.Name, dep.Name)
+			}
+			return fmt.Errorf("dependency name conflict for %q: %s vs %s", dep.Name, describeDepSource(rp.Source, rp.Identity), describeDepSource(displaySource, identity))
 		}
-		// Already resolved (diamond dependency); still verify version constraint.
+		if rp.Name != dep.Name {
+			return fmt.Errorf("dependency name conflict for %q: %q and %q differ only by case on a case-insensitive filesystem", dep.Name, rp.Name, dep.Name)
+		}
+		// Already resolved to the same canonical source (diamond dependency);
+		// still verify version constraint.
 		if dep.Version != "" {
 			v, err := ParseSemVer(rp.Version)
 			if err != nil {
@@ -883,6 +1133,14 @@ func (c *installCtx) resolveDep(dep Dependency, originDir string) error {
 		if err != nil || !st.IsDir() {
 			return fmt.Errorf("dependency %q: path %q does not exist or is not a directory", dep.Name, src)
 		}
+		if c.origins[canonicalDepKey(src)] {
+			chain := append(append([]string{}, c.stack...), dep.Name)
+			return fmt.Errorf("cyclic dependency: %s", strings.Join(chain, " -> "))
+		}
+		finalDest := filepath.Join(c.finalDir, dep.Name)
+		if sameFilePath(canonicalDependencyPath(src), canonicalDependencyPath(finalDest)) {
+			return fmt.Errorf("dependency %q: source and destination are the same directory (%s)", dep.Name, src)
+		}
 		if err := copyDir(src, dest); err != nil {
 			return fmt.Errorf("dependency %q: %v", dep.Name, err)
 		}
@@ -902,7 +1160,7 @@ func (c *installCtx) resolveDep(dep Dependency, originDir string) error {
 		if err := ensureGitMirror(url, cacheDir); err != nil {
 			return fmt.Errorf("dependency %q: %v", dep.Name, err)
 		}
-		locked, hasLock := c.lockEntryFor(dep.Name, lockSource)
+		locked, hasLock := c.lockEntryFor(dep.Name, displaySource)
 		commit = ""
 		if hasLock && locked.Commit != "" && gitCommitExists(cacheDir, locked.Commit) {
 			commit = locked.Commit
@@ -947,16 +1205,21 @@ func (c *installCtx) resolveDep(dep Dependency, originDir string) error {
 	if err != nil {
 		return err
 	}
-	rp := &resolvedPkg{Name: dep.Name, Source: lockSource, Version: version, Commit: commit, Digest: digest}
-	c.resolved[dep.Name] = rp
+	rp := &resolvedPkg{Name: dep.Name, Source: displaySource, Identity: identity, Version: version, Commit: commit, Digest: digest}
+	c.resolved[nameKey] = rp
 	if depManifest == nil || len(depManifest.Deps) == 0 {
 		return nil
 	}
-	c.visiting[dep.Name] = 1
+	c.visiting[nameKey] = 1
 	c.stack = append(c.stack, dep.Name)
+	if childOrigin != "" {
+		originKey := canonicalDepKey(childOrigin)
+		c.origins[originKey] = true
+		defer delete(c.origins, originKey)
+	}
 	err = c.resolveManifest(depManifest, childOrigin)
 	c.stack = c.stack[:len(c.stack)-1]
-	c.visiting[dep.Name] = 2
+	c.visiting[nameKey] = 2
 	if err != nil {
 		return err
 	}
@@ -1128,16 +1391,22 @@ func extractGitArchive(cacheDir, commit, dest string) error {
 }
 
 // copyDir copies regular files from src to dst, skipping VCS/managed dirs
-// (.git, .lu) and lu.lock. Existing dst is replaced.
+// (.git, .lu) and lu.lock. Existing dst is replaced. Overlapping source and
+// destination directories are rejected before anything is deleted.
 func copyDir(src, dst string) error {
+	absSrc := canonicalDependencyPath(src)
+	absDst := canonicalDependencyPath(dst)
+	if sameFilePath(absSrc, absDst) {
+		return fmt.Errorf("source and destination are the same directory")
+	}
+	if pathContains(absSrc, absDst) {
+		return fmt.Errorf("destination %q is inside source directory %q", dst, src)
+	}
+	if pathContains(absDst, absSrc) {
+		return fmt.Errorf("source directory %q is inside destination %q", src, dst)
+	}
 	if err := os.RemoveAll(dst); err != nil {
 		return err
-	}
-	// Refuse to copy a directory into itself.
-	absSrc, _ := filepath.Abs(src)
-	absDst, _ := filepath.Abs(dst)
-	if absSrc == absDst {
-		return fmt.Errorf("source and destination are the same directory")
 	}
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1163,11 +1432,6 @@ func copyDir(src, dst string) error {
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		// Avoid copying the destination if it lives under src.
-		if strings.HasPrefix(absDst+string(filepath.Separator), absSrc+string(filepath.Separator)) &&
-			strings.HasPrefix(path+string(filepath.Separator), absDst+string(filepath.Separator)) {
-			return nil
-		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return err
@@ -1182,6 +1446,25 @@ func copyDir(src, dst string) error {
 		}
 		return os.WriteFile(out, data, mode)
 	})
+}
+
+// sameFilePath compares two cleaned absolute paths, folding case on
+// case-insensitive filesystems.
+func sameFilePath(a, b string) bool {
+	if foldDepCase(runtime.GOOS) {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// pathContains reports whether child is strictly inside parent.
+func pathContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil || rel == "." || filepath.IsAbs(rel) {
+		return false
+	}
+	sep := string(filepath.Separator)
+	return rel != ".." && !strings.HasPrefix(rel, ".."+sep)
 }
 
 // hashDir computes a deterministic content digest over the regular files of a
@@ -1256,7 +1539,7 @@ func FindProjectRoot(start string) (string, error) {
 
 // AddDependency adds (or replaces) a dependency in <dir>/lu.project and runs
 // an install. Relative path dependencies are stored relative to the project
-// directory.
+// directory. The manifest write is rolled back when the install fails.
 func AddDependency(dir string, dep Dependency, update bool) (*LockFile, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -1280,7 +1563,10 @@ func AddDependency(dir string, dep Dependency, update bool) (*LockFile, error) {
 	}
 	replaced := false
 	for i := range m.Deps {
-		if m.Deps[i].Name == dep.Name {
+		if depNameKey(m.Deps[i].Name) == depNameKey(dep.Name) {
+			if m.Deps[i].Name != dep.Name {
+				return nil, fmt.Errorf("dependency name %q conflicts with %q (names differ only by case on a case-insensitive filesystem)", dep.Name, m.Deps[i].Name)
+			}
 			m.Deps[i] = dep
 			replaced = true
 			break
@@ -1290,14 +1576,12 @@ func AddDependency(dir string, dep Dependency, update bool) (*LockFile, error) {
 		m.Deps = append(m.Deps, dep)
 	}
 	sort.Slice(m.Deps, func(i, j int) bool { return m.Deps[i].Name < m.Deps[j].Name })
-	if err := os.WriteFile(ManifestPath(abs), []byte(FormatManifest(m)), 0o644); err != nil {
-		return nil, err
-	}
-	return InstallProject(abs, update)
+	return installWithManifest(abs, m, update)
 }
 
 // RemoveDependency removes a dependency from lu.project, uninstalls it from
-// .lu/packages, and rewrites lu.lock.
+// .lu/packages, and rewrites lu.lock. The manifest write is rolled back when
+// the install fails.
 func RemoveDependency(dir, name string, update bool) (*LockFile, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
@@ -1307,10 +1591,11 @@ func RemoveDependency(dir, name string, update bool) (*LockFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	key := depNameKey(name)
 	found := false
 	out := m.Deps[:0]
 	for _, d := range m.Deps {
-		if d.Name == name {
+		if depNameKey(d.Name) == key {
 			found = true
 			continue
 		}
@@ -1320,9 +1605,27 @@ func RemoveDependency(dir, name string, update bool) (*LockFile, error) {
 		return nil, fmt.Errorf("dependency %q is not listed in %s", name, ManifestPath(abs))
 	}
 	m.Deps = out
-	if err := os.WriteFile(ManifestPath(abs), []byte(FormatManifest(m)), 0o644); err != nil {
+	return installWithManifest(abs, m, update)
+}
+
+// installWithManifest atomically writes the manifest, installs the graph, and
+// restores the previous manifest bytes (and leaves packages/lock untouched)
+// if the install fails.
+func installWithManifest(abs string, m *Manifest, update bool) (*LockFile, error) {
+	manifestPath := ManifestPath(abs)
+	old, err := os.ReadFile(manifestPath)
+	if err != nil {
 		return nil, err
 	}
-	_ = os.RemoveAll(filepath.Join(PackagesDir(abs), name))
-	return InstallProject(abs, update)
+	if err := writeFileAtomic(manifestPath, []byte(FormatManifest(m)), 0o644); err != nil {
+		return nil, err
+	}
+	lf, ierr := InstallProject(abs, update)
+	if ierr == nil {
+		return lf, nil
+	}
+	if rerr := writeFileAtomic(manifestPath, old, 0o644); rerr != nil {
+		return nil, fmt.Errorf("%v (also failed to restore %s: %v)", ierr, ManifestFileName, rerr)
+	}
+	return nil, ierr
 }

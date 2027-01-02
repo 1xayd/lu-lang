@@ -124,6 +124,12 @@ func derivedBaseName(inputPath string, stripExt bool) string {
 	return base
 }
 
+// isDirPath reports whether p resolves to an existing directory.
+func isDirPath(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
 func defaultExeName(inputPath, target string) string {
 	return derivedBaseName(inputPath, true) + exeExt(target)
 }
@@ -357,7 +363,7 @@ func embedCmd(args []string) {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		fatal(err)
 	}
-	libName := EmbedLibraryName(derivedBaseName(srcPath, true), runtime.GOOS)
+	libName := EmbedLibraryName(derivedBaseName(srcPath, !isDirPath(srcPath)), runtime.GOOS)
 	libPath := filepath.Join(outDir, libName)
 	if err := compileC(csrc, libPath, true); err != nil {
 		fatal(err)
@@ -542,19 +548,20 @@ func buildCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "warning: bytecode does not store debug info; pass -debug to `lucc runbytecode` to emit tracebacks")
 	}
 	var bcKey string
+	// Bytecode stores source text, so run the same semantic validation used by
+	// native builds now rather than deferring type errors to runbytecode. This
+	// also runs on a cache hit so invalid sources never produce "success".
+	if err := codegen.CheckProject(proj); err != nil {
+		fatal(err)
+	}
 	if cache.enabled {
 		if srcBytes, rerr := os.ReadFile(srcPath); rerr == nil {
 			bcKey = cache.Key("bytecode", srcBytes, "target="+hostTarget())
-			if cache.Get(bcKey, *out) {
+			if cache.Get(bcKey, "bytecode", *out) {
 				fmt.Println("wrote bytecode", *out)
 				return
 			}
 		}
-	}
-	// Bytecode stores source text, so run the same semantic validation used by
-	// native builds now rather than deferring type errors to runbytecode.
-	if err := codegen.CheckProject(proj); err != nil {
-		fatal(err)
 	}
 
 	prog, err := compileToIR(srcPath)
@@ -565,7 +572,7 @@ func buildCmd(args []string) {
 		fatal(err)
 	}
 	if cache.enabled && bcKey != "" {
-		_ = cache.Put(bcKey, *out)
+		_ = cache.Put(bcKey, "bytecode", *out)
 	}
 	fmt.Println("wrote bytecode", *out)
 }
