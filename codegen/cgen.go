@@ -30,6 +30,7 @@ type CompileOptions struct {
 	Trace           bool
 	Interactive     bool
 	Breakpoints     []DebugBreakpoint
+	EmbedMode       bool // emit exported embeddable C API instead of main()
 }
 
 // DebugBreakpoint is a source location that pauses the debugger.
@@ -149,7 +150,7 @@ typedef Ret (*WrapFnRet)(void*, int, Val*);
 static RT_THREAD_LOCAL int rt_mret_depth = 0;
 typedef Val (*LuHostRequireFn)(const char*, int64_t);
 struct Clo { WrapFn fn; WrapFnRet mfn; void* env; };
-enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL };
+enum { T_NIL=0, T_INT, T_FLOAT, T_BOOL, T_STR, T_TABLE, T_FUNC, T_PTR, T_FILE, T_LIB, T_THREAD, T_MUTEX, T_BUFFER, T_CHANNEL, T_CORO };
 #define T_DEAD 255 /* tombstone key tag in hash tables */
 typedef struct Buf { int64_t len; unsigned char data[]; } Buf;
 typedef struct RtMutex {
@@ -198,7 +199,7 @@ typedef struct GCChunk { struct GCChunk* next; unsigned char* start; unsigned ch
 typedef struct GCHdr { uint64_t magic; uint32_t size; uint32_t state; } GCHdr;
 static GCChunk* gc_chunks = NULL;
 static GCHdr* gc_free[32];
-static unsigned char* gc_stack_base = NULL;
+static RT_THREAD_LOCAL unsigned char* gc_stack_base = NULL;
 static size_t gc_threshold = 4u << 20;
 static size_t gc_alloc_since = 0;
 static size_t gc_live_bytes = 0;
@@ -230,8 +231,21 @@ static GCMark* gc_work = NULL;
 static size_t gc_nwork = 0, gc_cwork = 0;
 static void gc_die(void) { fprintf(stderr, "runtime error: out of memory\n"); exit(1); }
 static void gc_add_root(void* addr, size_t size) {
+    if (gc_threads_started) gc_lock();
     if (gc_nroots == gc_croots) { gc_croots = gc_croots ? gc_croots * 2 : 64; gc_roots = (GCRoot*)realloc(gc_roots, gc_croots * sizeof(GCRoot)); if (!gc_roots) gc_die(); }
     gc_roots[gc_nroots].addr = addr; gc_roots[gc_nroots].size = size; gc_nroots++;
+    if (gc_threads_started) gc_unlock();
+}
+static void gc_remove_root(void* addr) {
+    if (gc_threads_started) gc_lock();
+    for (size_t i = 0; i < gc_nroots; i++) {
+        if (gc_roots[i].addr == addr) {
+            if (i + 1 < gc_nroots) gc_roots[i] = gc_roots[gc_nroots - 1];
+            gc_nroots--;
+            break;
+        }
+    }
+    if (gc_threads_started) gc_unlock();
 }
 static void gc_init(void* frame_addr) { gc_lock_init(); gc_stack_base = (unsigned char*)frame_addr; }
 static void* gc_alloc_raw(size_t data_size) {
@@ -437,16 +451,25 @@ static void rt_dbg_print_stack(void);
 /* Thread-local stack of protected-call frames used by pcall/xpcall and by
  * runtime helpers that must clean up native resources before propagating an
  * error (e.g. mutexes held across calls). */
+typedef struct RtCleanup RtCleanup;
 typedef struct RtProtectFrame {
     jmp_buf jb;
     struct RtProtectFrame* prev;
     DbgFrame* dbg_top;
     int mret_depth;
+    RtCleanup* defer_mark;
     Val err;
 } RtProtectFrame;
 static RT_THREAD_LOCAL RtProtectFrame* rt_protect_top = NULL;
+static RT_THREAD_LOCAL RtCleanup* rt_defer_top = NULL;
+static RT_THREAD_LOCAL int rt_cb_depth = 0;
 static void rt_throw_msg(const char* m);
 static void rt_throw_val(Val err);
+static void rt_defer_unwind(RtCleanup* mark, Val* err);
+static void rt_defer_run_to(RtCleanup* mark);
+static void rt_r5_init(void);
+static void rt_r5_thread_init(void);
+static Str* rt_tostr(Val v);
 static void rt_die_msg(const char* m) { rt_throw_msg(m); }
 static Val rt_nil(void) { Val v; memset(&v, 0, sizeof v); return v; }
 static Val rt_box_int(int64_t x) { Val v = rt_nil(); v.tag = T_INT; v.u.i = x; return v; }
@@ -471,11 +494,16 @@ static RtMutex* rt_unbox_mutex(Val v) { if (v.tag != T_MUTEX || !v.u.p) rt_die_m
 static ChannelObj* rt_unbox_channel(Val v) { if (v.tag != T_CHANNEL || !v.u.p) rt_die_msg("expected channel"); return (ChannelObj*)v.u.p; }
 static Str* rt_str_lit(const char* p, int64_t n) { if (n < 0 || (uint64_t)n > (uint64_t)UINT32_MAX - sizeof(Str) - 16) rt_die_msg("string too long"); Str* s = (Str*)gc_alloc(sizeof(Str) + (size_t)n + 1); s->len = n; if (n) memcpy(s->data, p, (size_t)n); s->data[n] = 0; return s; }
 static void rt_throw_msg(const char* m) {
+    Val e = rt_box_str(rt_str_lit(m, (int64_t)strlen(m)));
     if (rt_protect_top) {
-        rt_protect_top->err = rt_box_str(rt_str_lit(m, (int64_t)strlen(m)));
+        rt_protect_top->err = e;
         longjmp(rt_protect_top->jb, 1);
     }
-    fprintf(stderr, "runtime error: %s\n", m);
+    rt_defer_unwind(NULL, &e);
+    Str* s = rt_tostr(e);
+    fprintf(stderr, "runtime error: ");
+    fwrite(s->data, 1, (size_t)s->len, stderr);
+    fputc('\n', stderr);
     rt_dbg_print_stack();
     exit(1);
 }
@@ -548,6 +576,7 @@ static Str* rt_tostr(Val v) {
     case T_MUTEX: return rt_str_lit("mutex", 5);
     case T_BUFFER: return rt_str_lit("buffer", 6);
     case T_CHANNEL: return rt_str_lit("channel", 7);
+    case T_CORO: return rt_str_lit("thread", 6);
     }
     return rt_str_lit("nil", 3);
 }
@@ -559,7 +588,9 @@ static void rt_throw_val(Val err) {
         rt_protect_top->err = err;
         longjmp(rt_protect_top->jb, 1);
     }
-    Str* s = rt_tostr(err);
+    Val e = err;
+    rt_defer_unwind(NULL, &e);
+    Str* s = rt_tostr(e);
     fprintf(stderr, "runtime error: ");
     fwrite(s->data, 1, (size_t)s->len, stderr);
     fputc('\n', stderr);
@@ -570,7 +601,7 @@ static void rt_error(Val msg) { rt_throw_val(msg); }
 static Val rt_type(Val v) {
     const char* n = "nil"; int64_t l = 3;
     if (rt_is_closed_handle(v)) v = rt_nil();
-    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; default: break; }
+    switch (v.tag) { case T_INT: case T_FLOAT: n="number"; l=6; break; case T_BOOL: n="boolean"; l=7; break; case T_STR: n="string"; l=6; break; case T_TABLE: n="table"; l=5; break; case T_FUNC: n="function"; l=8; break; case T_PTR: case T_LIB: n="pointer"; l=7; break; case T_FILE: n="file"; l=4; break; case T_THREAD: n="thread"; l=6; break; case T_MUTEX: n="mutex"; l=5; break; case T_BUFFER: n="buffer"; l=6; break; case T_CHANNEL: n="channel"; l=7; break; case T_CORO: n="thread"; l=6; break; default: break; }
     Str* s = rt_str_new(l); memcpy(s->data, n, (size_t)l); return rt_box_str(s);
 }
 static bool rt_is_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
@@ -1356,6 +1387,7 @@ static Ret rt_pcall_ret(Val fn, int argc, Val* argv) {
     pf.prev = rt_protect_top;
     pf.dbg_top = rt_dbg_top;
     pf.mret_depth = rt_mret_depth;
+    pf.defer_mark = rt_defer_top;
     pf.err = rt_nil();
     rt_protect_top = &pf;
     if (setjmp(pf.jb) == 0) {
@@ -1371,9 +1403,11 @@ static Ret rt_pcall_ret(Val fn, int argc, Val* argv) {
     rt_protect_top = pf.prev;
     rt_dbg_top = pf.dbg_top;
     rt_mret_depth = pf.mret_depth;
+    Val perr = pf.err;
+    rt_defer_unwind(pf.defer_mark, &perr);
     Ret r = rt_ret_empty();
     rt_ret_push(&r, rt_box_bool(false));
-    rt_ret_push(&r, pf.err);
+    rt_ret_push(&r, perr);
     return r;
 }
 static Ret rt_xpcall_ret(Val fn, Val handler, int argc, Val* argv) {
@@ -1381,6 +1415,7 @@ static Ret rt_xpcall_ret(Val fn, Val handler, int argc, Val* argv) {
     pf.prev = rt_protect_top;
     pf.dbg_top = rt_dbg_top;
     pf.mret_depth = rt_mret_depth;
+    pf.defer_mark = rt_defer_top;
     pf.err = rt_nil();
     rt_protect_top = &pf;
     if (setjmp(pf.jb) == 0) {
@@ -1397,10 +1432,12 @@ static Ret rt_xpcall_ret(Val fn, Val handler, int argc, Val* argv) {
     rt_dbg_top = pf.dbg_top;
     rt_mret_depth = pf.mret_depth;
     Val err = pf.err;
+    rt_defer_unwind(pf.defer_mark, &err);
     RtProtectFrame hf;
     hf.prev = rt_protect_top;
     hf.dbg_top = rt_dbg_top;
     hf.mret_depth = rt_mret_depth;
+    hf.defer_mark = rt_defer_top;
     hf.err = rt_nil();
     rt_protect_top = &hf;
     if (setjmp(hf.jb) == 0) {
@@ -1416,9 +1453,11 @@ static Ret rt_xpcall_ret(Val fn, Val handler, int argc, Val* argv) {
     rt_protect_top = hf.prev;
     rt_dbg_top = hf.dbg_top;
     rt_mret_depth = hf.mret_depth;
+    Val herr = hf.err;
+    rt_defer_unwind(hf.defer_mark, &herr);
     Ret r = rt_ret_empty();
     rt_ret_push(&r, rt_box_bool(false));
-    rt_ret_push(&r, hf.err);
+    rt_ret_push(&r, herr);
     return r;
 }
 /* Tables used as vararg lists and multi-return expansion. */
@@ -2219,6 +2258,7 @@ static void rt_cv_wait(ChannelObj* ch) { SleepConditionVariableCS(&ch->cv, &ch->
 static void rt_cv_wake_all(ChannelObj* ch) { WakeAllConditionVariable(&ch->cv); }
 static unsigned __stdcall rt_thread_tramp(void* arg) {
     ThreadObj* th = (ThreadObj*)arg;
+    rt_r5_thread_init();
     Ret r = rt_call_multi(th->fn, th->argc, th->args);
     gc_lock();
     th->ret = r;
@@ -2233,6 +2273,7 @@ static void rt_cv_wait(ChannelObj* ch) { pthread_cond_wait(&ch->cv, &ch->mu.mu);
 static void rt_cv_wake_all(ChannelObj* ch) { pthread_cond_broadcast(&ch->cv); }
 static void* rt_thread_tramp(void* arg) {
     ThreadObj* th = (ThreadObj*)arg;
+    rt_r5_thread_init();
     Ret r = rt_call_multi(th->fn, th->argc, th->args);
     gc_lock();
     th->ret = r;
@@ -3156,6 +3197,7 @@ type cgen struct {
 	labelN      int
 	loopStack   []cLoop
 	envInitDone bool
+	deferMark   string
 }
 
 func (g *cgen) line(format string, args ...any) {
@@ -3441,6 +3483,9 @@ func (g *cgen) loopCtx() (int, int) {
 // emitRet emits a return statement, popping the debug frame first when debug
 // info is enabled.
 func (g *cgen) emitRet(expr string) {
+	if g.deferMark != "" {
+		g.line("rt_defer_run_to(%s);", g.deferMark)
+	}
 	if g.opts.Debug {
 		g.line("rt_dbg_pop(&__df);")
 	}
@@ -3469,6 +3514,8 @@ func stmtLine(st ast.Stmt) int {
 	case *ast.ContinueStmt:
 		return s.Line
 	case *ast.DoStmt:
+		return s.Line
+	case *ast.DeferStmt:
 		return s.Line
 	case *ast.WhileStmt:
 		return s.Line
@@ -3546,6 +3593,9 @@ func (g *cgen) generate() (string, error) {
 		}
 		g.line("DbgFrame __df; rt_dbg_push(&__df, \"%s\", \"%s\", 1);", cEscapeBytes(frameName), cEscapeBytes(g.opts.File))
 	}
+	dmMain := g.newTemp("RtCleanup*")
+	g.line("%s = rt_defer_top;", dmMain)
+	g.deferMark = dmMain
 	// Embedded module loader closures are registered before the main body runs.
 	for _, em := range g.opts.EmbeddedModules {
 		for _, st := range mainFn.Body {
@@ -3585,24 +3635,16 @@ func (g *cgen) generate() (string, error) {
 			g.line("%s = %s;", tmp, val)
 			g.emitRet(tmp)
 		} else {
+			g.line("rt_defer_run_to(%s);", dmMain)
 			g.line("return %s;", val)
 		}
+	} else {
+		g.line("rt_defer_run_to(%s);", dmMain)
+		if g.opts.Debug {
+			g.line("rt_dbg_pop(&__df);")
+		}
 	}
-	// assemble
-	var out strings.Builder
-	out.WriteString(cRuntime)
-	out.WriteString(ffiGenericC)
-	out.WriteString("\n")
-	out.WriteString(g.envsB.String())
-	out.WriteString("\n")
-	out.WriteString(g.litDecl.String())
-	out.WriteString("\n")
-	out.WriteString(g.protos.String())
-	out.WriteString(g.wrapsB.String()) // wrapper definitions (declared after protos?) appended below properly
-	out.WriteString(globals.String())
 	// Note: wrapsB currently only has definitions generated later; we generate wrappers now.
-	out.Reset()
-	// Rebuild in the right order.
 	var wrapsDefs strings.Builder
 	for _, fn := range g.r.funcs {
 		if fn.IsMain {
@@ -3610,8 +3652,37 @@ func (g *cgen) generate() (string, error) {
 		}
 		g.genWrapper(fn, &wrapsDefs)
 	}
+	// Register all generated static roots (literal pointers + typed globals) and
+	// initialize string literals.
+	var initLines strings.Builder
+	initLines.WriteString("    gc_init(__builtin_frame_address(0));\n")
+	initLines.WriteString("    rt_modules_init();\n")
+	initLines.WriteString("    rt_r5_init();\n")
+	if g.opts.Debug && g.opts.Trace {
+		initLines.WriteString("    rt_dbg_set_trace(1);\n")
+	}
+	for i := range g.strList {
+		fmt.Fprintf(&initLines, "    gc_add_root(&SL_%d, sizeof(SL_%d));\n", i, i)
+	}
+	for _, gl := range g.r.globalList {
+		fmt.Fprintf(&initLines, "    gc_add_root(&g_%d, sizeof(g_%d));\n", gl.GSlot, gl.GSlot)
+	}
+	for i, s := range g.strList {
+		fmt.Fprintf(&initLines, "    SL_%d = rt_str_lit(\"%s\", %d);\n", i, cEscapeBytes(s), len(s))
+	}
+	var out strings.Builder
 	out.WriteString(cRuntime)
 	out.WriteString(ffiGenericC)
+	out.WriteString(rtDeferC)
+	if g.r.usesCallback {
+		out.WriteString(rtCallbackC)
+	} else {
+		// Programs that never call ffi.callback skip the trampoline pool to
+		// keep generated C small and compilation fast.
+		out.WriteString("\nstatic void rt_callbacks_init(void) { }\n")
+	}
+	out.WriteString(rtCoroutineC)
+	out.WriteString(rtNativeC)
 	out.WriteString("\n")
 	out.WriteString(g.envsB.String())
 	out.WriteString("\n")
@@ -3626,20 +3697,29 @@ func (g *cgen) generate() (string, error) {
 	out.WriteString(g.funcsB.String())
 	out.WriteString("\n")
 	out.WriteString(wrapsDefs.String())
-	if g.opts.ModuleMode {
+	if g.opts.EmbedMode {
+		out.WriteString("\nstatic void lu_embed_body(void) {\n")
+		out.WriteString(mbuild.String())
+		out.WriteString("\n}\n")
+		out.WriteString("static void lu_embed_init(void) {\n")
+		out.WriteString(initLines.String())
+		out.WriteString("}\n")
+		var egs []embedGlobal
+		for _, gl := range g.r.globalList {
+			egs = append(egs, embedGlobal{Name: gl.Name, Slot: gl.GSlot})
+		}
+		out.WriteString(buildEmbedAPI(egs))
+	} else if g.opts.ModuleMode {
 		out.WriteString("\n#ifdef _WIN32\n#define LU_EXPORT __declspec(dllexport)\n#else\n#define LU_EXPORT __attribute__((visibility(\"default\")))\n#endif\n")
 		out.WriteString("LU_EXPORT void lu_module_sethost(LuHostRequireFn fn) { rt_host_require = fn; }\n")
 		out.WriteString("LU_EXPORT Val lu_module_init(void) {\n")
-		out.WriteString("    gc_init(__builtin_frame_address(0));\n")
-		out.WriteString("    rt_modules_init();\n")
+		out.WriteString(initLines.String())
 		out.WriteString("    rt_gc_disable();\n")
-		if g.opts.Debug && g.opts.Trace {
-			out.WriteString("    rt_dbg_set_trace(1);\n")
-		}
+		out.WriteString(mbuild.String())
+		out.WriteString("}\n")
 	} else {
 		out.WriteString("\nLU_OPT_ATTR int main(int argc, char** argv) {\n")
-		out.WriteString("    gc_init(__builtin_frame_address(0));\n")
-		out.WriteString("    rt_modules_init();\n")
+		out.WriteString(initLines.String())
 		if g.opts.DLLMode {
 			out.WriteString("    rt_gc_disable();\n")
 			out.WriteString("    rt_dll_enable();\n")
@@ -3649,9 +3729,6 @@ func (g *cgen) generate() (string, error) {
 		}
 		out.WriteString("    rt_set_args(argc, argv);\n")
 		if g.opts.Debug {
-			if g.opts.Trace {
-				out.WriteString("    rt_dbg_set_trace(1);\n")
-			}
 			if g.opts.Interactive {
 				out.WriteString("    rt_dbg_set_interactive(1);\n")
 			}
@@ -3659,24 +3736,7 @@ func (g *cgen) generate() (string, error) {
 				fmt.Fprintf(&out, "    rt_dbg_add_breakpoint(\"%s\", %d);\n", cEscapeBytes(bp.File), bp.Line)
 			}
 		}
-	}
-	// Register all generated static roots (literal pointers + typed globals).
-	for i := range g.strList {
-		fmt.Fprintf(&out, "    gc_add_root(&SL_%d, sizeof(SL_%d));\n", i, i)
-	}
-	for _, gl := range g.r.globalList {
-		fmt.Fprintf(&out, "    gc_add_root(&g_%d, sizeof(g_%d));\n", gl.GSlot, gl.GSlot)
-	}
-	for i, s := range g.strList {
-		fmt.Fprintf(&out, "    SL_%d = rt_str_lit(\"%s\", %d);\n", i, cEscapeBytes(s), len(s))
-	}
-	out.WriteString(mbuild.String())
-	if g.opts.ModuleMode {
-		out.WriteString("}\n")
-	} else {
-		if g.opts.Debug {
-			out.WriteString("    rt_dbg_pop(&__df);\n")
-		}
+		out.WriteString(mbuild.String())
 		out.WriteString("    return 0;\n}\n")
 	}
 	return out.String(), nil
@@ -3742,6 +3802,8 @@ func (g *cgen) captureParams(fn *FuncInfo) {
 
 func (g *cgen) genFunc(fn *FuncInfo) error {
 	g.curFn = fn
+	savedDeferMark := g.deferMark
+	defer func() { g.deferMark = savedDeferMark }()
 	g.funcsB.WriteString(g.cFuncSignature(fn) + " {\n")
 	var body strings.Builder
 	g.body = &body
@@ -3762,6 +3824,9 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 		g.captureParams(fn)
 	}
 	g.line("(void)parent_env;")
+	dm := g.newTemp("RtCleanup*")
+	g.line("%s = rt_defer_top;", dm)
+	g.deferMark = dm
 	if fn.Multi {
 		g.line("if (++rt_mret_depth > RT_MAX_MRET_DEPTH) rt_die_msg(\"stack overflow\");")
 	}
@@ -3796,6 +3861,7 @@ func (g *cgen) genFunc(fn *FuncInfo) error {
 			return err
 		}
 	}
+	g.line("rt_defer_run_to(%s);", dm)
 	if g.opts.Debug {
 		g.line("rt_dbg_pop(&__df);")
 	}
@@ -4417,6 +4483,15 @@ func (g *cgen) emitTableLit(x *ast.TableLit) (string, Type, error) {
 
 func (g *cgen) emitIndexGet(x *ast.IndexExpr) (string, Type, error) {
 	fn := g.curFn
+	if v, ok := unwrapParen(x.X).(*ast.Var); ok && g.r.builtinRef[v] == "native" {
+		sl, ok := unwrapParen(x.Index).(*ast.StringLit)
+		if !ok {
+			return "", Type{}, fmt.Errorf("type error: native fields must be string literals (native.<name>)")
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_native_lookup(\"%s\");", res, cEscapeBytes(sl.Value))
+		return res, Type{K: KAny}, nil
+	}
 	if v, ok := unwrapParen(x.X).(*ast.Var); ok && g.r.builtinRef[v] == "math" {
 		if sl, ok := unwrapParen(x.Index).(*ast.StringLit); ok {
 			switch sl.Value {
@@ -5029,7 +5104,8 @@ func (g *cgen) retShape(e ast.Expr) (types []Type, maxN int, unbounded bool) {
 	case *ast.CallExpr:
 		if name := g.r.builtinCallName(fn, x); name != "" {
 			switch name {
-			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall":
+			case "table.unpack", "thread.join", "thread.with", "pcall", "xpcall",
+				"coroutine.resume", "coroutine.yield", "coroutine.running":
 				return nil, maxReturnValues, true
 			case "select":
 				if len(x.Args) > 0 {
@@ -5273,6 +5349,12 @@ func (g *cgen) emitMultiValues(e ast.Expr) (string, []Type, error) {
 				ta := g.coerce(tv, tt, Type{K: KAny})
 				ret := g.newTemp("Ret")
 				g.line("%s = rt_thread_join_ret(%s);", ret, ta)
+				return ret, nil, nil
+			case "coroutine.resume", "coroutine.yield", "coroutine.running":
+				ret, err := g.emitCoroutineRet(name, x.Args)
+				if err != nil {
+					return "", nil, err
+				}
 				return ret, nil, nil
 			case "thread.with":
 				if len(x.Args) < 2 {
@@ -5709,7 +5791,7 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 	// Builtins that already pack their own argument list through packCallArgs.
 	selfPacking := false
 	switch name {
-	case "print", "select", "table.pack", "string.format", "thread.spawn", "thread.with", "ffi.call", "pcall", "xpcall":
+	case "print", "select", "table.pack", "string.format", "thread.spawn", "thread.with", "ffi.call", "pcall", "xpcall", "coroutine.resume", "coroutine.yield":
 		selfPacking = true
 	}
 	// When the last argument can expand to multiple values, evaluate every
@@ -7324,6 +7406,64 @@ func (g *cgen) emitBuiltinCall(name string, args []ast.Expr, receiver ast.Expr) 
 		res := g.newTemp("Val")
 		g.line("%s = rt_ffi_call_generic(%s, %s, (int)(%s), %s);", res, fnAny, sigAny, cnt, arr)
 		return res, Type{K: KAny}, nil
+	case "ffi.callback":
+		av, at, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		bv, bt, err := eval(1)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_ffi_callback(%s, %s);", res, g.coerce(av, at, Type{K: KAny}), g.coerce(bv, bt, Type{K: KAny}))
+		return res, Type{K: KAny}, nil
+	case "ffi.free_callback":
+		pv, pt, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		b := g.newTemp("bool")
+		g.line("%s = rt_unbox_b(rt_ffi_free_callback(%s));", b, g.coerce(pv, pt, Type{K: KAny}))
+		return b, Type{K: KBool}, nil
+	case "coroutine.create":
+		fv, ft, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_co_create(%s);", res, g.coerce(fv, ft, Type{K: KAny}))
+		return res, Type{K: KAny}, nil
+	case "coroutine.wrap":
+		fv, ft, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		res := g.newTemp("Val")
+		g.line("%s = rt_co_wrap(%s);", res, g.coerce(fv, ft, Type{K: KAny}))
+		return res, Type{K: KAny}, nil
+	case "coroutine.status":
+		cv, ct, err := eval(0)
+		if err != nil {
+			return "", Type{}, err
+		}
+		s := g.newTemp("Str*")
+		g.line("%s = rt_co_status_str(%s);", s, g.coerce(cv, ct, Type{K: KAny}))
+		return s, Type{K: KString}, nil
+	case "coroutine.isyieldable":
+		res := g.newTemp("Val")
+		g.line("%s = rt_co_isyieldable();", res)
+		b := g.newTemp("bool")
+		g.line("%s = rt_unbox_b(%s);", b, res)
+		return b, Type{K: KBool}, nil
+	case "coroutine.resume", "coroutine.yield", "coroutine.running":
+		ret, err := g.emitCoroutineRet(name, allArgs)
+		if err != nil {
+			return "", Type{}, err
+		}
+		v := g.newTemp("Val")
+		g.line("%s = rt_ret_at(&%s, 0);", v, ret)
+		return v, Type{K: KAny}, nil
 	case "ffi.ptr_add", "ffi.ptr_diff":
 		av, at, err := eval(0)
 		if err != nil {
@@ -7481,6 +7621,7 @@ func (g *cgen) toInt64(v string, t Type) string {
 
 type cLoop struct {
 	breakL, contL int
+	deferMark     string
 }
 
 func (g *cgen) genStmt(st ast.Stmt) error {
@@ -7572,6 +7713,22 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 	case *ast.ExprStmt:
 		_, _, err := g.emitExpr(s.X)
 		return err
+	case *ast.DeferStmt:
+		c, ok := unwrapParen(s.X).(*ast.CallExpr)
+		if !ok {
+			return fmt.Errorf("internal: defer statement was not desugared")
+		}
+		fnv, fnt, err := g.emitExpr(c.Callee)
+		if err != nil {
+			return err
+		}
+		fnAny := g.snap(g.coerce(fnv, fnt, Type{K: KAny}), Type{K: KAny})
+		arr, cnt, err := g.packCallArgs(nil, c.Args, true)
+		if err != nil {
+			return err
+		}
+		g.line("rt_defer_push_fn(%s, (int)(%s), %s);", fnAny, cnt, arr)
+		return nil
 	case *ast.ReturnStmt:
 		if g.curFn.Multi {
 			ret := g.newTemp("Ret")
@@ -7617,20 +7774,21 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		g.emitRet(g.coerce(v, t, rt))
 		return nil
 	case *ast.BreakStmt:
-		lp, _ := g.loopCtxForBreak()
+		lp, _, dm := g.loopCtxForBreak()
+		if dm != "" {
+			g.line("rt_defer_run_to(%s);", dm)
+		}
 		g.line("goto L%d;", lp)
 		return nil
 	case *ast.ContinueStmt:
-		_, lp := g.loopCtxForBreak()
+		_, lp, dm := g.loopCtxForBreak()
+		if dm != "" {
+			g.line("rt_defer_run_to(%s);", dm)
+		}
 		g.line("goto L%d;", lp)
 		return nil
 	case *ast.DoStmt:
-		for _, b := range s.Body {
-			if err := g.genStmt(b); err != nil {
-				return err
-			}
-		}
-		return nil
+		return g.genDeferBlock(s.Body)
 	case *ast.IfStmt:
 		if len(s.Clauses) == 0 {
 			return nil
@@ -7644,22 +7802,12 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 				break
 			}
 			if constTruthy(c) {
-				for _, b := range clauses[start].Body {
-					if err := g.genStmt(b); err != nil {
-						return err
-					}
-				}
-				return nil
+				return g.genDeferBlock(clauses[start].Body)
 			}
 			start++
 		}
 		if start >= len(clauses) {
-			for _, b := range s.Else {
-				if err := g.genStmt(b); err != nil {
-					return err
-				}
-			}
-			return nil
+			return g.genDeferBlock(s.Else)
 		}
 		clauses = clauses[start:]
 		// Each elseif condition is evaluated inside the else block of the
@@ -7674,10 +7822,8 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 			}
 			g.line("if (%s) {", cc)
 			g.indent++
-			for _, b := range cl.Body {
-				if err := g.genStmt(b); err != nil {
-					return err
-				}
+			if err := g.genDeferBlock(cl.Body); err != nil {
+				return err
 			}
 			g.indent--
 			if i+1 < len(clauses) {
@@ -7691,10 +7837,8 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 			} else if len(s.Else) > 0 {
 				g.line("} else {")
 				g.indent++
-				for _, b := range s.Else {
-					if err := g.genStmt(b); err != nil {
-						return err
-					}
+				if err := g.genDeferBlock(s.Else); err != nil {
+					return err
 				}
 				g.indent--
 				g.line("}")
@@ -7714,6 +7858,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		}
 		contL := g.newLabel()
 		breakL := g.newLabel()
+		dm := g.beginDeferScope()
 		g.line("L%d: ;", contL)
 		if !always {
 			cc, err := g.emitCondExpr(s.Cond)
@@ -7722,13 +7867,14 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 			}
 			g.line("if (!(%s)) goto L%d;", cc, breakL)
 		}
-		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: contL})
+		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: contL, deferMark: dm})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
 				return err
 			}
 		}
 		g.loopStack = g.loopStack[:len(g.loopStack)-1]
+		g.endDeferScope(dm)
 		g.line("goto L%d;", contL)
 		g.line("L%d: ;", breakL)
 		return nil
@@ -7736,8 +7882,9 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		bodyL := g.newLabel()
 		condL := g.newLabel()
 		breakL := g.newLabel()
+		dm := g.beginDeferScope()
 		g.line("L%d: ;", bodyL)
-		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: condL})
+		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: condL, deferMark: dm})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
 				return err
@@ -7749,6 +7896,7 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 		if err != nil {
 			return err
 		}
+		g.endDeferScope(dm)
 		g.line("if (!(%s)) goto L%d;", cc, bodyL)
 		g.line("L%d: ;", breakL)
 		return nil
@@ -7760,12 +7908,79 @@ func (g *cgen) genStmt(st ast.Stmt) error {
 	return fmt.Errorf("internal: unsupported statement %T", st)
 }
 
-func (g *cgen) loopCtxForBreak() (int, int) {
+func (g *cgen) loopCtxForBreak() (int, int, string) {
 	if len(g.loopStack) == 0 {
-		return 0, 0
+		return 0, 0, ""
 	}
 	lp := g.loopStack[len(g.loopStack)-1]
-	return lp.breakL, lp.contL
+	return lp.breakL, lp.contL, lp.deferMark
+}
+
+// emitCoroutineRet emits the multi-return runtime call behind
+// coroutine.resume / coroutine.yield / coroutine.running and returns the C Ret
+// temporary that holds all results.
+func (g *cgen) emitCoroutineRet(name string, args []ast.Expr) (string, error) {
+	ret := g.newTemp("Ret")
+	switch name {
+	case "coroutine.running":
+		if len(args) != 0 {
+			return "", fmt.Errorf("type error: coroutine.running expects 0 arguments")
+		}
+		g.line("%s = rt_co_running_ret();", ret)
+		return ret, nil
+	case "coroutine.resume":
+		if len(args) < 1 {
+			return "", fmt.Errorf("type error: coroutine.resume expects at least 1 argument")
+		}
+		cv, ct, err := g.emitExpr(args[0])
+		if err != nil {
+			return "", err
+		}
+		coAny := g.snap(g.coerce(cv, ct, Type{K: KAny}), Type{K: KAny})
+		arr, cnt, err := g.packCallArgs(nil, args[1:], true)
+		if err != nil {
+			return "", err
+		}
+		g.line("%s = rt_co_resume_ret(%s, (int)(%s), %s);", ret, coAny, cnt, arr)
+		return ret, nil
+	case "coroutine.yield":
+		arr, cnt, err := g.packCallArgs(nil, args, true)
+		if err != nil {
+			return "", err
+		}
+		g.line("%s = rt_co_yield_ret((int)(%s), %s);", ret, cnt, arr)
+		return ret, nil
+	}
+	return "", fmt.Errorf("internal: unknown coroutine builtin %q", name)
+}
+
+// beginDeferScope emits a cleanup-stack mark and returns its C variable name.
+func (g *cgen) beginDeferScope() string {
+	m := g.newTemp("RtCleanup*")
+	g.line("%s = rt_defer_top;", m)
+	return m
+}
+
+func (g *cgen) endDeferScope(m string) {
+	g.line("rt_defer_run_to(%s);", m)
+}
+
+// genDeferBlock generates a lexically scoped block of statements: deferred
+// calls registered inside the block run when the block ends normally. Early
+// exits (return/break/continue) and error unwinding run them via the function
+// or loop cleanup marks.
+func (g *cgen) genDeferBlock(body []ast.Stmt) error {
+	if len(body) == 0 {
+		return nil
+	}
+	m := g.beginDeferScope()
+	for _, b := range body {
+		if err := g.genStmt(b); err != nil {
+			return err
+		}
+	}
+	g.endDeferScope(m)
+	return nil
 }
 
 func (g *cgen) closureExpr(fi *FuncInfo) string {
@@ -8245,6 +8460,7 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 		condL := g.newLabel()
 		stepL := g.newLabel()
 		breakL := g.newLabel()
+		dm := g.beginDeferScope()
 		g.line("L%d: ;", condL)
 		if constStep {
 			if cstep > 0 {
@@ -8255,7 +8471,7 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 		} else {
 			g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", dVar, iv, lVar, iv, lVar, breakL)
 		}
-		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL, deferMark: dm})
 		g.assignLoopVar(info.Sym, iv, Type{K: KInt})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
@@ -8263,6 +8479,7 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 			}
 		}
 		g.loopStack = g.loopStack[:len(g.loopStack)-1]
+		g.endDeferScope(dm)
 		g.line("L%d: ;", stepL)
 		if constStep && cstep > 0 {
 			threshold := int64(uint64(math.MaxInt64) - uint64(cstep))
@@ -8296,9 +8513,10 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 	condL := g.newLabel()
 	stepL := g.newLabel()
 	breakL := g.newLabel()
+	dm := g.beginDeferScope()
 	g.line("L%d: ;", condL)
 	g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", dVar, iv, lVar, iv, lVar, breakL)
-	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL, deferMark: dm})
 	g.assignLoopVar(info.Sym, iv, Type{K: KFloat})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
@@ -8306,6 +8524,7 @@ func (g *cgen) genForNum(s *ast.ForNumStmt) error {
 		}
 	}
 	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.endDeferScope(dm)
 	g.line("L%d: ;", stepL)
 	g.line("%s = %s + %s;", iv, iv, dVar)
 	g.line("goto L%d;", condL)
@@ -8350,9 +8569,10 @@ func (g *cgen) genForNumDynamic(s *ast.ForNumStmt, info *forInfo) error {
 	condL := g.newLabel()
 	stepL := g.newLabel()
 	breakL := g.newLabel()
+	dm := g.beginDeferScope()
 	g.line("L%d: ;", condL)
 	g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", dVar, iv, lVar, iv, lVar, breakL)
-	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL, deferMark: dm})
 	g.assignLoopVar(info.Sym, iv, Type{K: KInt})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
@@ -8360,6 +8580,7 @@ func (g *cgen) genForNumDynamic(s *ast.ForNumStmt, info *forInfo) error {
 		}
 	}
 	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.endDeferScope(dm)
 	g.line("L%d: ;", stepL)
 	g.line("if (%s > 0) { if (%s > (int64_t)((uint64_t)INT64_MAX - (uint64_t)%s)) goto L%d; }", dVar, iv, dVar, breakL)
 	g.line("else { if (%s < (int64_t)((uint64_t)INT64_MIN - (uint64_t)%s)) goto L%d; }", iv, dVar, breakL)
@@ -8379,9 +8600,10 @@ func (g *cgen) genForNumDynamic(s *ast.ForNumStmt, info *forInfo) error {
 	fcondL := g.newLabel()
 	fstepL := g.newLabel()
 	fbreakL := g.newLabel()
+	fdm := g.beginDeferScope()
 	g.line("L%d: ;", fcondL)
 	g.line("if (!((%s > 0) ? (%s <= %s) : (%s >= %s))) goto L%d;", fd, fv, fl, fv, fl, fbreakL)
-	g.loopStack = append(g.loopStack, cLoop{breakL: fbreakL, contL: fstepL})
+	g.loopStack = append(g.loopStack, cLoop{breakL: fbreakL, contL: fstepL, deferMark: fdm})
 	g.assignLoopVar(info.Sym, fv, Type{K: KFloat})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
@@ -8389,6 +8611,7 @@ func (g *cgen) genForNumDynamic(s *ast.ForNumStmt, info *forInfo) error {
 		}
 	}
 	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.endDeferScope(fdm)
 	g.line("L%d: ;", fstepL)
 	g.line("%s = %s + %s;", fv, fv, fd)
 	g.line("goto L%d;", fcondL)
@@ -8461,6 +8684,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 		condL := g.newLabel()
 		stepL := g.newLabel()
 		breakL := g.newLabel()
+		dm := g.beginDeferScope()
 		g.line("%s = 1;", idx)
 		g.line("L%d: ;", condL)
 		g.line("if (!(%s <= rt_len_tbl(%s))) goto L%d;", idx, tbl, breakL)
@@ -8475,13 +8699,14 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 		for i := 2; i < len(syms); i++ {
 			g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
 		}
-		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+		g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL, deferMark: dm})
 		for _, b := range s.Body {
 			if err := g.genStmt(b); err != nil {
 				return err
 			}
 		}
 		g.loopStack = g.loopStack[:len(g.loopStack)-1]
+		g.endDeferScope(dm)
 		g.line("L%d: ;", stepL)
 		g.line("%s++;", idx)
 		g.line("goto L%d;", condL)
@@ -8492,6 +8717,7 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	// at loop start so deletion/insertion during traversal is stable.
 	hsnap := g.newTemp("Tbl*")
 	g.line("%s = rt_tbl_hash_snapshot(%s);", hsnap, tbl)
+	dm := g.beginDeferScope()
 	idx := g.newTemp("int64_t")
 	condL := g.newLabel()
 	stepL := g.newLabel()
@@ -8515,13 +8741,14 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	for i := 2; i < len(syms); i++ {
 		g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
 	}
-	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL})
+	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: stepL, deferMark: dm})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
 			return err
 		}
 	}
 	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.endDeferScope(dm)
 	g.line("L%d: ;", stepL)
 	g.line("%s++;", idx)
 	g.line("goto L%d;", condL)
@@ -8548,13 +8775,14 @@ func (g *cgen) genForIn(s *ast.ForInStmt) error {
 	for i := 2; i < len(syms); i++ {
 		g.assignLoopVar(syms[i], "rt_nil()", Type{K: KNil})
 	}
-	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: step2})
+	g.loopStack = append(g.loopStack, cLoop{breakL: breakL, contL: step2, deferMark: dm})
 	for _, b := range s.Body {
 		if err := g.genStmt(b); err != nil {
 			return err
 		}
 	}
 	g.loopStack = g.loopStack[:len(g.loopStack)-1]
+	g.endDeferScope(dm)
 	g.line("L%d: ;", step2)
 	g.line("L%d: ;", skipL)
 	g.line("%s++;", hi)

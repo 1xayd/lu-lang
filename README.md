@@ -16,7 +16,15 @@ commercial or non-commercial, with no attribution or other conditions.
 - [docs/LANGUAGE.md](docs/LANGUAGE.md) — full language reference (types,
   operators, control flow, functions/closures, tables, limitations).
 - [docs/STDLIB.md](docs/STDLIB.md) — standard library reference: core builtins,
-  `math`, `string`, `table`, `io`, `os`, and `ffi` (DLL/shared-library calls).
+  `math`, `string`, `table`, `io`, `os`, `coroutine`, and `ffi` (DLL/shared-library calls).
+- [docs/COROUTINES_AND_DEFER.md](docs/COROUTINES_AND_DEFER.md) — `defer`
+  (scoped LIFO cleanup, error unwinding) and stackful coroutines/generators.
+- [docs/FFI_CALLBACKS.md](docs/FFI_CALLBACKS.md) — `ffi.callback` native
+  function pointers (Win32/SDL/qsort-style callbacks), lifetimes and limits.
+- [docs/EMBEDDING.md](docs/EMBEDDING.md) — `lucc embed` shared-library C ABI
+  (`lu_state_new`, `lu_run`, `lu_call`, `lu_register_native`, `lu_embed.h`).
+- [docs/PACKAGES.md](docs/PACKAGES.md) — `lu.project` manifest, semver
+  constraints, `lucc install`/`add`/`remove`, git/path dependencies and `lu.lock`.
 - [docs/GC_AND_RUNTIME.md](docs/GC_AND_RUNTIME.md) — compiler pipeline, GC
   design and limitations, Lu-specific optimizer passes, benchmark notes.
 - [docs/BUILDING.md](docs/BUILDING.md) — building, CLI usage, tests,
@@ -78,6 +86,33 @@ regression_test.go      bug-report, security/safety and CLI regression tests
   to the requiring file or the entry folder. A project is a folder with
   `main.lu` plus module files. Modules execute once and are cached; circular
   requires are reported cleanly.
+- **Deterministic cleanup (`defer`)**: `defer f(args)`, `defer obj:m(args)`,
+  `defer expr` evaluate the callable and arguments immediately, then run LIFO
+  on block/function exit, `return`/`break`/`continue`, `pcall` error unwind,
+  and uncaught-error exit. Errors inside defers are isolated so remaining
+  cleanups always run. GC finalizers are intentionally not used.
+- **Coroutines**: `coroutine.create/resume/yield/status/wrap/running/
+  isyieldable` with multiple values in both directions, `false, err` resume
+  errors, nested coroutines, `pcall` interplay, GC-rooted suspended stacks and
+  worker-thread independence. Windows uses fibers; POSIX uses `ucontext`.
+- **FFI callbacks**: `ffi.callback(fn, signature)` (or `(signature, fn)`)
+  returns a native C function pointer for `ffi.call`/C libraries (Win32
+  `WndProc`, SDL/GLFW callbacks, `qsort` comparators, audio/physics callbacks);
+  `ffi.free_callback(ptr)` releases the slot. Lu errors are caught at the C
+  boundary (printed, zero returned); closures are GC-rooted. See
+  `docs/FFI_CALLBACKS.md`.
+- **Embedding C ABI**: `lucc embed <file|folder> -o outdir` emits a native
+  shared library plus `lu_embed.h` exporting `lu_state_new/free`, `lu_run`
+  (runs the precompiled embedded chunk once), `lu_call` (calls top-level global
+  functions with `LuValue` marshalling and multiple returns),
+  `lu_register_native` (exposes C function pointers as `native.<name>` for
+  `ffi.call`), and `lu_last_error`. See `docs/EMBEDDING.md`.
+- **Package manager**: `lu.project` manifest (`name`, `version`,
+  `[dependencies]` with path and git + `tag`/`branch`/`rev`, optional semver
+  `version` constraints), `lucc install|sync`, `lucc add`, `lucc remove`,
+  local-path and git fetching into `.lu/packages`/`.lu/cache` (no network
+  needed for local git repos), deterministic `lu.lock`, and `require("dep")`
+  resolution for `run`/`compile`/`build`/`embed`. See `docs/PACKAGES.md`.
 - **Nil**: `nil`.
 
 Types of locals, parameters and return values are inferred automatically:
@@ -191,6 +226,10 @@ lucc compile <file.lu|folder> [-o out.exe] [-debug]  # native executable
 lucc build <file.lu|folder> [-o dir]  # project: module .dll/.so + exe; single file: .lubc
 lucc runbytecode <out.lubc>           # run bytecode
 lucc debug <file.lu|folder> [-break file:line]...   # interactive line debugger
+lucc embed <file.lu|folder> [-o outdir] [-debug]    # shared library + lu_embed.h (C ABI)
+lucc install|sync [project-dir] [-update]           # resolve lu.project -> .lu/packages + lu.lock
+lucc add <name> <path|git-url> [--path|--git|--tag|--branch|--rev|--version] [--dir dir]
+lucc remove <name> [--dir dir]                      # remove dependency + refresh lock
 ```
 Flags are accepted before or after the file argument. Native compilation is
 host-only (the target platform must match the host). A folder entry is a
@@ -239,7 +278,12 @@ debugger/stack-trace line reporting. `regression_test.go`, `lexer/lexer_test.go`
 bug reports and round-2/round-3/round-4 fixes (parser/type-inference/runtime/
 ABI, protected `pcall`/`xpcall` calls), malformed-input/codec safety,
 RCE-hardening and CLI regressions; `tests/25_round2_backend.lu` is the
-end-to-end round-2 suite. See `tests/README.md` and `examples/README.md`.
+end-to-end round-2 suite. `tests/26_defer.lu` and `tests/27_coroutines.lu`
+cover defers and coroutines; `round5_integration_test.go` covers FFI callbacks
+(real C helper DLL), the `lucc embed` C host API (compiled C host), uncaught
+defer cleanup and the package-manager CLI; `codegen/round5_packages_test.go`
+covers manifests, semver constraints, lock determinism and path/git installs.
+See `tests/README.md` and `examples/README.md`.
 
 ## Benchmarks
 `bench/` contains Lu, C, Zig and Go versions of the benchmarks. Best runs on

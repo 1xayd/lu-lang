@@ -78,6 +78,17 @@ type DoStmt struct {
 
 func (*DoStmt) stmtNode() {}
 
+// DeferStmt schedules a callable to run when the enclosing block/function
+// exits (LIFO). X is normally a CallExpr or MethodCallExpr whose callee and
+// arguments are evaluated at the defer statement; a non-call expression is
+// evaluated at defer time as a zero-argument function value.
+type DeferStmt struct {
+	Line int
+	X    Expr
+}
+
+func (*DeferStmt) stmtNode() {}
+
 type WhileStmt struct {
 	Line int
 	Cond Expr

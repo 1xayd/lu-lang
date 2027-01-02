@@ -36,6 +36,7 @@ const (
 	KW_REPEAT
 	KW_UNTIL
 	KW_STRUCT
+	KW_DEFER
 
 	ASSIGN         // =
 	PLUS           // +
@@ -96,7 +97,7 @@ var tokenNames = map[TokenType]string{
 	KW_NIL: "nil", KW_AND: "and", KW_OR: "or", KW_NOT: "not", KW_WHILE: "while",
 	KW_DO: "do", KW_FUNCTION: "function", KW_RETURN: "return", KW_BREAK: "break",
 	KW_CONTINUE: "continue", KW_FOR: "for", KW_IN: "in", KW_REPEAT: "repeat",
-	KW_UNTIL: "until", KW_STRUCT: "struct", ASSIGN: "=", PLUS: "+", MINUS: "-", STAR: "*",
+	KW_UNTIL: "until", KW_STRUCT: "struct", KW_DEFER: "defer", ASSIGN: "=", PLUS: "+", MINUS: "-", STAR: "*",
 	SLASH: "/", DSLASH: "//", PERCENT: "%", CARET: "^", AMP: "&", PIPE: "|",
 	TILDE: "~", SHL: "<<", SHR: ">>", PLUS_ASSIGN: "+=", MINUS_ASSIGN: "-=",
 	STAR_ASSIGN: "*=", SLASH_ASSIGN: "/=", DSLASH_ASSIGN: "//=", PERCENT_ASSIGN: "%=",

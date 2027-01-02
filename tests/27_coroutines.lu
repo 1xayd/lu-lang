@@ -1,0 +1,142 @@
+-- Coroutines: generators, multiple values, wrap, status, errors, pcall, GC.
+local function gen(n)
+    for i = 1, n do
+        local extra = coroutine.yield(i * 10)
+        if extra then
+            print("extra", extra)
+        end
+    end
+    return "done", 99
+end
+local co = coroutine.create(gen)
+print("s0", coroutine.status(co))
+print("r1", coroutine.resume(co, 3))
+print("s1", coroutine.status(co))
+print("r2", coroutine.resume(co, "x", "ignored"))
+print("r3", coroutine.resume(co))
+print("r4", coroutine.resume(co))
+print("s2", coroutine.status(co))
+print("r5", coroutine.resume(co))
+
+local w = coroutine.wrap(function(a, b)
+    local c = coroutine.yield(a + b, a - b)
+    local d = coroutine.yield(c * 2)
+    return d + 1
+end)
+print("w1", w(10, 4))
+print("w2", w(7))
+print("w3", w(100))
+
+local bad = coroutine.create(function()
+    error("oops")
+end)
+print("bad", coroutine.resume(bad))
+print("badstatus", coroutine.status(bad))
+
+local wbad = coroutine.wrap(function() error("werr") end)
+print("wbad", pcall(wbad))
+
+local function maincheck()
+    local c, ismain = coroutine.running()
+    print("main", ismain, coroutine.isyieldable(), coroutine.status(c))
+end
+maincheck()
+
+local co2 = coroutine.create(function()
+    local c, ismain = coroutine.running()
+    print("inside", ismain, coroutine.isyieldable(), coroutine.status(c))
+    local ok, v = pcall(function() coroutine.yield(5) end)
+    print("yield-in-pcall", ok, v)
+end)
+print("co2", coroutine.resume(co2))
+print("co2b", coroutine.resume(co2))
+
+-- Nested coroutines: the resumer has status "normal" while the child runs.
+local a
+local b = coroutine.create(function()
+    print("statusA", coroutine.status(a))
+    coroutine.yield("fromB")
+end)
+a = coroutine.create(function()
+    print("statusB", coroutine.status(b))
+    print("resumeB", coroutine.resume(b))
+    return "fromA"
+end)
+print("outer", coroutine.resume(a))
+
+-- Defers in coroutines run on normal exit and on error.
+local cd = coroutine.create(function()
+    defer print("co-cleanup1")
+    local x = coroutine.yield(1)
+    defer print("co-cleanup2", x)
+    error("co-fail")
+end)
+print("cd1", coroutine.resume(cd))
+print("cd2", coroutine.resume(cd, 5))
+
+-- GC safety while a coroutine is suspended.
+local gcCo = coroutine.create(function()
+    local t = { x = "alive", y = 123 }
+    local s = "str" .. "ing"
+    coroutine.yield(t)
+    gc.collect()
+    gc.collect()
+    return t.x, s
+end)
+local gok, gt = coroutine.resume(gcCo)
+gc.collect()
+gc.collect()
+print("held", gok, gt.x, gt.y)
+print("final", coroutine.resume(gcCo))
+
+-- Coroutines work on worker threads independently of the main thread.
+local th = thread.spawn(function()
+    local c = coroutine.create(function()
+        local sum = 0
+        while true do
+            local v = coroutine.yield(sum)
+            if v == nil then break end
+            sum = sum + v
+        end
+        return sum
+    end)
+    local ok0, s = coroutine.resume(c)
+    local ok1, v = coroutine.resume(c, 10)
+    local ok2, v2 = coroutine.resume(c, 20)
+    local ok3, fin = coroutine.resume(c)
+    return s, v, v2, fin, coroutine.status(c)
+end)
+print("thread", thread.join(th))
+
+-- EXPECT lines (stdout order):
+-- EXPECT: s0	suspended
+-- EXPECT: r1	true	10.000000
+-- EXPECT: s1	suspended
+-- EXPECT: extra	x
+-- EXPECT: r2	true	20.000000
+-- EXPECT: r3	true	30.000000
+-- EXPECT: r4	true	done	99.000000
+-- EXPECT: s2	dead
+-- EXPECT: r5	false	cannot resume dead coroutine
+-- EXPECT: w1	14.000000	6.000000
+-- EXPECT: w2	14.000000
+-- EXPECT: w3	101.000000
+-- EXPECT: bad	false	oops
+-- EXPECT: badstatus	dead
+-- EXPECT: wbad	false	werr
+-- EXPECT: main	true	false	running
+-- EXPECT: inside	false	true	running
+-- EXPECT: co2	true	5.000000
+-- EXPECT: yield-in-pcall	true	nil
+-- EXPECT: co2b	true
+-- EXPECT: statusB	suspended
+-- EXPECT: statusA	normal
+-- EXPECT: resumeB	true	fromB
+-- EXPECT: outer	true	fromA
+-- EXPECT: cd1	true	1.000000
+-- EXPECT: co-cleanup2	5.000000
+-- EXPECT: co-cleanup1
+-- EXPECT: cd2	false	co-fail
+-- EXPECT: held	true	alive	123.000000
+-- EXPECT: final	true	alive	string
+-- EXPECT: thread	0.000000	10.000000	30.000000	30.000000	dead
