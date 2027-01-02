@@ -34,13 +34,14 @@ presented to Lu: `i`/`u` arrive as Lu integers, `p`/`s` arrive as Lu `pointer`
 values (usable with `ffi.read_*`, `ffi.string`, `ffi.call`, `ffi.ptr_add`).
 Boolean-like C arguments (0/1) arrive as integers.
 
-Supported ABI shapes (the same limits as `ffi.call`):
+Supported ABI shapes (the same limits as `ffi.call`, whose generic dispatcher
+supports every listed return/argument combination):
 
 - 0..8 integer/pointer arguments (`i`/`u`/`p`/`s`), return `i`/`u`/`p`/`s`/`v`
   or `d`;
 - 0..4 arguments with any mix of `d` and integer/pointer arguments, return any
   supported type;
-- 5..6 all-`double` arguments, return `d`/`v`/integers.
+- 5..6 all-`double` arguments, return `d`/`v`/integers/pointers.
 
 Anything else is rejected at `ffi.callback` time with a clean runtime error
 ("ffi.callback signature is not supported ...").
@@ -67,16 +68,21 @@ Multiple return values are ignored beyond the first.
 
 A Lu error raised inside a callback never unwinds through foreign C frames.
 The callback trampoline installs its own protected frame, catches the error,
-prints
+runs any pending `defer` cleanups pushed by the callback (down to the cleanup
+mark at callback entry) - keeping the callback depth elevated so a cleanup
+still cannot `coroutine.yield` across the C boundary - and prints
 
 ```
 runtime error in ffi callback: <message>
 ```
 
-to `stderr`, runs any pending `defer` cleanups pushed by the callback (down to
-the cleanup mark at callback entry), and returns zero (or `0.0` for `d`
-returns). Execution continues normally in the C caller and in Lu after the
-foreign call returns. Errors raised by code outside the callback are
+to `stderr`. It then returns zero (or `0.0` for `d` returns). Return-value
+conversion is performed inside the same protected frame, so an invalid return
+value (for example returning `nil`/a string/table for a `d` callback) is
+reported the same way and yields `0.0` rather than escaping through C;
+errors raised by an error object's `__tostring` during message formatting are
+also contained. Execution continues normally in the C caller and in Lu after
+the foreign call returns. Errors raised by code outside the callback are
 unaffected.
 
 ## Lifetime and GC safety

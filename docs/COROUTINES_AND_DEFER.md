@@ -37,7 +37,9 @@ Semantics:
 - **Return values are computed first.** `local r = f()` where `f` returns a
   value and has defers: the return expression is evaluated, then defers run,
   then the value is returned. A defer cannot change the already-computed
-  return value.
+  return value. Tail-call optimization is disabled for a function that
+  registers its own `defer`s so `return g(...)` still runs the defers (and
+  returns `g`'s final value) before the function returns.
 - **Method and builtin forms.** `defer obj:close()` captures the receiver and
   arguments at defer time; the method is looked up when the defer runs (so
   reassigning `obj.close` before exit is observed). Builtin calls
@@ -132,16 +134,21 @@ Semantics details:
 - Nested coroutines: a coroutine may resume another; the resumer's status is
   `"normal"` while the child runs. Every coroutine has its own C stack,
   debug-frame chain, protected-call chain, cleanup (defer) stack, multi-return
-  depth, and callback-depth counter, all saved/restored on switches.
+  depth, call depth, and callback-depth counter, all saved/restored on switches.
 - `coroutine.yield` from the main coroutine (outside any coroutine) raises
   `attempt to yield from outside a coroutine`. Yielding across a C callback
   boundary (`ffi.call` into C into an `ffi.callback`) raises
   `attempt to yield across a C-call boundary`.
-- GC safety: the stack segment of every suspended coroutine (from its stack
-  pointer to the top of its stack) and of the resumer's frozen frames is
-  registered as a GC root while suspended, so values referenced only by
-  suspended locals stay alive across collections. The coroutine object itself
-  is a normal GC value; dropping all references lets it be collected.
+- GC safety: on every coroutine switch both the suspended stack range (from a
+  low-water stack marker to the top of the stack) and the spilling `jmp_buf`
+  of non-volatile registers (saved with `setjmp` immediately before the switch)
+  are registered as GC roots - for the yielding coroutine and for the resumer's
+  frozen frames - so values referenced only by suspended locals or live in
+  saved registers stay alive across collections. The coroutine object itself
+  is a normal GC value (usable as an `==` key and collectable from weak
+  tables); dropping all references lets it be collected. On error unwind the
+  coroutine restores the entry call depth so repeated failing coroutines do
+  not leak recursion counters.
 - Worker threads: each OS thread has its own main coroutine; coroutines
   created and resumed inside `thread.spawn` workers are independent of the
   main thread's coroutines.

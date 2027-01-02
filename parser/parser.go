@@ -394,7 +394,11 @@ func (p *Parser) constFromExpr(e ast.Expr) (pconst, bool) {
 				return pconst{k: 'f', f: lf / rf}, true
 			}
 		case "//", "%":
-			if l.k == 'i' && r.k == 'i' && r.i != 0 {
+			if l.k == 'i' && r.k == 'i' {
+				if r.i == 0 {
+					// Runtime raises division by zero; leave unfolded.
+					return pconst{}, false
+				}
 				a, b := l.i, r.i
 				if a == -9223372036854775808 && b == -1 {
 					if x.Op == "//" {
@@ -417,17 +421,18 @@ func (p *Parser) constFromExpr(e ast.Expr) (pconst, bool) {
 			}
 			lf, ok1 := num(l)
 			rf, ok2 := num(r)
-			if ok1 && ok2 && rf != 0 {
+			if ok1 && ok2 {
+				// Match runtime float semantics without converting the quotient
+				// through int64 (which overflows for huge/infinite quotients).
 				if x.Op == "//" {
-					q := float64(int64(lf / rf))
-					if float64(q) > lf/rf {
-						q--
-					}
-					return pconst{k: 'f', f: q}, true
+					return pconst{k: 'f', f: math.Floor(lf / rf)}, true
 				}
-				rem := lf - float64(int64(lf/rf))*rf
+				rem := math.Mod(lf, rf)
 				if rem != 0 && (rem < 0) != (rf < 0) {
 					rem += rf
+				}
+				if rem == 0 {
+					rem = 0
 				}
 				return pconst{k: 'f', f: rem}, true
 			}
@@ -458,33 +463,125 @@ func (p *Parser) constFromExpr(e ast.Expr) (pconst, bool) {
 					return pconst{k: 's', s: l.s + r.s}, true
 				}
 			}
-		case "==", "~=":
-			eq := false
-			switch {
-			case l.k == 'i' && r.k == 'i':
-				eq = l.i == r.i
-			case (l.k == 'i' || l.k == 'f') && (r.k == 'i' || r.k == 'f'):
-				lf, _ := num(l)
-				rf, _ := num(r)
-				eq = lf == rf
-			case l.k == 's' && r.k == 's':
-				eq = l.s == r.s
-			case l.k == 'b' && r.k == 'b':
-				eq = l.b == r.b
-			case l.k == 'n' && r.k == 'n':
-				eq = true
-			case l.k != r.k:
-				eq = false
-			default:
+		case "==", "~=", "<", "<=", ">", ">=":
+			if x.Op == "==" || x.Op == "~=" {
+				eq := false
+				switch {
+				case l.k == 'i' && r.k == 'i':
+					eq = l.i == r.i
+				case (l.k == 'i' || l.k == 'f') && (r.k == 'i' || r.k == 'f'):
+					lf, _ := num(l)
+					rf, _ := num(r)
+					eq = lf == rf
+				case l.k == 's' && r.k == 's':
+					eq = l.s == r.s
+				case l.k == 'b' && r.k == 'b':
+					eq = l.b == r.b
+				case l.k == 'n' && r.k == 'n':
+					eq = true
+				case l.k != r.k:
+					eq = false
+				default:
+					return pconst{}, false
+				}
+				if x.Op == "~=" {
+					eq = !eq
+				}
+				return pconst{k: 'b', b: eq}, true
+			}
+			cmp, ok := pconstOrderCmp(l, r)
+			if !ok {
 				return pconst{}, false
 			}
-			if x.Op == "~=" {
-				eq = !eq
+			var res bool
+			switch x.Op {
+			case "<":
+				res = cmp == -1
+			case "<=":
+				res = cmp == -1 || cmp == 0
+			case ">":
+				res = cmp == 1
+			case ">=":
+				res = cmp == 1 || cmp == 0
 			}
-			return pconst{k: 'b', b: eq}, true
+			return pconst{k: 'b', b: res}, true
 		}
 	}
 	return pconst{}, false
+}
+
+// pconstOrderCmp compares two constants using runtime ordering semantics:
+// numbers compare across int/float without precision loss, strings compare
+// bytewise, and NaN sorts as unordered (cmp 2).
+func pconstOrderCmp(l, r pconst) (int, bool) {
+	switch {
+	case l.k == 'i' && r.k == 'i':
+		if l.i < r.i {
+			return -1, true
+		}
+		if l.i > r.i {
+			return 1, true
+		}
+		return 0, true
+	case (l.k == 'i' || l.k == 'f') && (r.k == 'i' || r.k == 'f'):
+		if l.k == 'f' && r.k == 'f' {
+			if math.IsNaN(l.f) || math.IsNaN(r.f) {
+				return 2, true
+			}
+			if l.f < r.f {
+				return -1, true
+			}
+			if l.f > r.f {
+				return 1, true
+			}
+			return 0, true
+		}
+		if l.k == 'i' {
+			return pconstCmpIntFloat(l.i, r.f), true
+		}
+		c := pconstCmpIntFloat(r.i, l.f)
+		if c == 2 {
+			return 2, true
+		}
+		return -c, true
+	case l.k == 's' && r.k == 's':
+		return strings.Compare(l.s, r.s), true
+	}
+	return 0, false
+}
+
+func pconstCmpIntFloat(i int64, f float64) int {
+	if math.IsNaN(f) {
+		return 2
+	}
+	if f >= 9223372036854775808.0 {
+		return -1
+	}
+	if f < -9223372036854775808.0 {
+		return 1
+	}
+	if f == math.Floor(f) {
+		fi := int64(f)
+		if i < fi {
+			return -1
+		}
+		if i > fi {
+			return 1
+		}
+		return 0
+	}
+	if f > 0.0 {
+		fi := int64(math.Floor(f))
+		if i <= fi {
+			return -1
+		}
+		return 1
+	}
+	fi := int64(math.Ceil(f))
+	if i >= fi {
+		return 1
+	}
+	return -1
 }
 
 func (p *Parser) foldConstExpr(e ast.Expr) (ast.Expr, pconst, bool) {
@@ -537,6 +634,7 @@ func pconstToExpr(c pconst, line int) ast.Expr {
 func (p *Parser) parseConstDecl() (ast.Stmt, error) {
 	line := p.cur().Line
 	p.next() // const
+	p.skipNL()
 	var names []string
 	var nameLines []int
 	for {
@@ -780,12 +878,16 @@ func (p *Parser) parseInterfaceDecl() (ast.Stmt, error) {
 }
 
 // declAhead reports whether the current identifier is a contextual
-// declaration keyword: `enum Name {`, `const Name =` or `interface Name {`.
+// declaration keyword: `enum Name {`, `const Name [, Name]* =` or
+// `interface Name {`.
 func (p *Parser) declAhead() string {
 	if p.pos >= len(p.toks) || p.toks[p.pos].Type != lexer.IDENT {
 		return ""
 	}
 	kw := p.toks[p.pos].Lit
+	isIdentLike := func(t lexer.Token) bool {
+		return t.Type == lexer.IDENT || t.Type == lexer.KW_STRUCT
+	}
 	get := func(i int) lexer.Token {
 		for i < len(p.toks) && p.toks[i].Type == lexer.NEWLINE {
 			i++
@@ -795,8 +897,41 @@ func (p *Parser) declAhead() string {
 		}
 		return p.toks[i]
 	}
+	if kw == "const" {
+		i := p.pos + 1
+		for i < len(p.toks) && p.toks[i].Type == lexer.NEWLINE {
+			i++
+		}
+		if i >= len(p.toks) || !isIdentLike(p.toks[i]) {
+			return ""
+		}
+		i++
+		for {
+			j := i
+			for j < len(p.toks) && p.toks[j].Type == lexer.NEWLINE {
+				j++
+			}
+			if j >= len(p.toks) {
+				return ""
+			}
+			if p.toks[j].Type == lexer.ASSIGN {
+				return kw
+			}
+			if p.toks[j].Type != lexer.COMMA {
+				return ""
+			}
+			j++
+			for j < len(p.toks) && p.toks[j].Type == lexer.NEWLINE {
+				j++
+			}
+			if j >= len(p.toks) || !isIdentLike(p.toks[j]) {
+				return ""
+			}
+			i = j + 1
+		}
+	}
 	n1 := get(p.pos + 1)
-	if n1.Type != lexer.IDENT && n1.Type != lexer.KW_STRUCT {
+	if !isIdentLike(n1) {
 		return ""
 	}
 	n2 := get(p.pos + 2)
@@ -807,10 +942,6 @@ func (p *Parser) declAhead() string {
 		}
 	case "interface":
 		if n2.Type == lexer.LBRACE {
-			return kw
-		}
-	case "const":
-		if n2.Type == lexer.ASSIGN {
 			return kw
 		}
 	}
@@ -1234,10 +1365,11 @@ func (p *Parser) parseLocal() (ast.Stmt, error) {
 		if err != nil {
 			return nil, err
 		}
-		fn, err := p.parseFuncBody(nameTok.Line)
+		fn, err := p.parseFuncBodyNamed(nameTok.Line, nameTok.Lit)
 		if err != nil {
 			return nil, err
 		}
+		p.shadowConst(nameTok.Lit)
 		return &ast.LocalFuncStmt{Line: line, Name: nameTok.Lit, Func: fn}, nil
 	}
 	var names []string
@@ -1314,6 +1446,13 @@ func (p *Parser) parseFuncDecl() (ast.Stmt, error) {
 }
 
 func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
+	return p.parseFuncBodyNamed(line, "")
+}
+
+// parseFuncBodyNamed parses a function body; selfName, when non-empty, is the
+// name of a local function being declared (it shadows outer constants inside
+// the recursive body as well as in the enclosing scope).
+func (p *Parser) parseFuncBodyNamed(line int, selfName string) (*ast.FuncLit, error) {
 	if _, err := p.expect(lexer.LPAREN); err != nil {
 		return nil, err
 	}
@@ -1360,6 +1499,9 @@ func (p *Parser) parseFuncBody(line int) (*ast.FuncLit, error) {
 	p.pushConstScope()
 	for _, name := range params {
 		p.shadowConst(name)
+	}
+	if selfName != "" {
+		p.shadowConst(selfName)
 	}
 	body, err := p.parseBlock(map[lexer.TokenType]bool{lexer.KW_END: true})
 	p.popConstScope()

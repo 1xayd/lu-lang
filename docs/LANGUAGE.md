@@ -56,14 +56,15 @@ x = 20
   diagnostics from the resolver include the source file and line
   (`<file>:<line>: type/semantic error: ...`), including the failing module in
   project builds.
-- Keywords: `and break do else elseif end false for function goto if in local
-  nil not or repeat return then true until while` are reserved. `struct` is a
+- Keywords: `and break continue defer do else elseif end false for function
+  goto if in local nil not or repeat return then true until while` are
+  reserved. `struct` is a
   contextual declaration keyword: at statement start followed by an identifier
   and `{`/`do`/`(`, it declares a struct; elsewhere it remains usable as an
   identifier (e.g. `local struct = 1`, `function struct()`, parameters).
   `enum`, `const` and `interface` are likewise contextual at statement start
-  (`enum Name {`, `const Name =`, `interface Name {`). Label and goto names
-  accept keywords after `::`/`goto` so the common `goto continue` /
+  (`enum Name {`, `const Name [, Name]* =`, `interface Name {`). Label and goto
+  names accept keywords after `::`/`goto` so the common `goto continue` /
   `::continue::` pattern works. Keyword tokens are accepted as field/method
   names after `.`/`:` and as table-constructor keys (`t.end`, `{ struct = 1 }`).
 
@@ -170,8 +171,10 @@ defer f(args...)   -- run f(args) on block/function exit (LIFO); args captured n
   hash key during traversal marks a tombstone (the probe table is not
   rebuilt/reordered), so the active traversal still visits its captured hash
   entries and never skips surviving keys. Additions/deletions affect later
-  traversals. `ipairs` iterates array indices `1..#t`. Extra loop variables
-  beyond the two key/value names receive `nil`.
+  traversals. `ipairs` iterates the raw array part (`1..arrlen`); both
+  `ipairs` and `pairs` bound their array traversal by the raw array length, not
+  by a `__len` metamethod. Extra loop variables beyond the two key/value names
+  receive `nil`.
 - Both iterate a snapshot of the table expression, so reassigning the variable
   inside the loop does not change the iterated table. Only `pairs(t)` and
   `ipairs(t)` are supported iterator expressions; other iterators are rejected
@@ -358,6 +361,10 @@ print(getmetatable(a) == V) -- true
 - `__unm`, `__len` and `__tostring` receive the operand; `__len` must return
   an integer (or integral float); operators return boxed values, so use of an
   overloaded operator in expressions with static typing yields `Any`.
+- Table-backed `__index`/`__newindex` chains are followed recursively and
+  limited to 64 nested metatable hops; a cyclic chain (`t.__index = t` or
+  `t.__newindex = t`) raises a catchable runtime error such as
+  `'__index' chain too long; possible loop` instead of hanging.
 
 ### Weak tables and ephemerons
 
@@ -591,6 +598,10 @@ d[string.lower("K")] = 1
 
 ## Known limitations
 
+- `pairs`/`ipairs` array traversal uses the table's raw array storage and raw
+  array length, never `__len`; `table.insert` grows the raw array directly (it
+  does not dispatch through a metatable `__newindex`, and never writes past the
+  allocated array).
 - Metatable support is table-focused (`__index`, `__newindex`, arithmetic,
   comparison, length, concat, tostring, call). There is no per-type metatable
   for strings/numbers/buffers, no `__gc`/`__close`/`__mode` fields (weakness

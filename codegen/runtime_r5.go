@@ -82,6 +82,8 @@ static void rt_defer_unwind(RtCleanup* mark, Val* err) {
         pf.dbg_top = rt_dbg_top;
         pf.mret_depth = rt_mret_depth;
         pf.defer_mark = rt_defer_top;
+        pf.call_depth = rt_call_depth;
+        pf.trace = rt_nil();
         pf.err = rt_nil();
         rt_protect_top = &pf;
         if (setjmp(pf.jb) == 0) {
@@ -89,11 +91,14 @@ static void rt_defer_unwind(RtCleanup* mark, Val* err) {
             rt_protect_top = pf.prev;
             rt_dbg_top = pf.dbg_top;
             rt_mret_depth = pf.mret_depth;
+            rt_call_depth = pf.call_depth;
             if (rt_defer_top != pf.defer_mark) rt_defer_run_to(pf.defer_mark);
         } else {
             rt_protect_top = pf.prev;
             rt_dbg_top = pf.dbg_top;
             rt_mret_depth = pf.mret_depth;
+            rt_call_depth = pf.call_depth;
+            rt_tail_state.pending = 0;
             if (err) *err = pf.err;
         }
     }
@@ -278,6 +283,7 @@ static void rt_callbacks_init(void) {
     }
 }
 static uint64_t lu_cb_dispatch(int cbid, int argc, const uint64_t* bits, int want_double) {
+    (void)want_double;
     if (cbid < 0 || cbid >= LU_CB_MAX) return 0;
     LuCallback* cb = &lu_cb_pool[cbid];
     if (!cb->active) return 0;
@@ -298,6 +304,8 @@ static uint64_t lu_cb_dispatch(int cbid, int argc, const uint64_t* bits, int wan
     pf.dbg_top = rt_dbg_top;
     pf.mret_depth = rt_mret_depth;
     pf.defer_mark = rt_defer_top;
+    pf.call_depth = rt_call_depth;
+    pf.trace = rt_nil();
     pf.err = rt_nil();
     int saved_cb = rt_cb_depth;
     rt_protect_top = &pf;
@@ -305,34 +313,57 @@ static uint64_t lu_cb_dispatch(int cbid, int argc, const uint64_t* bits, int wan
     Val retv = rt_nil();
     if (setjmp(pf.jb) == 0) {
         Ret r = rt_call_multi(cb->fn, argc, args);
-        rt_protect_top = pf.prev;
-        rt_dbg_top = pf.dbg_top;
-        rt_mret_depth = pf.mret_depth;
-        rt_cb_depth = saved_cb;
         if (rt_defer_top != pf.defer_mark) rt_defer_run_to(pf.defer_mark);
         retv = rt_ret_first(&r);
-    } else {
+        uint64_t out = 0;
+        if (cb->ret == 'd') {
+            double d = rt_num_d(retv);
+            memcpy(&out, &d, 8);
+        } else if (cb->ret != 'v') {
+            out = (uint64_t)rt_ffi_arg(retv);
+        }
         rt_protect_top = pf.prev;
         rt_dbg_top = pf.dbg_top;
         rt_mret_depth = pf.mret_depth;
+        rt_call_depth = pf.call_depth;
         rt_cb_depth = saved_cb;
-        Val e = pf.err;
-        rt_defer_unwind(pf.defer_mark, &e);
-        Str* es = rt_tostr(e);
+        return out;
+    }
+    /* Error from the callback body, its pending defers, or return-value
+     * conversion. Keep the callback protect frame and rt_cb_depth active
+     * while cleanup and message formatting run so yields stay blocked and
+     * formatting errors are caught here too. */
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
+    rt_call_depth = pf.call_depth;
+    rt_tail_state.pending = 0;
+    Val cb_err = pf.err;
+    rt_defer_unwind(pf.defer_mark, &cb_err);
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
+    rt_call_depth = pf.call_depth;
+    Str* es = NULL;
+    if (setjmp(pf.jb) == 0) {
+        es = rt_tostr(cb_err);
+    } else {
+        rt_dbg_top = pf.dbg_top;
+        rt_mret_depth = pf.mret_depth;
+        rt_call_depth = pf.call_depth;
+        rt_tail_state.pending = 0;
+        rt_meta_depth = 0;
+        es = rt_str_lit("error object tostring failed", 29);
+    }
+    if (es) {
         fprintf(stderr, "runtime error in ffi callback: ");
         fwrite(es->data, 1, (size_t)es->len, stderr);
         fputc('\n', stderr);
-        return 0;
     }
-    (void)want_double;
-    uint64_t out = 0;
-    if (cb->ret == 'v') return 0;
-    if (cb->ret == 'd') {
-        double d = rt_num_d(retv);
-        memcpy(&out, &d, 8);
-        return out;
-    }
-    return (uint64_t)rt_ffi_arg(retv);
+    rt_protect_top = pf.prev;
+    rt_dbg_top = pf.dbg_top;
+    rt_mret_depth = pf.mret_depth;
+    rt_call_depth = pf.call_depth;
+    rt_cb_depth = saved_cb;
+    return 0;
 }
 static Val rt_ffi_callback(Val a, Val b) {
     rt_callbacks_init();
@@ -429,9 +460,11 @@ typedef struct Co {
     RtCleanup* defer_top;
     int mret_depth;
     int cb_depth;
+    int call_depth;
     unsigned char* stack_base;
     unsigned char* stack_lo;
     unsigned char* suspend_root;
+    jmp_buf regs;
     struct Co* caller;
 #ifdef _WIN32
     void* fiber;
@@ -464,6 +497,7 @@ static void rt_co_save(Co* c) {
     c->defer_top = rt_defer_top;
     c->mret_depth = rt_mret_depth;
     c->cb_depth = rt_cb_depth;
+    c->call_depth = rt_call_depth;
 }
 static void rt_co_load(Co* c) {
     rt_dbg_top = c->dbg_top;
@@ -471,55 +505,80 @@ static void rt_co_load(Co* c) {
     rt_defer_top = c->defer_top;
     rt_mret_depth = c->mret_depth;
     rt_cb_depth = c->cb_depth;
+    rt_call_depth = c->call_depth;
     gc_stack_base = c->stack_base;
+}
+#ifdef _WIN32
+#define RT_CO_NOINLINE __declspec(noinline)
+#else
+#define RT_CO_NOINLINE __attribute__((noinline))
+#endif
+/* Returns a stack address below the caller's frame; used as the low end of a
+ * frozen stack range so every active frame and saved register slot is scanned. */
+static RT_CO_NOINLINE unsigned char* rt_co_stack_low_watermark(void) {
+    volatile char marker;
+    return (unsigned char*)((uintptr_t)&marker & ~(uintptr_t)7);
+}
+/* Register a suspended coroutine's stack range AND its spilled non-volatile
+ * register image (setjmp buffer) as GC roots. Windows fibers/POSIX swapcontext
+ * keep live locals in non-volatile registers in the saved context, which do
+ * not appear in stack memory otherwise. */
+static void rt_co_suspend_roots_add(Co* co) {
+    unsigned char* lo = rt_co_stack_low_watermark();
+    unsigned char* hi = co->stack_base;
+    if (hi > lo) gc_add_root(lo, (size_t)(hi - lo));
+    co->suspend_root = lo;
+    gc_add_root(&co->regs, sizeof(co->regs));
+}
+static void rt_co_suspend_roots_remove(Co* co) {
+    if (co->suspend_root) {
+        gc_remove_root(co->suspend_root);
+        co->suspend_root = NULL;
+        gc_remove_root(&co->regs);
+    }
 }
 static void rt_co_enter(Co* co) {
     Co* cur = rt_cur_co;
     co->caller = cur;
     rt_co_save(cur);
-    if (co->suspend_root) {
-        gc_remove_root(co->suspend_root);
-        co->suspend_root = NULL;
-    }
+    rt_co_suspend_roots_remove(co);
     /* While the callee runs its stack is scanned via the current-stack range
      * (gc_stack_base). The caller's frozen frames above this point must stay
-     * visible to the collector, so register them as a temporary root range. */
-    volatile char marker;
-    unsigned char* root_lo = (unsigned char*)((uintptr_t)&marker & ~(uintptr_t)7);
+     * visible to the collector, so register their stack range and spilled
+     * register image as temporary roots. */
+    unsigned char* root_lo = rt_co_stack_low_watermark();
     unsigned char* root_hi = cur->stack_base;
     int root_added = 0;
     if (root_hi > root_lo) {
         gc_add_root(root_lo, (size_t)(root_hi - root_lo));
         root_added = 1;
     }
+    gc_add_root(&cur->regs, sizeof(cur->regs));
     rt_cur_co = co;
     rt_co_load(co);
+    setjmp(cur->regs);
 #ifdef _WIN32
     SwitchToFiber(co->fiber);
 #else
     swapcontext(&cur->ctx, &co->ctx);
 #endif
     if (root_added) gc_remove_root(root_lo);
+    gc_remove_root(&cur->regs);
     rt_cur_co = cur;
     rt_co_load(cur);
 }
 static void rt_co_switch_to_caller(Co* co) {
     Co* caller = co->caller;
-    /* When a coroutine yields, preserve its live stack region (from the
-     * current stack pointer up to the stack top; all of it is committed) as a
-     * GC root so suspended locals keep referenced values alive. */
+    /* When a coroutine yields, preserve its live stack region and spilled
+     * register image as GC roots so suspended locals keep referenced values
+     * alive across collections. */
     if (co->status == RT_CO_SUSPENDED) {
-        volatile char marker;
-        unsigned char* lo = (unsigned char*)((uintptr_t)&marker & ~(uintptr_t)7);
-        unsigned char* hi = co->stack_base;
-        if (hi > lo) {
-            gc_add_root(lo, (size_t)(hi - lo));
-            co->suspend_root = lo;
-        }
+        rt_co_suspend_roots_add(co);
     }
     rt_co_save(co);
     rt_cur_co = caller;
     rt_co_load(caller);
+    setjmp(co->regs);
 #ifdef _WIN32
     SwitchToFiber(caller->fiber);
 #else
@@ -560,7 +619,7 @@ static void rt_co_tramp(void);
 static void rt_co_run_body(Co* co);
 static void rt_co_free_stack(Co* co) {
     if (co->is_main) return;
-    if (co->suspend_root) { gc_remove_root(co->suspend_root); co->suspend_root = NULL; }
+    rt_co_suspend_roots_remove(co);
 #ifdef _WIN32
     co->stack_lo = NULL;
     if (co->fiber) { DeleteFiber(co->fiber); co->fiber = NULL; }
@@ -595,7 +654,10 @@ static void rt_co_run_body(Co* co) {
     pf.dbg_top = rt_dbg_top;
     pf.mret_depth = rt_mret_depth;
     pf.defer_mark = NULL;
+    pf.call_depth = rt_call_depth;
+    pf.trace = rt_nil();
     pf.err = rt_nil();
+    int saved_call_depth = rt_call_depth;
     rt_protect_top = &pf;
     if (setjmp(pf.jb) == 0) {
         Ret r = rt_call_multi(co->fn, co->argc, co->args);
@@ -603,14 +665,17 @@ static void rt_co_run_body(Co* co) {
         rt_dbg_top = pf.dbg_top;
         rt_mret_depth = pf.mret_depth;
         if (rt_defer_top != NULL) rt_defer_run_to(NULL);
+        rt_call_depth = saved_call_depth;
         co->result = r;
         co->is_error = 0;
     } else {
         rt_protect_top = pf.prev;
         rt_dbg_top = pf.dbg_top;
         rt_mret_depth = pf.mret_depth;
+        rt_tail_state.pending = 0;
         Val e = pf.err;
         rt_defer_unwind(NULL, &e);
+        rt_call_depth = saved_call_depth;
         co->result = rt_ret_empty();
         rt_ret_push(&co->result, e);
         co->is_error = 1;
