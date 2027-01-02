@@ -1,0 +1,166 @@
+-- Deferred calls: LIFO, capture at defer time, block/function scopes,
+-- break/continue/return, pcall/error unwinding, method and builtin forms.
+local out = {}
+local function log(x) out[#out + 1] = x end
+
+-- Arguments are captured when the defer statement executes.
+local n = 1
+local function cap()
+    defer log("cap-n=" .. n)
+    n = 2
+end
+cap()
+
+-- LIFO inside a function, plus block-scoped defers.
+local function lifo()
+    defer log("lifo-a")
+    defer log("lifo-b")
+    do
+        defer log("block")
+        log("in-block")
+    end
+    log("after-block")
+end
+lifo()
+
+-- Return value is computed before defers run.
+local function ret()
+    defer log("ret-defer")
+    return 42
+end
+local rv = ret()
+log("rv=" .. rv)
+
+-- break / continue in numeric, generic and while/repeat loops.
+for i = 1, 4 do
+    defer log("for" .. i)
+    if i == 2 then continue end
+    if i == 4 then break end
+    log("for-body" .. i)
+end
+local t = {"x", "y"}
+for i, v in ipairs(t) do
+    defer log("ip" .. i)
+    if i == 1 then continue end
+    log("ip-body" .. i)
+end
+local w = 0
+while w < 3 do
+    w = w + 1
+    defer log("w" .. w)
+    if w == 2 then continue end
+    log("w-body" .. w)
+end
+local cnt = 0
+repeat
+    cnt = cnt + 1
+    defer log("rep" .. cnt)
+    log("rep-body" .. cnt)
+until cnt == 2
+
+-- pcall catches the error; defers pushed inside the protected frame run.
+local function fail()
+    defer log("fail-d1")
+    defer log("fail-d2")
+    error("boom")
+end
+local ok, err = pcall(fail)
+log("pcall=" .. tostring(ok) .. "," .. tostring(err))
+
+-- Nested pcall: inner defers run at the inner mark, outer defers remain.
+local function outer()
+    defer log("outer-defer")
+    local ok2, e2 = pcall(function()
+        defer log("inner-defer")
+        error("inner")
+    end)
+    log("inner-result=" .. tostring(ok2) .. "," .. tostring(e2))
+end
+outer()
+
+-- An error in a defer on normal exit still runs earlier defers and propagates.
+local function badDefer()
+    defer log("bd1")
+    defer error("defer-error")
+    log("bd-body")
+end
+local ok3, e3 = pcall(badDefer)
+log("bd=" .. tostring(ok3) .. "," .. tostring(e3))
+
+-- An error in a defer during unwind replaces the pending error; all defers run.
+local function unwindErr()
+    defer log("ue1")
+    defer error("second-error")
+    defer log("ue3")
+    error("first-error")
+end
+local ok4, e4 = pcall(unwindErr)
+log("ue=" .. tostring(ok4) .. "," .. tostring(e4))
+
+-- Method defers (receiver and arguments captured at defer time).
+local obj = { name = "obj" }
+function obj:close() log("closed:" .. self.name) end
+local function methodDefer()
+    defer obj:close()
+    defer log("method-body")
+end
+methodDefer()
+
+-- Builtin calls can be deferred too.
+local function builtinDefer()
+    defer print("builtin-defer")
+end
+builtinDefer()
+
+-- Closures created at defer time observe later mutations through upvalues.
+for k = 1, 2 do
+    local v = k * 10
+    defer function() log("clos" .. v) end
+end
+
+for i = 1, #out do print(out[i]) end
+
+-- EXPECT lines (stdout order):
+-- EXPECT: builtin-defer
+-- EXPECT: cap-n=1.000000
+-- EXPECT: in-block
+-- EXPECT: block
+-- EXPECT: after-block
+-- EXPECT: lifo-b
+-- EXPECT: lifo-a
+-- EXPECT: ret-defer
+-- EXPECT: rv=42.000000
+-- EXPECT: for-body1.000000
+-- EXPECT: for1.000000
+-- EXPECT: for2.000000
+-- EXPECT: for-body3.000000
+-- EXPECT: for3.000000
+-- EXPECT: for4.000000
+-- EXPECT: ip1.000000
+-- EXPECT: ip-body2.000000
+-- EXPECT: ip2.000000
+-- EXPECT: w-body1.000000
+-- EXPECT: w1.000000
+-- EXPECT: w2.000000
+-- EXPECT: w-body3.000000
+-- EXPECT: w3.000000
+-- EXPECT: rep-body1.000000
+-- EXPECT: rep1.000000
+-- EXPECT: rep-body2.000000
+-- EXPECT: rep2.000000
+-- EXPECT: fail-d2
+-- EXPECT: fail-d1
+-- EXPECT: pcall=false,boom
+-- EXPECT: inner-defer
+-- EXPECT: inner-result=false,inner
+-- EXPECT: outer-defer
+-- EXPECT: bd-body
+-- EXPECT: bd1
+-- EXPECT: bd=false,defer-error
+-- EXPECT: ue3
+-- EXPECT: ue1
+-- EXPECT: ue=false,second-error
+-- EXPECT: method-body
+-- EXPECT: closed:obj
+-- EXPECT: clos10.000000
+-- EXPECT: clos20.000000

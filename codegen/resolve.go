@@ -187,9 +187,10 @@ type resolver struct {
 	strs   []string
 	strMap map[string]int
 
-	changed   bool
-	err       error
-	validated bool
+	changed      bool
+	err          error
+	validated    bool
+	usesCallback bool // program calls ffi.callback (emit trampoline pool)
 
 	file string // fallback source file name for diagnostics
 }
@@ -202,6 +203,7 @@ var builtinNames = map[string]bool{
 	"io": true, "os": true, "ffi": true, "require": true, "__setproto": true,
 	"thread": true, "gc": true, "buffer": true, "debug": true,
 	"pcall": true, "xpcall": true,
+	"coroutine": true, "native": true,
 }
 
 func isBuiltinMethod(ns, name string) bool {
@@ -252,10 +254,19 @@ func isBuiltinMethod(ns, name string) bool {
 			"read_u8", "read_i8", "read_u16", "read_i16", "read_u32", "read_i32",
 			"read_i64", "read_f32", "read_f64",
 			"write_u8", "write_i8", "write_u16", "write_i16", "write_u32", "write_i32",
-			"write_i64", "write_f32", "write_f64":
+			"write_i64", "write_f32", "write_f64", "callback", "free_callback":
 			return true
 		}
 		return false
+	case "coroutine":
+		switch name {
+		case "create", "resume", "yield", "status", "wrap", "running", "isyieldable":
+			return true
+		}
+		return false
+	case "native":
+		// native.<name> is handled as a runtime registry lookup by codegen.
+		return true
 	case "thread":
 		switch name {
 		case "spawn", "join", "detach", "is_done", "yield", "sleep", "id", "count",
@@ -292,7 +303,7 @@ func isBuiltinMethod(ns, name string) bool {
 
 func isBuiltinNamespace(ns string) bool {
 	switch ns {
-	case "math", "string", "table", "os", "io", "ffi", "thread", "gc", "buffer", "debug":
+	case "math", "string", "table", "os", "io", "ffi", "thread", "gc", "buffer", "debug", "coroutine":
 		return true
 	}
 	return false
@@ -563,6 +574,8 @@ func stmtLineOf(st ast.Stmt) int {
 	case *ast.ContinueStmt:
 		return s.Line
 	case *ast.DoStmt:
+		return s.Line
+	case *ast.DeferStmt:
 		return s.Line
 	case *ast.WhileStmt:
 		return s.Line
@@ -853,6 +866,8 @@ func (r *resolver) markEscapes() {
 			walkList(s.Stmts)
 		case *ast.DoStmt:
 			walkList(s.Body)
+		case *ast.DeferStmt:
+			walkExpr(s.X, false)
 		case *ast.WhileStmt:
 			walkExpr(s.Cond, false)
 			walkList(s.Body)
@@ -1014,6 +1029,9 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 	case *ast.ExprStmt:
 		r.resolveExpr(s.X)
+	case *ast.DeferStmt:
+		r.desugarDefer(s)
+		r.resolveExpr(s.X)
 	case *ast.ReturnStmt:
 		for _, v := range s.Values {
 			r.resolveExpr(v)
@@ -1117,6 +1135,116 @@ func (r *resolver) resolveStmt(fn *FuncInfo, st ast.Stmt) {
 			}
 			r.popScope()
 		}
+	}
+}
+
+// deferBuiltinCallee reports whether a deferred call target is a builtin
+// function/namespace member (which cannot be captured as a first-class value)
+// rather than a user-defined callable value.
+func (r *resolver) deferBuiltinCallee(e ast.Expr) bool {
+	switch cal := unwrapParen(e).(type) {
+	case *ast.Var:
+		if _, ok := r.lookup(cal.Name); ok {
+			return false
+		}
+		if _, ok := r.globals[cal.Name]; ok {
+			return false
+		}
+		return builtinNames[cal.Name]
+	case *ast.IndexExpr:
+		v, ok := unwrapParen(cal.X).(*ast.Var)
+		if !ok {
+			return false
+		}
+		if _, ok := r.lookup(v.Name); ok {
+			return false
+		}
+		if _, ok := r.globals[v.Name]; ok {
+			return false
+		}
+		if !builtinNames[v.Name] {
+			return false
+		}
+		sl, ok := unwrapParen(cal.Index).(*ast.StringLit)
+		if !ok {
+			return false
+		}
+		return isBuiltinMethod(v.Name, sl.Value) || (v.Name == "math" && (sl.Value == "pi" || sl.Value == "huge" || sl.Value == "maxinteger" || sl.Value == "mininteger"))
+	}
+	return false
+}
+
+// desugarDefer rewrites `defer X` into an ordinary call of a synthetic thunk
+// whose arguments are the values captured at defer time:
+//
+//	defer f(a, b)      -> defer (function(c, p0, p1) return c(p0, p1) end)(f, a, b)
+//	defer print(a)     -> defer (function(p0) return print(p0) end)(a)
+//	defer obj:m(a)     -> defer (function(o, p0) return o:m(p0) end)(obj, a)
+//	defer expr         -> defer (function(c) return c() end)(expr)
+//
+// Codegen then evaluates the thunk and its arguments immediately and pushes
+// them on the per-thread cleanup stack; the thunk runs when the enclosing
+// block or function exits.
+func (r *resolver) desugarDefer(s *ast.DeferStmt) {
+	line := s.Line
+	modID := ""
+	if r.curFunc != nil && r.curFunc.Lit != nil {
+		modID = r.curFunc.Lit.ModuleID
+	}
+	switch x := unwrapParen(s.X).(type) {
+	case *ast.CallExpr:
+		params := make([]string, 0, len(x.Args)+1)
+		var captured []ast.Expr
+		var bodyCall *ast.CallExpr
+		if r.deferBuiltinCallee(x.Callee) {
+			argVars := make([]ast.Expr, len(x.Args))
+			for i := range x.Args {
+				name := fmt.Sprintf("__defer_arg%d", i)
+				params = append(params, name)
+				argVars[i] = &ast.Var{Line: line, Name: name}
+			}
+			captured = append(captured, x.Args...)
+			bodyCall = &ast.CallExpr{Line: line, Callee: x.Callee, Args: argVars}
+		} else {
+			cname := "__defer_fn"
+			params = append(params, cname)
+			captured = append(captured, x.Callee)
+			argVars := make([]ast.Expr, len(x.Args))
+			for i := range x.Args {
+				name := fmt.Sprintf("__defer_arg%d", i)
+				params = append(params, name)
+				captured = append(captured, x.Args[i])
+				argVars[i] = &ast.Var{Line: line, Name: name}
+			}
+			bodyCall = &ast.CallExpr{Line: line, Callee: &ast.Var{Line: line, Name: cname}, Args: argVars}
+		}
+		thunk := &ast.FuncLit{Line: line, ModuleID: modID, Params: params, Body: []ast.Stmt{
+			&ast.ReturnStmt{Line: line, Values: []ast.Expr{bodyCall}},
+		}}
+		s.X = &ast.CallExpr{Line: line, Callee: thunk, Args: captured}
+	case *ast.MethodCallExpr:
+		params := make([]string, 0, len(x.Args)+1)
+		captured := make([]ast.Expr, 0, len(x.Args)+1)
+		recvName := "__defer_recv"
+		params = append(params, recvName)
+		captured = append(captured, x.X)
+		argVars := make([]ast.Expr, len(x.Args))
+		for i := range x.Args {
+			name := fmt.Sprintf("__defer_arg%d", i)
+			params = append(params, name)
+			captured = append(captured, x.Args[i])
+			argVars[i] = &ast.Var{Line: line, Name: name}
+		}
+		bodyCall := &ast.MethodCallExpr{Line: line, X: &ast.Var{Line: line, Name: recvName}, Name: x.Name, Args: argVars}
+		thunk := &ast.FuncLit{Line: line, ModuleID: modID, Params: params, Body: []ast.Stmt{
+			&ast.ReturnStmt{Line: line, Values: []ast.Expr{bodyCall}},
+		}}
+		s.X = &ast.CallExpr{Line: line, Callee: thunk, Args: captured}
+	default:
+		thunk := &ast.FuncLit{Line: line, ModuleID: modID, Params: []string{"__defer_fn"}, Body: []ast.Stmt{
+			&ast.ReturnStmt{Line: line, Values: []ast.Expr{&ast.CallExpr{Line: line, Callee: &ast.Var{Line: line, Name: "__defer_fn"}}}},
+		}}
+		s.X = &ast.CallExpr{Line: line, Callee: thunk, Args: []ast.Expr{s.X}}
 	}
 }
 
@@ -1637,6 +1765,8 @@ func (r *resolver) inferStmt(fn *FuncInfo, st ast.Stmt) {
 		}
 	case *ast.ExprStmt:
 		r.inferExpr(fn, s.X)
+	case *ast.DeferStmt:
+		r.inferExpr(fn, s.X)
 	case *ast.ReturnStmt:
 		if len(s.Values) == 0 {
 			r.joinFuncReturn(fn, Type{K: KNil})
@@ -1967,7 +2097,7 @@ func (r *resolver) builtinCallName(fn *FuncInfo, e ast.Expr) string {
 			}
 		case *ast.IndexExpr:
 			if v, ok := unwrapParen(cal.X).(*ast.Var); ok {
-				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi" || ns == "thread" || ns == "gc" || ns == "buffer" || ns == "debug") {
+				if ns, ok := r.builtinRef[v]; ok && (ns == "math" || ns == "string" || ns == "table" || ns == "os" || ns == "io" || ns == "ffi" || ns == "thread" || ns == "gc" || ns == "buffer" || ns == "debug" || ns == "coroutine") {
 					if sl, ok := unwrapParen(cal.Index).(*ast.StringLit); ok && isBuiltinMethod(ns, sl.Value) {
 						return ns + "." + sl.Value
 					}
@@ -2016,6 +2146,13 @@ func builtinReturn(name string, ts []Type) Type {
 		// Protected calls return (true, results...) or (false, err); in a
 		// single-value context only the boolean status is visible.
 		return Type{K: KAny}
+	case "ffi.callback", "coroutine.create", "coroutine.wrap", "coroutine.resume",
+		"coroutine.yield", "coroutine.running":
+		return Type{K: KAny}
+	case "ffi.free_callback", "coroutine.isyieldable":
+		return Type{K: KBool}
+	case "coroutine.status":
+		return Type{K: KString}
 	case "assert":
 		return first
 	case "type", "tostring", "debug.traceback", "buffer.to_string",
@@ -2415,6 +2552,8 @@ func (r *resolver) validateStmtInner(fn *FuncInfo, st ast.Stmt) error {
 			}
 		}
 	case *ast.ExprStmt:
+		return r.validateExpr(fn, s.X)
+	case *ast.DeferStmt:
 		return r.validateExpr(fn, s.X)
 	case *ast.ReturnStmt:
 		if fn.IsMain {
@@ -3101,6 +3240,22 @@ func (r *resolver) validateBuiltinArgs(fn *FuncInfo, name string, args []ast.Exp
 			return err
 		}
 		return nil
+	case "ffi.callback":
+		r.usesCallback = true
+		if err := arity(2, 2); err != nil {
+			return err
+		}
+		return nil
+	case "ffi.free_callback":
+		return arity(1, 1)
+	case "coroutine.create", "coroutine.wrap", "coroutine.status":
+		return arity(1, 1)
+	case "coroutine.resume":
+		return arity(1, -1)
+	case "coroutine.yield":
+		return arity(0, -1)
+	case "coroutine.running", "coroutine.isyieldable":
+		return arity(0, 0)
 	case "ffi.ptr_add", "ffi.ptr_diff":
 		if err := arity(2, 2); err != nil {
 			return err

@@ -121,7 +121,7 @@ func isKeywordToken(t lexer.TokenType) bool {
 		lexer.KW_END, lexer.KW_TRUE, lexer.KW_FALSE, lexer.KW_NIL, lexer.KW_AND,
 		lexer.KW_OR, lexer.KW_NOT, lexer.KW_WHILE, lexer.KW_DO, lexer.KW_FUNCTION,
 		lexer.KW_RETURN, lexer.KW_BREAK, lexer.KW_CONTINUE, lexer.KW_FOR,
-		lexer.KW_IN, lexer.KW_REPEAT, lexer.KW_UNTIL, lexer.KW_STRUCT:
+		lexer.KW_IN, lexer.KW_REPEAT, lexer.KW_UNTIL, lexer.KW_STRUCT, lexer.KW_DEFER:
 		return true
 	}
 	return false
@@ -246,6 +246,14 @@ func (p *Parser) parseStmt() (ast.Stmt, error) {
 	case lexer.KW_CONTINUE:
 		p.next()
 		return &ast.ContinueStmt{Line: cur.Line}, nil
+	case lexer.KW_DEFER:
+		p.next()
+		p.skipNL()
+		x, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &ast.DeferStmt{Line: cur.Line, X: x}, nil
 	default:
 		return p.parseExprStmt()
 	}

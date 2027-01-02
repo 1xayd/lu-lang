@@ -121,8 +121,14 @@ for k, v in pairs(t) do ... end            -- array entries then hash entries
 do ... end
 break
 continue
+defer f(args...)   -- run f(args) on block/function exit (LIFO); args captured now
 ```
 
+- `defer` schedules a callable/argument capture that runs when the enclosing
+  block or function exits normally, on `return`/`break`/`continue`, when an
+  error unwinds through `pcall`, and before an uncaught error exits. Arguments
+  are evaluated at the `defer` statement. See `docs/COROUTINES_AND_DEFER.md`
+  for full rules (method/builtin forms, errors inside defers, loop scoping).
 - `break` and `continue` work in all loops of the same function (`break`/
   `continue` inside a nested function literal are rejected even when the
   literal appears inside a loop).

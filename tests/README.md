@@ -28,6 +28,14 @@
     `and`/`or`, integral floats, dynamic functions/comparators, `%q` literals,
     `pairs` deletion stability, eager builtin arguments, handle invalidation,
     builtin-named methods and table.concat nil separators.
+  - `26_defer.lu` covers `defer`: LIFO order, argument capture at defer time,
+    block/function scopes, return/break/continue in all loop kinds, `pcall`
+    unwinding, errors inside defers, method/builtin defer forms and closure
+    captures.
+  - `27_coroutines.lu` covers `coroutine.create/resume/yield/status/wrap/
+    running/isyieldable`, multiple resume/yield values, errors, nested
+    coroutines, `pcall` interplay, defers in coroutines, GC of suspended
+    coroutines and worker-thread coroutines.
 - `modules_test.go` covers project folders with `require`, embedded module
   runs, per-module shared-library builds (`.dll`/`.so`), missing/circular
   module errors, `-debug` stack traces, `-trace`, and the interactive debugger.
@@ -48,6 +56,13 @@
   return limit and uncaught-error regressions) and
   `codegen/round4_pcall_resolve_test.go` (builtin recognition, arity,
   non-function acceptance, return-shape expansion and shadowing).
+- Round-5 coverage lives in `round5_integration_test.go` (defer on uncaught
+  errors, FFI callbacks with a compiled C helper shared library, the
+  `lucc embed` C host API compiled and run as a native C host, and the package
+  manager CLI end to end) and `codegen/round5_packages_test.go` (semver
+  constraints, manifest parse/format/validation, deterministic lock formatting,
+  path and local-git dependency installation, cycles/conflicts/missing deps,
+  and `lucc add`/`remove` library operations).
 - `tests/perf/` holds performance microbenchmarks that are not part of the
   output-check test suite:
   - `loop10m.lu` — used by `TestLoop10MPerformance` / `BenchmarkLoop10M`

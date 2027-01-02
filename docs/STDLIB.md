@@ -262,6 +262,20 @@ after all threads finish and are joined/detached; shared mutable tables still
 need user-level synchronization via mutexes/channels. Debug line frames are
 per-thread, so `-debug`/`-trace` builds can run worker threads safely.
 
+## `coroutine` - stackful coroutines / generators
+
+See `docs/COROUTINES_AND_DEFER.md` for full semantics. Summary:
+
+| Function | Notes |
+|---|---|
+| `coroutine.create(f)` | create a suspended coroutine running `f` (`type(co) == "thread"`) |
+| `coroutine.resume(co, ...)` | returns `true, values...` on yield/completion, `false, err` on error or dead/running coroutine |
+| `coroutine.yield(...)` | suspend the running coroutine; returns values passed to the next `resume` |
+| `coroutine.status(co)` | `"suspended"`, `"running"`, `"normal"`, or `"dead"` |
+| `coroutine.wrap(f)` | function-style coroutine; errors propagate to the caller |
+| `coroutine.running()` | returns `currentCoroutine, isMain` |
+| `coroutine.isyieldable()` | `true` inside a non-main coroutine outside C callbacks |
+
 ## `gc`
 
 | Function | Notes |
@@ -305,6 +319,8 @@ values (`pointer`, `nil`, `number`).
 | `ffi.errno()` | current C `errno` value as integer |
 | `ffi.read_u8/i8/u16/i16/u32/i32/i64/f32/f64(ptr [, off])` | read a value from a native pointer + byte offset (little-endian) |
 | `ffi.write_u8/i8/u16/i16/u32/i32/i64/f32/f64(ptr, value [, off])` | write a value through a native pointer + byte offset |
+| `ffi.callback(fn, signature)` | create a native C function pointer that calls the Lu function `fn` (argument order `(signature, fn)` is also accepted). The signature uses `ffi.call` encoding (return type first). See `docs/FFI_CALLBACKS.md` |
+| `ffi.free_callback(ptr)` | release a callback slot and drop the closure reference; returns `true` if the slot was active |
 
 Examples:
 
@@ -332,9 +348,18 @@ ffi.close(user32)
 ```
 
 Limits:
-- No C struct/union declarations, variadic C functions, callbacks, or
-  by-reference out parameters; use `ffi.alloc`/`ffi.read_*`/`ffi.write_*` and
-  explicit layouts for structs.
+- No C struct/union declarations, variadic C functions, or by-reference out
+  parameters; use `ffi.alloc`/`ffi.read_*`/`ffi.write_*` and explicit layouts
+  for structs.
+- No automatic marshalling of wide strings (`wchar_t*`).
+- Passing `NULL` as a string pointer (use `ffi.call` with integer `0`/pointer)
+  is recommended for optional C string outputs; Lu strings are always
+  NUL-terminated but immutable.
+- FFI callbacks: see `docs/FFI_CALLBACKS.md` for supported callback signatures
+  (up to 8 integer/pointer args, 4 mixed args, or 6 double args; int/pointer/
+  void/double/string returns), the 16-slot-per-signature limit, error capture
+  at the C boundary, GC rooting and lifetime rules, `ffi.free_callback`, and
+  thread/coroutine restrictions (no yielding across a callback).
 - `ffi.call_i` treats argument/return types as 64-bit integers; for 32-bit
   Windows APIs this is normally fine for `DWORD`/`BOOL`/handles, but not for
   `float`/`double` parameters or 128-bit returns. Use `ffi.call` for mixed

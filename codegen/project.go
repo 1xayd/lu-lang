@@ -57,12 +57,13 @@ func ResolveEntryPath(path string) (string, error) {
 }
 
 type moduleLoader struct {
-	rootDir string
-	fold    bool
-	byPath  map[string]*ModuleSource
-	seen    map[string]bool
-	loading map[string]bool
-	order   []string
+	rootDir  string
+	fold     bool
+	byPath   map[string]*ModuleSource
+	seen     map[string]bool
+	loading  map[string]bool
+	order    []string
+	manifest *Manifest // lu.project in rootDir, when present
 }
 
 // key canonicalises a file path for identity/caching on case-insensitive
@@ -110,6 +111,41 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (string, string, error)
 		addBase(filepath.Join(ml.rootDir, dotted))
 	}
 	cands = append(cands, filepath.Join(ml.rootDir, rawNoExt, "init.lu"))
+	// Managed package candidates: <root>/.lu/packages/<dep>[/<subpath>].
+	// `require("dep")` selects the package entry point; `require("dep.sub")`
+	// or `require("dep/sub")` loads a module inside the installed package.
+	rawSlash := filepath.ToSlash(raw)
+	rawTrim := strings.TrimSuffix(rawSlash, ".lu")
+	first := rawTrim
+	rest := ""
+	if i := strings.IndexAny(rawTrim, "./"); i >= 0 {
+		first = rawTrim[:i]
+		rest = rawTrim[i+1:]
+	}
+	if first != "" && !strings.ContainsAny(first, `\:`) {
+		pkgDir := filepath.Join(ml.rootDir, ".lu", "packages", filepath.FromSlash(first))
+		if st, serr := os.Stat(pkgDir); serr == nil && st.IsDir() {
+			if rest == "" {
+				// Entry-point order: init.lu, main.lu, <name>.lu, src/init.lu, src/<name>.lu.
+				cands = append(cands,
+					filepath.Join(pkgDir, "init.lu"),
+					filepath.Join(pkgDir, "main.lu"),
+					filepath.Join(pkgDir, first+".lu"),
+					filepath.Join(pkgDir, "src", "init.lu"),
+					filepath.Join(pkgDir, "src", first+".lu"),
+				)
+			} else {
+				restSlash := filepath.FromSlash(rest)
+				restDotted := filepath.FromSlash(strings.ReplaceAll(rest, ".", "/"))
+				for _, r := range []string{restSlash, restDotted} {
+					base := filepath.Join(pkgDir, r)
+					cands = append(cands, base+".lu", filepath.Join(base, "init.lu"))
+					sbase := filepath.Join(pkgDir, "src", r)
+					cands = append(cands, sbase+".lu", filepath.Join(sbase, "init.lu"))
+				}
+			}
+		}
+	}
 	for _, c := range cands {
 		st, serr := os.Stat(c)
 		if serr == nil && !st.IsDir() {
@@ -128,6 +164,9 @@ func (ml *moduleLoader) resolveName(raw, fromDir string) (string, string, error)
 			}
 			return abs, rel, nil
 		}
+	}
+	if ml.manifest != nil && ml.manifest.HasDependency(rawTrim) {
+		return "", "", fmt.Errorf("module %q is declared in lu.project but is not installed; run `lucc install`", raw)
 	}
 	return "", "", fmt.Errorf("module %q not found (from %s)", raw, fromDir)
 }
@@ -189,12 +228,17 @@ func LoadProject(entryPath string) (*Project, error) {
 		return nil, err
 	}
 	rootDir := filepath.Dir(absEntry)
+	manifest, merr := loadProjectManifest(rootDir)
+	if merr != nil {
+		return nil, merr
+	}
 	ml := &moduleLoader{
-		rootDir: rootDir,
-		fold:    foldModuleCase(runtime.GOOS),
-		byPath:  map[string]*ModuleSource{},
-		seen:    map[string]bool{},
-		loading: map[string]bool{},
+		rootDir:  rootDir,
+		fold:     foldModuleCase(runtime.GOOS),
+		byPath:   map[string]*ModuleSource{},
+		seen:     map[string]bool{},
+		loading:  map[string]bool{},
+		manifest: manifest,
 	}
 	// Discovery on the main source (not stored as a module).
 	mainProg, err := ParseSource(string(srcBytes))
@@ -250,12 +294,17 @@ func LoadProjectSource(src, baseDir string) (*Project, error) {
 	if err != nil {
 		return nil, fmt.Errorf("main.lu: %w", err)
 	}
+	manifest, merr := loadProjectManifest(absDir)
+	if merr != nil {
+		return nil, merr
+	}
 	ml := &moduleLoader{
-		rootDir: absDir,
-		fold:    foldModuleCase(runtime.GOOS),
-		byPath:  map[string]*ModuleSource{},
-		seen:    map[string]bool{},
-		loading: map[string]bool{},
+		rootDir:  absDir,
+		fold:     foldModuleCase(runtime.GOOS),
+		byPath:   map[string]*ModuleSource{},
+		seen:     map[string]bool{},
+		loading:  map[string]bool{},
+		manifest: manifest,
 	}
 	mainReqs := map[string]string{}
 	for _, raw := range collectRequireNames(mainProg) {
@@ -375,6 +424,8 @@ func collectRequireNames(p *ast.Program) []string {
 			for _, b := range s.Body {
 				walkStmt(b)
 			}
+		case *ast.DeferStmt:
+			walkExpr(s.X)
 		case *ast.WhileStmt:
 			walkExpr(s.Cond)
 			for _, b := range s.Body {
@@ -538,6 +589,8 @@ func rewriteRequires(p *ast.Program, mapping map[string]string) error {
 					return err
 				}
 			}
+		case *ast.DeferStmt:
+			return walkExpr(s.X)
 		case *ast.WhileStmt:
 			if err := walkExpr(s.Cond); err != nil {
 				return err
@@ -685,6 +738,8 @@ func tagModuleFuncs(prog *ast.Program, moduleID string) {
 			walkList(s.Stmts)
 		case *ast.DoStmt:
 			walkList(s.Body)
+		case *ast.DeferStmt:
+			walkExpr(s.X)
 		case *ast.WhileStmt:
 			walkExpr(s.Cond)
 			walkList(s.Body)
@@ -839,6 +894,20 @@ func CompileProjectToC(p *Project) (string, error) {
 		return "", err
 	}
 	csrc, err := CompileASTToC(prog, CompileOptions{Debug: p.Debug, File: p.MainFile, EmbeddedModules: refs, Trace: p.Trace, Interactive: p.Interactive, Breakpoints: p.Breakpoints})
+	if err != nil {
+		return "", prefixDiag(p.MainFile, err)
+	}
+	return csrc, nil
+}
+
+// CompileProjectEmbedToC compiles a project into a self-contained C translation
+// unit exporting the embeddable C host API (see EmbedHeader) instead of main().
+func CompileProjectEmbedToC(p *Project) (string, error) {
+	prog, refs, err := p.combined()
+	if err != nil {
+		return "", err
+	}
+	csrc, err := CompileASTToC(prog, CompileOptions{Debug: p.Debug, File: p.MainFile, EmbeddedModules: refs, EmbedMode: true})
 	if err != nil {
 		return "", prefixDiag(p.MainFile, err)
 	}
